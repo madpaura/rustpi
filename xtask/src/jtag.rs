@@ -34,8 +34,10 @@ usage: cargo xtask rpi3-jtag CMD [options]
 options:
   --release        the release kernel
   --no-reset       boot: the board is already parked in the stub
-  --cmdline ARGS   boot: the kernel command line instead of the card's cmdline.txt (patched into
-                   the firmware's device tree in RAM; it must fit in the firmware's bootargs)
+  --cmdline ARGS   boot: more kernel command line. By default boot replaces the card's cmdline.txt
+                   with `hosttz=<this PC's UTC offset>` (the desktop's default timezone) plus
+                   ARGS, patched into the firmware's device tree in RAM (it must fit there)
+  --card-cmdline   boot: keep the card's cmdline.txt instead
   --system         boot: also load this build's system.img over JTAG in place of the card's
                    (into the firmware's initrd area, which it must fit; ~45 s for 11 MiB)
   --follow SECS    boot/log: keep printing new log lines for SECS seconds (default: boot 30, log 0)
@@ -55,8 +57,10 @@ struct Opts {
     no_reset: bool,
     /// boot: also load this build's system.img in place of the card's.
     system: bool,
-    /// boot: the kernel command line instead of the card's cmdline.txt.
+    /// boot: more kernel command line (after `hosttz=`).
     cmdline: Option<String>,
+    /// boot: keep the card's cmdline.txt (the firmware's bootargs) instead.
+    card_cmdline: bool,
     follow: Option<u64>,
     speed: u32,
     cfg: PathBuf,
@@ -72,6 +76,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         no_reset: false,
         system: false,
         cmdline: None,
+        card_cmdline: false,
         follow: None,
         speed: 4000,
         cfg: crate::root().join("xtask/jtag/rpi3-ft232h.cfg"),
@@ -85,6 +90,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             "--no-reset" => o.no_reset = true,
             "--system" => o.system = true,
             "--cmdline" => o.cmdline = Some(val("--cmdline")?),
+            "--card-cmdline" => o.card_cmdline = true,
             "--follow" => o.follow = Some(val("--follow")?.parse().map_err(|_| "bad --follow")?),
             "--speed" => o.speed = val("--speed")?.parse().map_err(|_| "bad --speed")?,
             "--cfg" => o.cfg = PathBuf::from(val("--cfg")?),
@@ -463,7 +469,22 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
         );
         loaded += len as usize;
     }
-    if let Some(args) = &o.cmdline {
+    // The command line: this PC's timezone as the desktop's default (`hosttz=`, below the
+    // user's own setting, as for QEMU runs), then `--cmdline`. The card's cmdline.txt is not
+    // used (unless `--card-cmdline`).
+    let cmdline = (!o.card_cmdline).then(|| {
+        let mut c = crate::host_utc_offset()
+            .map(|m| format!("hosttz={m}"))
+            .unwrap_or_default();
+        if let Some(extra) = o.cmdline.as_deref().filter(|s| !s.is_empty()) {
+            if !c.is_empty() {
+                c.push(' ');
+            }
+            c.push_str(extra);
+        }
+        c
+    });
+    if let Some(args) = &cmdline {
         let Some((at, len)) = layout.bootargs else {
             return Err("--cmdline: the firmware's device tree has no bootargs to replace".into());
         };

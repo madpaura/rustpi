@@ -608,7 +608,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
 }
 
 /// The host's current offset from UTC in minutes (`date +%z`), if it can be read.
-fn host_utc_offset() -> Option<i32> {
+pub(crate) fn host_utc_offset() -> Option<i32> {
     let out = Command::new("date").arg("+%z").output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let (sign, digits) = match s.as_bytes().first()? {
@@ -673,7 +673,8 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
     let o = parse(&rest)?;
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
-    let cmd = cmdline(&o, "net=off");
+    // The board has wired Ethernet now (LAN9514); no command line needed by default.
+    let cmd = cmdline(&o, "");
     let out = Path::new(out);
     rpi3::write_sd(
         out,
