@@ -175,3 +175,17 @@ its exception vector, `phys` reads leave the MMU off unless the same session res
 
 Not yet tried: HDMI (needs a monitor at firmware boot), CPU cost of polling a 2 ms mouse through
 split transactions, USB Ethernet.
+
+## Next: SD card storage (planned, not started in code)
+
+- Controller: SDHOST (`brcm,bcm2835-sdhost`, bus 0x7e202000, armctrl `<2 24>`); the Arasan SDHCI
+  stays for WiFi. QEMU raspi3b routes the card to SDHOST when GPIO 48-53 are ALT0 (fsel 4).
+- Register bits checked against QEMU's model: SDCMD WRITE 0x80, READ 0x40, NEW 0x8000, FAIL
+  0x4000, BUSYWAIT 0x800; SDHSTS write-1-to-clear; IRQ on BUSY/BLOCK/SDIO(data) status bits.
+- Plan: interrupt-signalled PIO (FIFO data interrupt + block/busy interrupts), SD init (CMD0/8,
+  ACMD41, CMD2/3/9/7, ACMD6), SDHC addressing, MBR partitions.
+- Safety: the raw card is registered read-only and is never a `/data` candidate (`fs::disk`
+  formats any device whose superblock slots are zero); writes only through an explicitly
+  identified vibeOS data area. Where that lives on the bench card (its FAT boot partition has
+  ~426 MiB free; Raspberry Pi OS's root fills the rest) is the owner's choice: a data file on
+  the FAT partition, or a partition made with a card reader.
