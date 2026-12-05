@@ -199,6 +199,21 @@ pub fn dcache_clean_poc(addr: usize, len: usize) {
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
+/// Cleans and invalidates `[addr, addr+len)` to the point of coherency: our writes reach memory
+/// and later reads come from memory, for buffers a non-coherent device reads and writes.
+pub fn dcache_clean_inval_poc(addr: usize, len: usize) {
+    let line = dcache_line_size();
+    let mut p = addr & !(line - 1);
+    while p < addr + len {
+        // SAFETY: clean + invalidate by VA on mapped kernel memory: dirty data is written back
+        // first, so memory contents are unchanged.
+        unsafe { asm!("dc civac, {0}", in(reg) p, options(nostack, preserves_flags)) };
+        p += line;
+    }
+    // SAFETY: barrier only.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
 /// Cleans `[addr, addr+len)` to the point of unification (before executing code written
 /// through the data side).
 pub fn dcache_clean_pou(addr: usize, len: usize) {

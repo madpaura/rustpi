@@ -18,6 +18,13 @@ the port (25 tests, then the x86-TCG timing bound in `heap_survivors_stay_togeth
 under 4-CPU TCG on x86); GIC-only and virtio/display tests skip.
 Not yet tried on a real board.
 
+Milestone 2 (display, no input yet) works on QEMU: `drivers/bcm2835_mbox.rs` talks to the
+VideoCore firmware over the mailbox property channel (interrupt driven, request buffer cleaned and
+invalidated, bus address from `/soc` `dma-ranges`), `drivers/bcm2835_fb.rs` asks it for a 32-bit
+framebuffer (`res=WxH`, else the display's size) that `lfb` registers as a fixed-mode display
+(`display=bcm2835`). `cargo xtask screenshot --board rpi3 [--res 1280x800]` shows the desktop with
+the right colours. Next: USB (DWC2 host controller, hubs, HID) for keyboard and mouse.
+
 ## What the Pi 3 changes (found in the code)
 
 | # | Assumption in the code today | Pi 3 reality | Where |

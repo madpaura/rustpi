@@ -45,7 +45,7 @@ Examples:
 ";
 
 /// Kernel display drivers, as they prefix their `display WxH` / `mode set to WxH` log lines.
-const DRIVERS: [&str; 3] = ["virtio-gpu", "ramfb", "simplefb"];
+const DRIVERS: [&str; 4] = ["virtio-gpu", "ramfb", "simplefb", "bcm2835-fb"];
 
 /// Serial console capture shared with the reader thread.
 #[derive(Default)]
@@ -128,6 +128,7 @@ fn crate_value_opt(a: &str) -> bool {
             | "--gpu"
             | "--bus"
             | "--ssh-key"
+            | "--board"
     )
 }
 

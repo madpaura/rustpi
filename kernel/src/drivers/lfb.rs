@@ -36,7 +36,12 @@ const MAX_SIDE: u32 = 8192;
 
 enum Source {
     Simplefb,
-    Ramfb { fw: &'static FwCfg, file: FwFile },
+    /// Allocated by the Raspberry Pi firmware through the mailbox ([`super::bcm2835_fb`]).
+    Bcm2835,
+    Ramfb {
+        fw: &'static FwCfg,
+        file: FwFile,
+    },
 }
 
 pub struct LinearFb {
@@ -169,6 +174,25 @@ pub fn probe_simplefb() {
     }
 }
 
+/// Registers a fixed-mode framebuffer the Raspberry Pi firmware allocated at physical `base`
+/// ([`super::bcm2835_fb`]) as the display. Returns whether it did.
+pub fn register_firmware_fb(base: u64, mode: ModeInfo) -> bool {
+    let len = mode.stride as u64 * mode.height as u64;
+    let ram = in_ram(base, len);
+    let fb = match Framebuffer::firmware(base, mode, ram) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!("bcm2835-fb: cannot map {:#x}: {:?}", base, e);
+            return false;
+        }
+    };
+    // In GPU memory (the usual case) it is mapped write-combining: nothing to clean. Should the
+    // firmware ever hand out ARM RAM, the GPU still does not snoop our caches.
+    let d = LinearFb::new(Source::Bcm2835, fb, ram);
+    display::register(crate::drivers::virtio::leak(d));
+    true
+}
+
 /// `res=WxH` from the command line, if sane.
 fn boot_res() -> Option<(u32, u32)> {
     let (w, h) = bootargs::value("res")?.split_once(['x', 'X'])?;
@@ -242,6 +266,7 @@ impl DisplayDevice for LinearFb {
     fn name(&self) -> &'static str {
         match self.source {
             Source::Simplefb => "simplefb",
+            Source::Bcm2835 => "bcm2835-fb",
             Source::Ramfb { .. } => "ramfb",
         }
     }
@@ -251,7 +276,7 @@ impl DisplayDevice for LinearFb {
     }
 
     fn fixed_mode(&self) -> bool {
-        matches!(self.source, Source::Simplefb)
+        matches!(self.source, Source::Simplefb | Source::Bcm2835)
     }
 
     fn direct_scanout(&self) -> bool {

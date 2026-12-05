@@ -20,7 +20,8 @@
 //!
 //! Drivers, in order of preference ([`init`], late-init stage `display`, after virtio): virtio-gpu
 //! (registers itself while virtio devices are probed), a firmware `simple-framebuffer` from the
-//! device tree, QEMU `ramfb` (through fw_cfg), else headless. `display=virtio|simplefb|ramfb|none`
+//! device tree, a framebuffer from the Raspberry Pi firmware's mailbox ([`super::bcm2835_fb`]),
+//! QEMU `ramfb` (through fw_cfg), else headless. `display=virtio|simplefb|bcm2835|ramfb|none`
 //! on the kernel command line forces one (or none). The two framebuffer drivers
 //! ([`super::lfb`]) have no hardware cursor ([`DisplayDevice::has_hw_cursor`]) and the firmware
 //! one cannot change mode ([`DisplayDevice::fixed_mode`]).
@@ -499,7 +500,7 @@ pub(crate) fn update_screen_size(m: ModeInfo) {
 }
 
 /// Display drivers `display=` may name.
-const KINDS: [&str; 4] = ["virtio", "simplefb", "ramfb", "none"];
+const KINDS: [&str; 5] = ["virtio", "simplefb", "bcm2835", "ramfb", "none"];
 
 /// May the driver of kind `kind` (`virtio`, `simplefb`, `ramfb`) take the display? Yes unless
 /// `display=` names another (an unknown value is ignored, with a warning from [`init`]).
@@ -518,12 +519,15 @@ pub fn init() {
         && !KINDS.contains(&k)
     {
         warn!(
-            "display: unknown display={} ignored (virtio, simplefb, ramfb or none)",
+            "display: unknown display={} ignored (virtio, simplefb, bcm2835, ramfb or none)",
             k
         );
     }
     if get().is_none() && wanted("simplefb") {
         super::lfb::probe_simplefb();
+    }
+    if get().is_none() && wanted("bcm2835") {
+        super::bcm2835_fb::probe();
     }
     if get().is_none() && wanted("ramfb") {
         super::lfb::probe_ramfb();

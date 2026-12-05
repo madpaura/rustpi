@@ -33,6 +33,12 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::partition::init,
     },
     InitStage {
+        name: "bcm2835-mbox",
+        run: || {
+            crate::drivers::bcm2835_mbox::init(crate::dtb::get());
+        },
+    },
+    InitStage {
         name: "display",
         run: crate::drivers::display::init,
     },

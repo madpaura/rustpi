@@ -138,6 +138,15 @@ pub fn tree() -> Tree {
     );
     r.set_prop("interrupts", &cells(&[2, 29]));
 
+    let m = dev(
+        soc,
+        "mailbox@7e00b880",
+        &["brcm,bcm2835-mbox"],
+        &[(0x7e00_b880, 0x40)],
+    );
+    m.set_prop("interrupts", &cells(&[0, 1]));
+    m.set_prop("#mbox-cells", &cells(&[0]));
+
     let w = dev(
         soc,
         "watchdog@7e100000",

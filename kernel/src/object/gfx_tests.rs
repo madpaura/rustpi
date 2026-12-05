@@ -186,8 +186,11 @@ ktest!(
         let d = Display::new(dev);
         let vm = crate::proc::Vm::new().expect("vm");
         let rw = prot::READ | prot::WRITE;
+        // Framebuffer memory outside RAM (a firmware one, e.g. the Raspberry Pi's in GPU memory)
+        // is never mapped cacheable, not even by default.
+        let default = dev.framebuffer().uncached().then_some(MapFlags::UNCACHED);
         for (cache, want) in [
-            (dabi::CACHE_DEFAULT, None),
+            (dabi::CACHE_DEFAULT, default),
             (dabi::CACHE_WRITE_COMBINE, Some(MapFlags::UNCACHED)),
             (dabi::CACHE_DEVICE, Some(MapFlags::DEVICE)),
         ] {

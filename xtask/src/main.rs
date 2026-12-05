@@ -93,8 +93,9 @@ commands:
 options:
   --release             release profile
   --board virt|rpi3     machine (default virt): `rpi3` is QEMU `-M raspi3b` (BCM2837, 4 Cortex-A53,
-                        1 GiB, TCG only, no virtio, serial only; a generated device tree
-                        target/vibeos/<profile>/rpi3.dtb); for build, run and test; refuses --uefi,
+                        1 GiB, TCG only, no virtio; display from the firmware mailbox, no input;
+                        a generated device tree target/vibeos/<profile>/rpi3.dtb); for build, run,
+                        test and screenshot; refuses --uefi,
                         --bus pci, --ssh, --gpu (other than none), --disk, --hostfwd, --relay,
                         --agent-key, and --smp/--mem other than 4 CPUs / 1024 MiB
   --selftest            build/run/screenshot: the test configuration (kernel self-tests and
@@ -1080,10 +1081,12 @@ fn main() -> ExitCode {
         eprintln!("xtask: {e}");
         return ExitCode::FAILURE;
     }
-    if matches!(cmd.as_str(), "screenshot" | "e2e" | "fstest" | "image")
+    if matches!(cmd.as_str(), "e2e" | "fstest" | "image")
         && args.windows(2).any(|w| w[0] == "--board" && w[1] == "rpi3")
     {
-        eprintln!("xtask: {cmd} does not support --board rpi3 yet (build, run and test do)");
+        eprintln!(
+            "xtask: {cmd} does not support --board rpi3 yet (build, run, test and screenshot do)"
+        );
         return ExitCode::FAILURE;
     }
     // Commands with their own positional arguments (they use `parse` for the common options).
