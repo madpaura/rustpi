@@ -391,6 +391,29 @@ fn main() {
         m.start();
     }
 
+    // Wall clock from the network on a machine without a real-time clock (`/bin/ntp` exits at
+    // once where the clock already runs). Its authority: `MANAGE` only (setting the clock);
+    // its output goes to the console. Not in test boots (above): those never reach the net.
+    if value(&args, "ntp") != Some("off") && vibe_rt::fs::stat("/bin/ntp").is_ok() {
+        let mut cmd = Command::new("/bin/ntp");
+        if let Some(c) = console.as_ref() {
+            for _ in 0..2 {
+                if let Ok(d) = c.duplicate(rights::SAME) {
+                    cmd = cmd.handle(d);
+                }
+            }
+        }
+        if let Some(r) = root
+            .as_ref()
+            .and_then(|r| r.duplicate(rights::BASIC | rights::MANAGE).ok())
+        {
+            cmd = cmd.handle(r);
+        }
+        if let Err(e) = cmd.spawn() {
+            println!("init: cannot start /bin/ntp: {:?}", e);
+        }
+    }
+
     let shell = match console {
         Some(c) if vibe_rt::fs::stat("/bin/sh").is_ok() => {
             let out = c.duplicate(rights::SAME);

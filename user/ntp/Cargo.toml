@@ -1,0 +1,13 @@
+[package]
+name = "ntp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ntp"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-abi = { workspace = true }

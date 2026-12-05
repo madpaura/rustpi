@@ -64,9 +64,42 @@ pub fn init() {
     );
 }
 
-/// Nanoseconds since the Unix epoch (UTC), or `None` without an RTC.
+/// Wall-clock ns minus monotonic ns, once [`set_wall`] has been told the time (machines
+/// without an RTC: NTP).
+static SOFT_OFFSET: SpinLock<Option<i64>> = SpinLock::new(None);
+
+/// Sets the time on a machine without an RTC (the RTC is the authority where there is one).
+/// Returns the step taken, in ns (0 the first time).
+pub fn set_wall(unix_ns: u64) -> Result<i64, crate::object::Error> {
+    if RTC.get().is_some() {
+        return Err(crate::object::Error::UNSUPPORTED);
+    }
+    // 2020-01-01: anything earlier is a broken source, not a time.
+    if unix_ns < 1_577_836_800 * NS as u64 {
+        return Err(crate::object::Error::INVALID);
+    }
+    let off = unix_ns as i64 - time::now_ns() as i64;
+    let mut g = SOFT_OFFSET.lock();
+    let step = g.map_or(0, |old| off - old);
+    let first = g.is_none();
+    *g = Some(off);
+    drop(g);
+    if first {
+        let (y, mo, d, h, mi, s) = civil(unix_ns / NS as u64);
+        info!(
+            "clock: set to {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            y, mo, d, h, mi, s
+        );
+    }
+    Ok(step)
+}
+
+/// Nanoseconds since the Unix epoch (UTC), or `None` without an RTC (or a time set by NTP).
 pub fn wall_ns() -> Option<u64> {
-    let r = RTC.get()?;
+    let Some(r) = RTC.get() else {
+        let off = (*SOFT_OFFSET.lock())?;
+        return Some((time::now_ns() as i64 + off) as u64);
+    };
     let mut off = r.offset.lock();
     let mono = time::now_ns() as i64;
     let lo = r.regs.read32(RTCDR) as i64 * NS;

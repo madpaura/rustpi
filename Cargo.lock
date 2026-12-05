@@ -192,6 +192,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntp"
+version = "0.1.0"
+dependencies = [
+ "vibe-abi",
+ "vibe-rt",
+]
+
+[[package]]
 name = "patch"
 version = "0.1.0"
 dependencies = [

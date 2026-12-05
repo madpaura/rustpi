@@ -81,6 +81,7 @@ pub fn name(nr: u64) -> &'static str {
         sys::INPUT_DEVICES => "input_devices",
         sys::INPUT_INFO => "input_info",
         sys::CLOCK_WALL => "clock_wall",
+        sys::CLOCK_SET => "clock_set",
         sys::FS_MKDIR => "fs_mkdir",
         sys::FS_UNLINK => "fs_unlink",
         sys::FS_RMDIR => "fs_rmdir",
