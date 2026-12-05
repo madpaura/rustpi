@@ -36,6 +36,10 @@ const SW_HEADER: usize = 12;
 const CHAN_CONTROL: u8 = 0;
 const CHAN_EVENT: u8 = 1;
 const CHAN_DATA: u8 = 2;
+/// Superframes: a frame on this channel with [`GLOM_DESC`] set lists the lengths of the
+/// sub-frames packed into the next transfer.
+const CHAN_GLOM: u8 = 3;
+const GLOM_DESC: u8 = 0x80;
 
 const BCDC_HEADER: usize = 16;
 const BCDC_FLAG_ERROR: u32 = 1 << 0;
@@ -86,6 +90,22 @@ pub struct Bus {
     tx_max: u8,
     ioctl_id: u16,
     pending: VecDeque<Rx>,
+    pub stats: Stats,
+}
+
+/// Counters for diagnosis (logged by the driver while traffic flows).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Frames read per SDPCM channel (0 control, 1 event, 2 data, 3 glom, other).
+    pub rx: [u64; 5],
+    pub tx: u64,
+    /// Sends that had to wait for the firmware's credit, and the longest wait (us).
+    pub credit_waits: u64,
+    pub credit_wait_max_us: u64,
+    /// Reads with no frame (empty FIFO at the first tag).
+    pub empty: u64,
+    /// Frames that did not parse (the FIFO was resynchronised, the firmware asked to resend).
+    pub rxfail: u64,
 }
 
 fn le32(b: &[u8], o: usize) -> u32 {
@@ -111,6 +131,7 @@ impl Bus {
             tx_max: 4,
             ioctl_id: 0,
             pending: VecDeque::new(),
+            stats: Stats::default(),
         }
     }
 
@@ -121,6 +142,9 @@ impl Bus {
 
     fn send(&mut self, chan: u8, payload: &[u8]) -> Result<(), BusError> {
         let start = Instant::now();
+        if !self.have_credit() {
+            self.stats.credit_waits += 1;
+        }
         while !self.have_credit() {
             if start.elapsed() > IOCTL_TIMEOUT {
                 return Err(BusError::Timeout);
@@ -130,6 +154,9 @@ impl Bus {
                 sched::sleep(Duration::from_millis(1));
             }
         }
+        let waited = start.elapsed().as_micros() as u64;
+        self.stats.credit_wait_max_us = self.stats.credit_wait_max_us.max(waited);
+        self.stats.tx += 1;
         let len = SW_HEADER + payload.len();
         let mut f = vec![0u8; transfer_len(len)];
         f[0..2].copy_from_slice(&(len as u16).to_le_bytes());
@@ -144,6 +171,7 @@ impl Bus {
     }
 
     /// Reads one frame from the FIFO; `None` at a zero-length tag (nothing more).
+    /// Reads one frame from the FIFO; returns its channel byte (channel and flags) and payload.
     fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, BusError> {
         let mut head = [0u8; FIRST_READ];
         self.h.cmd53(false, 2, F2_ADDR, &mut head, F2_BLOCK, true)?;
@@ -162,17 +190,102 @@ impl Bus {
                 .cmd53(false, 2, F2_ADDR, &mut f[FIRST_READ..], F2_BLOCK, true)?;
         }
         f.truncate(len);
+        self.header(&f).map(Some)
+    }
+
+    /// A frame's SDPCM header (`f` truncated to its tag's length): credit, channel byte and
+    /// payload.
+    fn header(&mut self, f: &[u8]) -> Result<(u8, Vec<u8>), BusError> {
+        let len = f.len();
+        if len < SW_HEADER {
+            return Err(BusError::Protocol);
+        }
         let max = f[9];
         // A credit window wider than 0x40 is a firmware glitch: ignore it.
         if max.wrapping_sub(self.tx_seq) <= 0x40 {
             self.tx_max = max;
         }
-        let chan = f[5] & 0x0f;
         let doff = f[7] as usize;
         if doff < SW_HEADER || doff > len {
             return Err(BusError::Protocol);
         }
-        Ok(Some((chan, f.split_off(doff))))
+        Ok((f[5], f[doff..].to_vec()))
+    }
+
+    /// After a glom descriptor (`desc`: the sub-frames' lengths, 16-bit each): reads the
+    /// superframe in one transfer and splits it into its frames.
+    fn read_superframe(
+        &mut self,
+        desc: &[u8],
+        out: &mut Vec<(u8, Vec<u8>)>,
+    ) -> Result<(), BusError> {
+        let lens: Vec<usize> = desc
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c) as usize)
+            .filter(|&l| l > 0)
+            .collect();
+        let total: usize = lens.iter().sum();
+        if total == 0 || total > 64 * 1024 {
+            return Err(BusError::Protocol);
+        }
+        // Read whole blocks: the firmware pads the superframe to them.
+        let mut buf = vec![0u8; total.next_multiple_of(F2_BLOCK)];
+        self.h.cmd53(false, 2, F2_ADDR, &mut buf, F2_BLOCK, true)?;
+        // The superframe's own header (channel 3) comes first; the first sub-frame starts at
+        // its data offset, inside the first listed chunk.
+        let stag = u16::from_le_bytes([buf[0], buf[1]]);
+        let scheck = u16::from_le_bytes([buf[2], buf[3]]);
+        let sdoff = buf[7] as usize;
+        if stag ^ scheck != 0xffff || buf[5] & 0x0f != CHAN_GLOM || sdoff < SW_HEADER {
+            return Err(BusError::Protocol);
+        }
+        let max = buf[9];
+        if max.wrapping_sub(self.tx_seq) <= 0x40 {
+            self.tx_max = max;
+        }
+        let mut off = 0;
+        for (i, l) in lens.into_iter().enumerate() {
+            let skip = if i == 0 { sdoff } else { 0 };
+            let Some(sub) = buf.get(off + skip..off + l) else {
+                return Err(BusError::Protocol);
+            };
+            off += l;
+            if sub.len() < SW_HEADER {
+                return Err(BusError::Protocol);
+            }
+            let tag = u16::from_le_bytes([sub[0], sub[1]]) as usize;
+            let check = u16::from_le_bytes([sub[2], sub[3]]);
+            if tag as u16 ^ check != 0xffff || tag > sub.len() {
+                return Err(BusError::Protocol);
+            }
+            out.push(self.header(&sub[..tag])?);
+        }
+        Ok(())
+    }
+
+    /// After a frame that did not parse: abort function 2's transfer, terminate the frame in
+    /// the FIFO, wait for it to drain, and ask the firmware to send it again (NAK), so the next
+    /// read starts at a frame boundary.
+    fn rxfail(&mut self) {
+        const CCCR_IOABORT: u32 = 0x06;
+        const SBSDIO_FUNC1_FRAMECTRL: u32 = 0x1000d;
+        const SFC_RF_TERM: u8 = 1 << 0;
+        const SBSDIO_FUNC1_RFRAMEBCHI: u32 = 0x1001b;
+        const SBSDIO_FUNC1_RFRAMEBCLO: u32 = 0x1001c;
+        const SMB_NAK: u32 = 1 << 0;
+        self.stats.rxfail += 1;
+        let _ = self.h.cmd52_write(0, CCCR_IOABORT, 2);
+        let _ = self.h.cmd52_write(1, SBSDIO_FUNC1_FRAMECTRL, SFC_RF_TERM);
+        for _ in 0..0xff {
+            let hi = self.h.cmd52_read(1, SBSDIO_FUNC1_RFRAMEBCHI).unwrap_or(0);
+            let lo = self.h.cmd52_read(1, SBSDIO_FUNC1_RFRAMEBCLO).unwrap_or(0);
+            if hi == 0 && lo == 0 {
+                break;
+            }
+        }
+        let _ = self.chip.write32(&self.h, SDIO_TOSBMAILBOX, SMB_NAK);
     }
 
     /// Reads the firmware's interrupt status and every frame it announces. Control answers are
@@ -190,10 +303,33 @@ impl Bus {
         if st & (I_HMB_FRAME_IND | I_HMB_FC_CHANGE) == 0 {
             return Ok(answers);
         }
+        let mut frames = Vec::new();
         for _ in 0..64 {
-            let Some((chan, p)) = self.read_frame()? else {
-                break;
+            let r = match self.read_frame() {
+                Ok(Some((cb, p))) if cb & 0x0f == CHAN_GLOM => {
+                    self.stats.rx[3] += 1;
+                    if cb & GLOM_DESC == 0 {
+                        Err(BusError::Protocol) // a superframe without its descriptor
+                    } else {
+                        self.read_superframe(&p, &mut frames)
+                    }
+                }
+                Ok(Some(f)) => {
+                    frames.push(f);
+                    Ok(())
+                }
+                Ok(None) => break,
+                Err(e) => Err(e),
             };
+            if r.is_err() {
+                // Keep what was read; resynchronise the FIFO for the next one.
+                self.rxfail();
+                break;
+            }
+        }
+        for (cb, p) in frames {
+            let chan = cb & 0x0f;
+            self.stats.rx[(chan as usize).min(4)] += 1;
             match chan {
                 CHAN_CONTROL => answers.push(p),
                 CHAN_EVENT | CHAN_DATA if p.len() >= BDC_HEADER => {

@@ -173,6 +173,10 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         for p in &progs {
             cmd.args(["-p", p]);
         }
+        if SCREENCAST.load(std::sync::atomic::Ordering::Relaxed) {
+            cmd.args(["--features", "compositor/screencast"]);
+            eprintln!("xtask: debug screencast server in the compositor (port 7070, no authentication)");
+        }
         if release {
             cmd.arg("--release");
         }
@@ -220,6 +224,9 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
     );
     Ok(out)
 }
+
+/// `--screencast`: the compositor's debug capture server (`cargo xtask capture`).
+pub static SCREENCAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Raspberry Pi builds: install the WiFi chip's firmware (see [`wifi_firmware`]).
 pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

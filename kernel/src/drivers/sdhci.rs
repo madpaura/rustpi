@@ -156,8 +156,18 @@ impl Sdhci {
     }
 
     /// Lets the card's interrupt reach the interrupt line (or not).
+    ///
+    /// Both the status enable and the line enable move: this controller latches the card
+    /// interrupt's status, and only clearing its status enable clears it (as Linux's SDHCI
+    /// driver does); masking the line alone left it asserted (an interrupt storm).
     pub fn set_card_irq(&self, on: bool) {
-        self.wr(IRPT_EN, if on { INT_CARD } else { 0 });
+        if on {
+            self.wr(IRPT_MASK, INT_ALL);
+            self.wr(IRPT_EN, INT_CARD);
+        } else {
+            self.wr(IRPT_EN, 0);
+            self.wr(IRPT_MASK, INT_ALL & !INT_CARD);
+        }
     }
 
     pub fn version(&self) -> u32 {
@@ -398,4 +408,7 @@ impl Sdhci {
 /// has serviced the card and calls [`Sdhci::set_card_irq`] again (the line is level).
 pub fn mask_card_irq(regs: &MmioRegion) {
     regs.write32(IRPT_EN, 0);
+    // The BCM2835's gap between register writes (two SD clocks; 1 us covers 2 MHz and up).
+    pause(Duration::from_micros(1));
+    regs.write32(IRPT_MASK, INT_ALL & !INT_CARD);
 }

@@ -14,3 +14,8 @@ vibe-gfx = { workspace = true }
 vibe-ui = { workspace = true }
 vibe-proto = { workspace = true }
 vibe-wm = { workspace = true }
+vibe-flate = { workspace = true, optional = true }
+
+[features]
+# Debug only: stream the screen over TCP to `cargo xtask capture` (no authentication).
+screencast = ["dep:vibe-flate"]

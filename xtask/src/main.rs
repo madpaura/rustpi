@@ -1,6 +1,7 @@
 //! vibeOS build tool: `cargo xtask <build|run|test> [options]`.
 
 mod agentkey;
+mod capture;
 mod consolecheck;
 mod disk;
 mod e2e;
@@ -253,6 +254,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         match a.as_str() {
             "--release" => o.release = true,
             "--selftest" => SELFTEST.store(true, Ordering::Relaxed),
+            "--screencast" => userland::SCREENCAST.store(true, Ordering::Relaxed),
             "--tcg" => o.tcg = true,
             "--headless" => o.headless = true,
             "--smp" => {
@@ -1129,6 +1131,7 @@ fn main() -> ExitCode {
         "relay" => Some(relay::main(&args[1..])),
         "rpi3-sd" => Some(rpi3_sd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
+        "capture" => Some(capture::main(&args[1..])),
         _ => None,
     };
     if let Some(r) = own {

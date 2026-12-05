@@ -158,6 +158,17 @@ fn thread(pa: usize, irq: Option<dtb::IrqSpec>) {
         warn!("wifi: cannot use the controller's interrupt: polling");
     }
     super::net::register(wlan);
+    if crate::bootargs::has("wifiscan") {
+        // Test aid: one scan at boot (firmware events, hence card interrupts, without a UI).
+        let _ = sched::spawn("wifi-scan", || {
+            if let Some(w) = get() {
+                match w.scan() {
+                    Ok(v) => info!("wifi: boot scan: {} networks", v.len()),
+                    Err(e) => warn!("wifi: boot scan failed: {:?}", e),
+                }
+            }
+        });
+    }
     info!(
         "wifi: wlan0 ready ({})",
         if irq_ok { "interrupt driven" } else { "polled" }
@@ -225,6 +236,12 @@ fn configure(bus: &mut sdpcm::Bus) -> Result<[u8; 6], sdpcm::BusError> {
     // exchange waits for its next wake-up (a download crawls at a few hundred bytes/s). The
     // Pi runs on mains power.
     bus.set_u32(WLC_SET_PM, 0)?;
+    // One frame per transfer: the firmware's receive superframes ("glom", SDPCM channel 3) are
+    // not decoded here.
+    match bus.set_var_u32("bus:rxglom", 0) {
+        Ok(()) => info!("wifi: receive glomming off"),
+        Err(e) => warn!("wifi: cannot turn receive glomming off: {:?}", e),
+    }
     Ok(mac)
 }
 

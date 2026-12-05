@@ -92,6 +92,7 @@ pub struct Wlan {
     missed: AtomicU64,
     /// The interrupt handler is installed ([`Wlan::irq_installed`]); else the thread polls.
     irq_live: AtomicBool,
+    irqs: AtomicU64,
 }
 
 // SAFETY: `tx_buf` is only touched between `tx_slot` and `tx_commit`, which the network stack
@@ -142,6 +143,7 @@ impl Wlan {
             irq_regs,
             missed: AtomicU64::new(0),
             irq_live: AtomicBool::new(false),
+            irqs: AtomicU64::new(0),
         }
     }
 
@@ -153,6 +155,7 @@ impl Wlan {
 
     /// The SDIO controller's interrupt (IRQ context): the card has something for us.
     pub fn on_irq(&self) {
+        self.irqs.fetch_add(1, Ordering::Relaxed);
         if let Some(r) = &self.irq_regs {
             super::super::sdhci::mask_card_irq(r);
         }
@@ -162,6 +165,9 @@ impl Wlan {
     /// The driver thread: frames both ways, events, reconnection. Never returns.
     pub fn run(&'static self) -> ! {
         let mut errors = 0u32;
+        let mut shown = sdpcm::Stats::default();
+        let mut shown_at = Instant::now();
+        let mut irqs_shown = 0u64;
         let irq = self.irq_live.load(Ordering::Acquire);
         let mut woken = true;
         loop {
@@ -217,6 +223,30 @@ impl Wlan {
                 if irq && !busy {
                     // Serviced: let the next interrupt through.
                     bus.h.set_card_irq(true);
+                }
+                // Diagnosis: every 10 s while frames move.
+                if bus.stats != shown && shown_at.elapsed() >= Duration::from_secs(10) {
+                    let s = bus.stats;
+                    let irqs = self.irqs.load(Ordering::Relaxed);
+                    info!(
+                        "wifi: stats rx ctl {} ev {} data {} glom {} other {} rxfail {} | tx {} credit-waits {} (max {} us) | irqs {} missed {} rx-dropped {}",
+                        s.rx[0] - shown.rx[0],
+                        s.rx[1] - shown.rx[1],
+                        s.rx[2] - shown.rx[2],
+                        s.rx[3] - shown.rx[3],
+                        s.rx[4] - shown.rx[4],
+                        s.rxfail - shown.rxfail,
+                        s.tx - shown.tx,
+                        s.credit_waits - shown.credit_waits,
+                        s.credit_wait_max_us,
+                        irqs - irqs_shown,
+                        self.missed.load(Ordering::Relaxed),
+                        self.rx_dropped.load(Ordering::Relaxed)
+                    );
+                    shown = s;
+                    irqs_shown = irqs;
+                    bus.stats.credit_wait_max_us = 0;
+                    shown_at = Instant::now();
                 }
             }
             if got > 0 || self.tx_blocked.swap(false, Ordering::AcqRel) {

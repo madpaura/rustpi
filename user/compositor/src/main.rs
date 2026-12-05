@@ -33,6 +33,8 @@ mod clients;
 mod input;
 mod options;
 mod prefs;
+#[cfg(feature = "screencast")]
+mod screencast;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -165,6 +167,9 @@ struct Compositor {
     start_ns: u64,
     /// Last logged window list and launcher / switcher state (`wmlog`).
     wm_seen: (Vec<vibe_wm::WindowInfo>, bool, bool),
+    /// Debug builds with `--screencast`: the capture server ([`screencast`]).
+    #[cfg(feature = "screencast")]
+    cast: Option<screencast::Cast>,
 }
 
 fn main() -> i32 {
@@ -317,6 +322,8 @@ fn main() -> i32 {
         first_frame: true,
         start_ns,
         wm_seen: (Vec::new(), false, false),
+        #[cfg(feature = "screencast")]
+        cast: screencast::Cast::start(),
     };
     c.setup_cursor();
     c.run()
@@ -442,6 +449,13 @@ impl Compositor {
             Ok(_) => self.in_flight = Some((t1, key)),
             Err(e) => println!("compositor: present failed: {:?}", e),
         }
+        #[cfg(feature = "screencast")]
+        if let Some(c) = &mut self.cast {
+            let rs: Vec<(u32, u32, u32, u32)> =
+                self.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
+            let (fw, fh, fs) = (self.fb.width(), self.fb.height(), self.fb.stride());
+            c.presented(self.fb.pixels(), fw, fh, fs, &rs);
+        }
         // Only settled states (no animation in progress).
         if self.opts.wmlog && !self.eng.wants_frame() {
             self.log_windows();
@@ -501,11 +515,25 @@ impl Compositor {
             }
             self.items.push(wait_item(&c.ch, s));
         }
+        // Last, so the clients' indices stay 4.. .
+        #[cfg(feature = "screencast")]
+        if let Some(c) = &self.cast {
+            self.items
+                .push(wait_item(c.channel(), screencast::SIGNALS));
+        }
         wait_many(&mut self.items, None)
     }
 
     /// Handles everything the wait reported.
     fn dispatch(&mut self) {
+        #[cfg(feature = "screencast")]
+        if let Some(c) = &mut self.cast
+            && self.items.last().is_some_and(|i| i.observed & screencast::SIGNALS != 0)
+            && self.items.len() == 5 + self.clients.len()
+        {
+            let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());
+            c.poked(self.fb.pixels(), w, h, stride);
+        }
         let (_, now) = self.now();
         if self.items[3].observed & signals::PRESENT_DONE != 0
             && let Some((t, key)) = self.in_flight.take()

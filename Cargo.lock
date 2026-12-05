@@ -43,6 +43,7 @@ dependencies = [
 name = "compositor"
 version = "0.1.0"
 dependencies = [
+ "vibe-flate",
  "vibe-gfx",
  "vibe-proto",
  "vibe-rt",
