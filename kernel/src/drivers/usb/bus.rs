@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 
 use super::dwc2::{Dwc2, EpType, Pid, Target, XferError};
-use super::hid;
+use super::{hid, storage};
 use crate::sync::Event;
 use crate::{info, sched, warn};
 use vibe_usb::desc::{
@@ -58,6 +58,7 @@ struct Device {
     mps0: u16,
     hub: Option<Hub>,
     hids: Vec<hid::Handle>,
+    storage: Vec<storage::Handle>,
 }
 
 impl Device {
@@ -252,6 +253,7 @@ impl Manager {
             mps0,
             hub: None,
             hids: Vec::new(),
+            storage: Vec::new(),
         };
         t = dev.control_target();
         let dd = match control(
@@ -326,6 +328,10 @@ impl Manager {
                     && let Some(h) = hid::attach(hc, &dev.control_target(), iface, &dd)
                 {
                     dev.hids.push(h);
+                } else if iface.class == 8
+                    && let Some(h) = storage::attach(hc, &dev.control_target(), iface)
+                {
+                    dev.storage.push(h);
                 }
             }
         }
@@ -531,6 +537,9 @@ impl Manager {
         let d = self.devices.swap_remove(i);
         for h in d.hids {
             hid::detach(self.hc, h);
+        }
+        for h in d.storage {
+            storage::detach(h);
         }
         if let Some(Hub {
             pipe: Some((c, _pipe)),

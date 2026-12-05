@@ -418,9 +418,11 @@ fn init_card(host: &mut Host) -> Result<(u32, bool, u64), SdError> {
     };
     let hcs = if v2 { 1 << 30 } else { 0 };
     let mut ocr = 0;
+    let mut answered = false;
     let ready = wait(Duration::from_secs(1), || {
         match host.acmd(0, 41, hcs | 0x00ff_8000, Rsp::Short { crc: false }) {
             Ok(r) => {
+                answered = true;
                 ocr = r[0];
                 ocr & (1 << 31) != 0
             }
@@ -428,7 +430,12 @@ fn init_card(host: &mut Host) -> Result<(u32, bool, u64), SdError> {
         }
     });
     if !ready {
-        return Err(SdError::Unsupported);
+        // Nothing answered at all: an empty slot (or not an SD card).
+        return Err(if answered {
+            SdError::Unsupported
+        } else {
+            SdError::Timeout
+        });
     }
     let block_addressed = ocr & (1 << 30) != 0;
     host.cmd(2, 0, Rsp::Long, 0)?;

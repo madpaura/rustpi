@@ -278,7 +278,10 @@ impl DiskFs {
         );
         match Fs::mount(fs.into_device(), mount_options(true)) {
             Ok(f) => g.fs = Some(f),
-            Err(e) => warn!("fs: {}: read-only remount failed ({}); unusable", self.label, e),
+            Err(e) => warn!(
+                "fs: {}: read-only remount failed ({}); unusable",
+                self.label, e
+            ),
         }
     }
 
@@ -313,7 +316,9 @@ impl DiskFs {
         self.stats.commits.fetch_add(1, Ordering::Relaxed);
         self.stats.last_commit_us.store(us, Ordering::Relaxed);
         if background {
-            self.stats.background_commits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .background_commits
+                .fetch_add(1, Ordering::Relaxed);
         }
         self.after(&mut g);
         r.map_err(map_err)
@@ -638,6 +643,9 @@ impl Node for DiskNode {
     }
 }
 
+/// Whether `/data` is mounted (at boot, or later by [`device_added`]).
+static DATA_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Boot: finds the data disk and mounts it at `/data` (see the module docs).
 pub fn mount_data() {
     let want = bootargs::value("data");
@@ -649,7 +657,8 @@ pub fn mount_data() {
         Some(name) => match block::find(name) {
             Some(d) => vec![d],
             None => {
-                warn!("fs: data={}: no such block device", name);
+                // It may still appear (a USB stick): `device_added` mounts it then.
+                info!("fs: data={}: not present (yet)", name);
                 return;
             }
         },
@@ -660,52 +669,78 @@ pub fn mount_data() {
         return;
     }
     for dev in devs {
-        let t = Instant::now();
-        let name = String::from(dev.name());
-        let probe = vibe_fs::probe(&KDev(dev.clone()));
-        let fresh = match probe {
-            Ok(Probe::VibeFs) => false,
-            Ok(Probe::Blank) if !dev.read_only() => {
-                if let Err(e) = DiskFs::format(&dev) {
-                    warn!("fs: {}: format failed: {}", name, e);
-                    continue;
-                }
-                true
-            }
-            Ok(Probe::Blank) => {
-                info!("fs: {}: blank and read-only, skipped", name);
-                continue;
-            }
-            Ok(Probe::Other) => {
-                info!("fs: {}: not a vibe-fs volume, left untouched", name);
-                continue;
-            }
-            Err(e) => {
-                warn!("fs: {}: probe failed: {}", name, e);
-                continue;
-            }
-        };
-        let fs = match DiskFs::mount(dev.clone(), dev.read_only(), true) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("fs: {}: vibe-fs volume does not mount ({}), left untouched", name, e);
-                continue;
-            }
-        };
-        let st = fs.statfs().unwrap_or_default();
-        if super::mount_with("/data", fs.clone(), true).is_err() {
+        if try_mount(dev) {
             return;
         }
-        info!(
-            "fs: /data: {} MiB on {}{}{}, {} MiB free, mounted in {} us",
-            (st.total_blocks * 4096) >> 20,
-            name,
-            if fresh { " (formatted)" } else { "" },
-            if fs.read_only() { " read-only" } else { "" },
-            (st.avail_blocks * 4096) >> 20,
-            t.elapsed().as_micros()
-        );
-        return;
     }
     info!("fs: no usable data disk, no /data");
+}
+
+/// A block device that appeared after boot (a USB stick): mounted at `/data` by the same rules
+/// if nothing is there yet. Thread context.
+pub fn device_added(dev: Arc<dyn block::BlockDevice>) {
+    if DATA_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    match bootargs::value("data") {
+        Some("none") => return,
+        Some(name) if name != dev.name() => return,
+        _ => {}
+    }
+    try_mount(dev);
+}
+
+/// Mounts `dev` at `/data` if it holds a vibe-fs volume (or is blank and writable: formatted
+/// first). Whether it did.
+fn try_mount(dev: Arc<dyn block::BlockDevice>) -> bool {
+    let t = Instant::now();
+    let name = String::from(dev.name());
+    let probe = vibe_fs::probe(&KDev(dev.clone()));
+    let fresh = match probe {
+        Ok(Probe::VibeFs) => false,
+        Ok(Probe::Blank) if !dev.read_only() => {
+            if let Err(e) = DiskFs::format(&dev) {
+                warn!("fs: {}: format failed: {}", name, e);
+                return false;
+            }
+            true
+        }
+        Ok(Probe::Blank) => {
+            info!("fs: {}: blank and read-only, skipped", name);
+            return false;
+        }
+        Ok(Probe::Other) => {
+            info!("fs: {}: not a vibe-fs volume, left untouched", name);
+            return false;
+        }
+        Err(e) => {
+            warn!("fs: {}: probe failed: {}", name, e);
+            return false;
+        }
+    };
+    let fs = match DiskFs::mount(dev.clone(), dev.read_only(), true) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!(
+                "fs: {}: vibe-fs volume does not mount ({}), left untouched",
+                name, e
+            );
+            return false;
+        }
+    };
+    let st = fs.statfs().unwrap_or_default();
+    if super::mount_with("/data", fs.clone(), true).is_err() {
+        return false;
+    }
+    DATA_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
+    info!(
+        "fs: /data: {} MiB on {}{}{}, {} MiB free, mounted in {} us",
+        (st.total_blocks * 4096) >> 20,
+        name,
+        if fresh { " (formatted)" } else { "" },
+        if fs.read_only() { " read-only" } else { "" },
+        (st.avail_blocks * 4096) >> 20,
+        t.elapsed().as_micros()
+    );
+    true
 }
