@@ -18,6 +18,9 @@ const TAG_SET_DEPTH: u32 = 0x0004_8005;
 const TAG_SET_PIXEL_ORDER: u32 = 0x0004_8006;
 const TAG_ALLOCATE_BUFFER: u32 = 0x0004_0001;
 const TAG_GET_PITCH: u32 = 0x0004_0008;
+const TAG_GET_OVERSCAN: u32 = 0x0004_000a;
+const TAG_SET_OVERSCAN: u32 = 0x0004_800a;
+const TAG_GET_EDID_BLOCK: u32 = 0x0003_0020;
 /// Pixel order 0: blue in the lowest byte (the firmware calls it "BGR").
 const PIXEL_ORDER_BGR: u32 = 0;
 const DEFAULT_SIZE: (u32, u32) = (1280, 800);
@@ -51,14 +54,88 @@ fn size() -> (u32, u32) {
     {
         return (w, h);
     }
-    let mut msg = [0u32; 16];
-    let firmware = mbox::build(&mut msg, &[(TAG_GET_PHYSICAL_SIZE, &[0, 0])])
-        .and_then(|n| mbox::property(&mut msg[..n]).map(|_| n))
-        .ok()
-        .and_then(|n| mbox::find(&msg[..n], TAG_GET_PHYSICAL_SIZE).map(|v| (v[0], v[1])));
+    log_edid();
+    // The firmware's size is the HDMI mode less its overscan border (48 px a side by default):
+    // ask for the whole mode, with no overscan (see `allocate`).
+    let mut msg = [0u32; 24];
+    let firmware = mbox::build(
+        &mut msg,
+        &[
+            (TAG_GET_PHYSICAL_SIZE, &[0, 0]),
+            (TAG_GET_OVERSCAN, &[0; 4]),
+        ],
+    )
+    .and_then(|n| mbox::property(&mut msg[..n]).map(|_| n))
+    .ok()
+    .and_then(|n| {
+        let (w, h) = mbox::find(&msg[..n], TAG_GET_PHYSICAL_SIZE).map(|v| (v[0], v[1]))?;
+        let (t, b, l, r) = mbox::find(&msg[..n], TAG_GET_OVERSCAN)
+            .filter(|v| v.len() >= 4 && v.iter().all(|&x| x <= 512))
+            .map_or((0, 0, 0, 0), |v| (v[0], v[1], v[2], v[3]));
+        if t + b + l + r > 0 {
+            info!(
+                "bcm2835-fb: firmware area {}x{} + overscan {}/{}/{}/{} (top/bottom/left/right)",
+                w, h, t, b, l, r
+            );
+        }
+        Some((w + l + r, h + t + b))
+    });
     match firmware {
         Some((w, h)) if sane(w, h) => (w, h),
         _ => DEFAULT_SIZE,
+    }
+}
+
+/// Logs what the connected display says about itself (EDID block 0, read by the firmware):
+/// its name and preferred mode. Nothing depends on it: the firmware picks the HDMI mode.
+fn log_edid() {
+    let mut msg = [0u32; 48];
+    let mut req = [0u32; 34]; // block number, status, 128 bytes
+    req[0] = 0;
+    let Some(v) = mbox::build(&mut msg, &[(TAG_GET_EDID_BLOCK, &req)])
+        .and_then(|n| mbox::property(&mut msg[..n]).map(|_| n))
+        .ok()
+        .and_then(|n| mbox::find(&msg[..n], TAG_GET_EDID_BLOCK).map(|v| v.to_vec()))
+    else {
+        return; // no display, or a firmware (QEMU) without EDID
+    };
+    if v.len() < 34 || v[1] != 0 {
+        return;
+    }
+    let edid: alloc::vec::Vec<u8> = v[2..34].iter().flat_map(|w| w.to_le_bytes()).collect();
+    if edid[..8] != [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] {
+        return;
+    }
+    let mut name = alloc::string::String::new();
+    let mut preferred = None;
+    for d in edid[54..126].chunks_exact(18) {
+        let clock = u16::from_le_bytes([d[0], d[1]]) as u32;
+        if clock != 0 && preferred.is_none() {
+            let w = d[2] as u32 | ((d[4] as u32 & 0xf0) << 4);
+            let h = d[5] as u32 | ((d[7] as u32 & 0xf0) << 4);
+            preferred = Some((w, h, clock / 100));
+        } else if clock == 0 && d[3] == 0xfc {
+            name = d[5..18]
+                .iter()
+                .take_while(|&&c| c != b'\n')
+                .map(|&c| {
+                    if c.is_ascii_graphic() || c == b' ' {
+                        c as char
+                    } else {
+                        '?'
+                    }
+                })
+                .collect::<alloc::string::String>()
+                .trim()
+                .into();
+        }
+    }
+    match preferred {
+        Some((w, h, mhz)) => info!(
+            "hdmi: display \"{}\", preferred mode {}x{} ({} MHz pixel clock)",
+            name, w, h, mhz
+        ),
+        None => info!("hdmi: display \"{}\"", name),
     }
 }
 
@@ -72,6 +149,8 @@ fn allocate(w: u32, h: u32) -> Result<(u64, ModeInfo), MboxError> {
             (TAG_SET_VIRTUAL_OFFSET, &[0, 0]),
             (TAG_SET_DEPTH, &[32]),
             (TAG_SET_PIXEL_ORDER, &[PIXEL_ORDER_BGR]),
+            // The whole mode is ours: no border.
+            (TAG_SET_OVERSCAN, &[0, 0, 0, 0]),
             // In: alignment; out: bus address and size.
             (TAG_ALLOCATE_BUFFER, &[crate::mm::PAGE_SIZE as u32, 0]),
             (TAG_GET_PITCH, &[0]),
