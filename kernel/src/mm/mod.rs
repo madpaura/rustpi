@@ -304,7 +304,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         // SAFETY: the new table maps the kernel image, the direct map (stacks, per-CPU data)
         // and the console at the addresses in use; TTBR0 identity mapping is no longer needed.
         unsafe { mmu::set_ttbr1(kernel_ttbr) };
-        mmu::set_ttbr0(empty.as_u64());
+        mmu::leave_identity_map(empty.as_u64());
     });
 
     // Buddy allocator over the whole RAM span. Its metadata (a byte per page) and the kernel

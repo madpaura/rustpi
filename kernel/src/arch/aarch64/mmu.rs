@@ -650,6 +650,26 @@ pub fn set_ttbr0(ttbr: u64) {
     unsafe { asm!("msr ttbr0_el1, {0}", "isb", in(reg) ttbr, options(nostack, preserves_flags)) };
 }
 
+/// Leaves the boot identity map: installs `ttbr` (the empty kernel-only table) and flushes this
+/// CPU's TLB. The identity map's entries are global (they match every ASID), and the CPU may
+/// have walked it speculatively until the switch: one left in the TLB would answer for a user
+/// process at the same virtual address (seen on the Pi booted from its card: the kernel at
+/// physical 0x200000, init's code at virtual 0x200000 ran the kernel's bytes and faulted).
+pub fn leave_identity_map(ttbr: u64) {
+    // SAFETY: as `set_ttbr0`; TLB maintenance only (local: each CPU leaves its own).
+    unsafe {
+        asm!(
+            "msr ttbr0_el1, {0}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            in(reg) ttbr,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
 pub fn ttbr0() -> u64 {
     let v: u64;
     // SAFETY: reading a system register.

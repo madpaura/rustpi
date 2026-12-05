@@ -152,7 +152,8 @@ fn start_cpu(index: usize, mpidr: u64, method: Method) -> bool {
 extern "C" fn secondary_main(index: usize) -> ! {
     let c = percpu::get(index);
     crate::arch::cpu::enable_dit(!crate::arch::cpu::dit_on());
-    mmu::set_ttbr0(mm::vm::kernel_only_ttbr0());
+    // The identity map got this CPU's MMU on: leave it, with its TLB entries.
+    mmu::leave_identity_map(mm::vm::kernel_only_ttbr0());
     irq::init_cpu();
     time::timer::init_cpu();
     let stack = STACKS.lock()[index].take();
