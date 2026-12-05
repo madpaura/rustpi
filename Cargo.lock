@@ -126,6 +126,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gfxbench"
+version = "0.1.0"
+dependencies = [
+ "vibe-gfx",
+ "vibe-rt",
+]
+
+[[package]]
 name = "gfxdemo"
 version = "0.1.0"
 dependencies = [

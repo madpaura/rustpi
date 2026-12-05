@@ -87,6 +87,30 @@ mod span;
 mod surface;
 mod text;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+
+/// The row kernels with an explicit NEON/scalar choice and the NEON check, for benchmarks and
+/// tests (`/bin/gfxbench`, the userspace suite). Not an API for drawing.
+#[doc(hidden)]
+pub mod kernels {
+    pub use crate::span::{
+        NEON, blend_mask_span_with, blend_over_opacity_span_with, blend_over_span_with,
+        blend_solid_with,
+    };
+
+    /// Compares every NEON kernel with its scalar original on random premultiplied rows.
+    pub fn neon_check(rounds: u32) -> Result<(), alloc::string::String> {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return crate::neon::check(rounds);
+        #[allow(unreachable_code)]
+        {
+            let _ = rounds;
+            Ok(())
+        }
+    }
+}
+
 pub use blit::{BlitMode, Filter};
 pub use color::{blend_over, mul_alpha, Color};
 pub use font::{Font, FontError, GlyphBitmap, GlyphId, GlyphMetrics, LineMetrics, MAX_GLYPH_SIZE};

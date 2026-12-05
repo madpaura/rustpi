@@ -5,14 +5,30 @@
 
 use crate::color::{blend_over, mul_alpha};
 
-/// Pixels checked together by the opacity fast paths.
+/// Pixels checked together by the opacity fast paths (the NEON kernels' group size too).
 const CHUNK: usize = 16;
+
+/// The NEON kernels ([`crate::neon`]) are used: aarch64 programs.
+pub const NEON: bool = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
 
 /// Source-over of a solid premultiplied color across a span.
 #[inline]
 pub(crate) fn blend_solid(dst: &mut [u32], c: u32) {
+    blend_solid_with(dst, c, NEON)
+}
+
+/// [`blend_solid`], NEON or not (benchmarks and the NEON check).
+pub fn blend_solid_with(dst: &mut [u32], c: u32, neon: bool) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: this build has NEON (`cfg(target_feature = "neon")`).
+    let done = if neon { unsafe { crate::neon::blend_solid(dst, c) } } else { 0 };
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    let done = {
+        let _ = neon;
+        0
+    };
     let ia = 255 - (c >> 24);
-    for d in dst {
+    for d in &mut dst[done..] {
         *d = c + mul_alpha(*d, ia);
     }
 }
@@ -38,6 +54,11 @@ fn blend_chunk(d: &mut [u32], s: &[u32]) {
 /// chunks that are fully transparent are skipped, which makes typical window content (opaque
 /// interior, transparent corners/shadows) close to memcpy speed.
 pub(crate) fn blend_over_span(dst: &mut [u32], src: &[u32]) {
+    blend_over_span_with(dst, src, NEON)
+}
+
+/// [`blend_over_span`], NEON or not.
+pub fn blend_over_span_with(dst: &mut [u32], src: &[u32], neon: bool) {
     let n = dst.len().min(src.len());
     let (dst, src) = (&mut dst[..n], &src[..n]);
     let (dc, drem) = dst.as_chunks_mut::<CHUNK>();
@@ -52,21 +73,55 @@ pub(crate) fn blend_over_span(dst: &mut [u32], src: &[u32]) {
         if and >= 0xFF00_0000 {
             d.copy_from_slice(s);
         } else if or != 0 {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            if neon {
+                // SAFETY: this build has NEON (`cfg(target_feature = "neon")`).
+                unsafe { crate::neon::blend_over(d, s) };
+                continue;
+            }
             blend_chunk(d, s);
         }
     }
+    let _ = neon;
     blend_chunk(drem, srem);
 }
 
 /// Source-over of `src` scaled by a global `opacity` (0..=255).
 pub(crate) fn blend_over_opacity_span(dst: &mut [u32], src: &[u32], opacity: u32) {
-    for (d, &s) in dst.iter_mut().zip(src) {
+    blend_over_opacity_span_with(dst, src, opacity, NEON)
+}
+
+/// [`blend_over_opacity_span`], NEON or not.
+pub fn blend_over_opacity_span_with(dst: &mut [u32], src: &[u32], opacity: u32, neon: bool) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: this build has NEON (`cfg(target_feature = "neon")`).
+    let done = if neon { unsafe { crate::neon::blend_over_opacity(dst, src, opacity) } } else { 0 };
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    let done = {
+        let _ = neon;
+        0
+    };
+    for (d, &s) in dst[done..].iter_mut().zip(&src[done.min(src.len())..]) {
         *d = blend_over(*d, mul_alpha(s, opacity));
     }
 }
 
 /// Paints color `c` through an 8-bit coverage mask (`mask.len() == dst.len()`).
 pub(crate) fn blend_mask_span(dst: &mut [u32], mask: &[u8], c: u32) {
+    blend_mask_span_with(dst, mask, c, NEON)
+}
+
+/// [`blend_mask_span`], NEON or not.
+pub fn blend_mask_span_with(dst: &mut [u32], mask: &[u8], c: u32, neon: bool) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: this build has NEON (`cfg(target_feature = "neon")`).
+    let done = if neon { unsafe { crate::neon::blend_mask(dst, mask, c, c >= 0xFF00_0000) } } else { 0 };
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    let done = {
+        let _ = neon;
+        0
+    };
+    let (dst, mask) = (&mut dst[done..], &mask[done.min(mask.len())..]);
     if c >= 0xFF00_0000 {
         // Opaque color: full coverage is a plain store, zero coverage leaves dst alone.
         for (d, &m) in dst.iter_mut().zip(mask) {
@@ -84,6 +139,27 @@ pub(crate) fn blend_mask_span(dst: &mut [u32], mask: &[u8], c: u32) {
 
 /// Like [`blend_mask_span`] but maps every coverage value through `lut` first (text gamma).
 pub(crate) fn blend_mask_span_lut(dst: &mut [u32], mask: &[u8], lut: &[u8; 256], c: u32) {
+    // NEON: map the coverage through the table in groups, then blend those (the translucent
+    // formula, which is the one this kernel uses: `255 - s.a`).
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let dst = {
+        let n = dst.len().min(mask.len()) / CHUNK * CHUNK;
+        let mut mapped = [0u8; CHUNK];
+        for (d, m) in dst[..n].as_chunks_mut::<CHUNK>().0.iter_mut().zip(mask[..n].as_chunks::<CHUNK>().0.iter()) {
+            for (o, &v) in mapped.iter_mut().zip(m) {
+                *o = lut[v as usize];
+            }
+            // SAFETY: this build has NEON (`cfg(target_feature = "neon")`).
+            unsafe { crate::neon::blend_mask(d, &mapped, c, false) };
+        }
+        let mask = &mask[n..];
+        return blend_mask_lut_scalar(&mut dst[n..], mask, lut, c);
+    };
+    #[allow(unreachable_code)]
+    blend_mask_lut_scalar(dst, mask, lut, c)
+}
+
+fn blend_mask_lut_scalar(dst: &mut [u32], mask: &[u8], lut: &[u8; 256], c: u32) {
     for (d, &m) in dst.iter_mut().zip(mask) {
         let s = mul_alpha(c, lut[m as usize] as u32);
         *d = s + mul_alpha(*d, 255 - (s >> 24));

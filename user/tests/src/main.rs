@@ -20,6 +20,7 @@ mod t_agent;
 mod t_agent_direct;
 mod t_archive;
 mod t_basic;
+mod t_neon;
 mod t_chan;
 mod t_console;
 mod t_crypto;
@@ -216,6 +217,7 @@ pub fn free_ram_exact() -> u64 {
 
 static TESTS: &[&[Test]] = &[
     t_basic::TESTS,
+    t_neon::TESTS,
     t_mem::TESTS,
     t_chan::TESTS,
     t_proc::TESTS,
