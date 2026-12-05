@@ -6,7 +6,7 @@
 //! ```ignore
 //! for node in dtb::get().find_compatible("virtio,mmio") {
 //!     let (pa, len) = node.reg().next().unwrap();
-//!     let irq = node.interrupts().next().unwrap(); // IrqSpec { intid, trigger }
+//!     let irq = dtb::irq_spec(dtb::get(), &node, 0).unwrap(); // IrqSpec { intid, trigger }
 //! }
 //! ```
 
@@ -46,4 +46,62 @@ pub unsafe fn from_ptr(ptr: *const u8) -> Result<Fdt, DtbError> {
     // SAFETY: the caller guarantees `totalsize` bytes are readable for the kernel's lifetime.
     let data = unsafe { core::slice::from_raw_parts(ptr, total) };
     vibe_fdt::Fdt::new(data)
+}
+
+/// Compatibles of GIC interrupt parents (3-cell specifiers).
+const GIC_COMPATS: &[&str] = &[
+    "arm,gic-v3",
+    "arm,cortex-a15-gic",
+    "arm,gic-400",
+    "arm,cortex-a9-gic",
+    "arm,cortex-a7-gic",
+];
+
+/// Decodes one raw specifier (`cells`) of controller `parent` into a flat interrupt number.
+///
+/// * GIC (and no parent at all, the pre-Pi assumption): `<type num flags>`, SPI -> +32,
+///   PPI -> +16, flags & 3 means edge.
+/// * `brcm,bcm2836-l1-intc`: `<source flags>` -> `16 + source`, level.
+/// * `brcm,bcm2836-armctrl-ic`: `<bank irq>` -> `32 + 32 * bank + irq`, level.
+fn decode_irq(parent: Option<&Node>, cells: &[u32]) -> Option<IrqSpec> {
+    if let Some(p) = parent {
+        if p.is_compatible("brcm,bcm2836-l1-intc") {
+            return Some(IrqSpec {
+                intid: 16u32.wrapping_add(*cells.first()?),
+                trigger: Trigger::Level,
+            });
+        }
+        if p.is_compatible("brcm,bcm2836-armctrl-ic") {
+            let (bank, irq) = (*cells.first()?, *cells.get(1)?);
+            return Some(IrqSpec {
+                intid: 32u32.wrapping_add(bank.wrapping_mul(32)).wrapping_add(irq),
+                trigger: Trigger::Level,
+            });
+        }
+        // Unknown parent: only GICs are understood.
+        if !GIC_COMPATS.iter().any(|c| p.is_compatible(c)) {
+            return None;
+        }
+    }
+    let [kind, num, flags] = *cells else {
+        return None;
+    };
+    let intid = match kind {
+        0 => num.wrapping_add(32),
+        1 => num.wrapping_add(16),
+        _ => num,
+    };
+    let trigger = if flags & 0x3 != 0 {
+        Trigger::Edge
+    } else {
+        Trigger::Level
+    };
+    Some(IrqSpec { intid, trigger })
+}
+
+/// The `index`th interrupt of `node`, decoded through its interrupt parent (see [`decode_irq`]).
+pub fn irq_spec(fdt: &Fdt, node: &Node, index: usize) -> Option<IrqSpec> {
+    fdt.interrupt_specs(node)
+        .nth(index)
+        .and_then(|raw| decode_irq(raw.parent.as_ref(), raw.cells()))
 }

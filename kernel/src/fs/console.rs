@@ -104,7 +104,7 @@ pub fn init() {
     else {
         return;
     };
-    let Some(spec) = node.interrupts().next() else {
+    let Some(spec) = crate::dtb::irq_spec(fdt, &node, 0) else {
         return;
     };
     let mut ring = VecDeque::new();

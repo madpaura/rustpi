@@ -27,6 +27,7 @@ mod netserve;
 mod qemu;
 mod qmp;
 mod relay;
+mod rpi3;
 mod screenshot;
 mod ssh;
 mod tlsfront;
@@ -41,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use qemu::{Accel, Bus, Display, Gpu, QemuConfig};
+use qemu::{Accel, Board, Bus, Display, Gpu, QemuConfig};
 
 const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
@@ -82,11 +83,20 @@ commands:
   relay                 the agent's relay to the model providers on 127.0.0.1:8787 (plain HTTP
                         from the guest, HTTPS upstream through the host's curl; keys from
                         ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `--port N`, `--upstream URL`)
+  rpi3-sd OUTDIR        build and write a Raspberry Pi 3 FAT boot partition directory: kernel8.img,
+                        system.img, config.txt, cmdline.txt; `--firmware FWDIR` also copies bootcode.bin,
+                        start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo from FWDIR
+                        (nothing is downloaded); `--release` for the release profile
   disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`
                         tool: ls, cat, put, get, fsck, mkfs, ...; `cargo xtask disk help`)
 
 options:
   --release             release profile
+  --board virt|rpi3     machine (default virt): `rpi3` is QEMU `-M raspi3b` (BCM2837, 4 Cortex-A53,
+                        1 GiB, TCG only, no virtio, serial only; a generated device tree
+                        target/vibeos/<profile>/rpi3.dtb); for build, run and test; refuses --uefi,
+                        --bus pci, --ssh, --gpu (other than none), --disk, --hostfwd, --relay,
+                        --agent-key, and --smp/--mem other than 4 CPUs / 1024 MiB
   --selftest            build/run/screenshot: the test configuration (kernel self-tests and
                         `gfxdemo`, /bin/tests in the image); always on for test, e2e, fstest
   --tcg                 force TCG emulation (default: HVF/KVM when available)
@@ -185,6 +195,12 @@ struct Opts {
     agent_key: Option<String>,
     /// `run --agent-origin`: where that key may be sent (default: the provider's API).
     agent_origin: Option<String>,
+    board: Board,
+    smp_given: bool,
+    mem_given: bool,
+    gpu_given: bool,
+    /// `rpi3-sd --firmware`.
+    firmware: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -215,6 +231,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         ssh_key: None,
         agent_key: None,
         agent_origin: None,
+        board: Board::Virt,
+        smp_given: false,
+        mem_given: false,
+        gpu_given: false,
+        firmware: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -228,8 +249,20 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--selftest" => SELFTEST.store(true, Ordering::Relaxed),
             "--tcg" => o.tcg = true,
             "--headless" => o.headless = true,
-            "--smp" => o.smp = val("--smp")?.parse().map_err(|_| "bad --smp")?,
-            "--mem" => o.mem_mb = val("--mem")?.parse().map_err(|_| "bad --mem")?,
+            "--smp" => {
+                o.smp = val("--smp")?.parse().map_err(|_| "bad --smp")?;
+                o.smp_given = true;
+            }
+            "--mem" => {
+                o.mem_mb = val("--mem")?.parse().map_err(|_| "bad --mem")?;
+                o.mem_given = true;
+            }
+            "--board" => {
+                let v = val("--board")?;
+                o.board =
+                    Board::parse(&v).ok_or_else(|| format!("bad --board {v} (virt or rpi3)"))?;
+            }
+            "--firmware" => o.firmware = Some(val("--firmware")?),
             "--gic" => o.gic = val("--gic")?.parse().map_err(|_| "bad --gic")?,
             "--append" => o.append = val("--append")?,
             "--timeout" => {
@@ -241,6 +274,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 let v = val("--gpu")?;
                 o.gpu = Gpu::parse(&v)
                     .ok_or_else(|| format!("bad --gpu {v} (virtio, ramfb or none)"))?;
+                o.gpu_given = o.gpu != Gpu::None;
             }
             "--no-disk" => o.no_disk = true,
             "--uefi" => o.uefi = true,
@@ -475,7 +509,11 @@ fn image_cmd(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> QemuConfig {
-    let accel = if o.tcg { Accel::Tcg } else { Accel::detect() };
+    let accel = if o.tcg || o.board == Board::Rpi3 {
+        Accel::Tcg
+    } else {
+        Accel::detect()
+    };
     let mut extra = Vec::new();
     if let Some(log) = &o.qemu_log {
         extra.extend([
@@ -486,7 +524,13 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         ]);
     }
     extra.extend(o.extra.iter().cloned());
-    let cmdline = cmdline(o, append);
+    let kernel_dir = kernel.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let cmdline = if o.board == Board::Rpi3 {
+        let a = format!("{append} net=off");
+        cmdline(o, a.trim())
+    } else {
+        cmdline(o, append)
+    };
     let uefi = o.uefi.then(|| {
         let dir = kernel.parent().unwrap_or(Path::new("."));
         let (disk, vars) = if selftest() {
@@ -511,8 +555,16 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         initrd: Some(userland::image_path(&root(), o.release)).filter(|p| p.exists()),
         append: cmdline,
         accel,
-        smp: o.smp,
-        mem_mb: o.mem_mb,
+        smp: if o.board == Board::Rpi3 {
+            rpi3::CPUS
+        } else {
+            o.smp
+        },
+        mem_mb: if o.board == Board::Rpi3 {
+            rpi3::MEM_MB
+        } else {
+            o.mem_mb
+        },
         display,
         gic: o.gic,
         extra,
@@ -531,6 +583,13 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         net: (!o.no_net).then(|| o.hostfwd.clone()),
         bus: o.bus,
         rng: !o.no_rng,
+        board: o.board,
+        dtb: (o.board == Board::Rpi3).then(|| {
+            rpi3::write_dtb(&kernel_dir).unwrap_or_else(|e| {
+                eprintln!("xtask: {e}");
+                std::process::exit(1)
+            })
+        }),
     }
 }
 
@@ -551,8 +610,76 @@ fn host_utc_offset() -> Option<i32> {
     Some(sign * (h * 60 + m))
 }
 
+/// What `-M raspi3b` cannot do, refused up front with the reason.
+fn check_rpi3(o: &Opts) -> Result<(), String> {
+    if o.smp_given && o.smp != rpi3::CPUS {
+        return Err(format!(
+            "--board rpi3: raspi3b has exactly {} CPUs, --smp {} is not possible",
+            rpi3::CPUS,
+            o.smp
+        ));
+    }
+    if o.mem_given && o.mem_mb != rpi3::MEM_MB {
+        return Err(format!(
+            "--board rpi3: raspi3b requires exactly {} MiB, --mem {} is not possible",
+            rpi3::MEM_MB,
+            o.mem_mb
+        ));
+    }
+    let refused = [
+        (o.uefi, "--uefi (no UEFI firmware for the Pi in QEMU)"),
+        (o.bus != Bus::Mmio, "--bus (there is no virtio on the Pi)"),
+        (o.ssh.is_some(), "--ssh (no network card)"),
+        (o.ssh_key.is_some(), "--ssh-key (no data disk)"),
+        (o.gpu_given, "--gpu other than none (no display device yet)"),
+        (o.disk.is_some(), "--disk (no virtio-blk)"),
+        (!o.hostfwd.is_empty(), "--hostfwd (no network card)"),
+        (o.relay, "--relay (no network card)"),
+        (o.agent_key.is_some(), "--agent-key (no data disk)"),
+    ];
+    for (bad, what) in refused {
+        if bad {
+            return Err(format!("--board rpi3 does not support {what}"));
+        }
+    }
+    Ok(())
+}
+
+/// `cargo xtask rpi3-sd OUTDIR [--firmware FWDIR] [--release]`.
+fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
+    let out = args.first().filter(|a| !a.starts_with("--")).ok_or(
+        "rpi3-sd needs an output directory: cargo xtask rpi3-sd OUTDIR [--firmware FWDIR]",
+    )?;
+    let o = parse(&args[1..])?;
+    let kernel = build(&o)?;
+    let system = userland::image_path(&root(), o.release);
+    let cmd = cmdline(&o, "net=off");
+    let out = Path::new(out);
+    rpi3::write_sd(
+        out,
+        &kernel,
+        &system,
+        &cmd,
+        o.firmware.as_deref().map(Path::new),
+    )?;
+    eprintln!("xtask: boot partition files written to {}", out.display());
+    eprintln!("xtask: next: copy everything in that directory to the root of a FAT32 partition on");
+    eprintln!("xtask: the SD card, put it in the Pi 3, connect a 3.3 V USB-serial adapter to");
+    eprintln!("xtask: GPIO14 (TXD) / GPIO15 (RXD) / GND and open it at 115200 8N1.");
+    if o.firmware.is_none() {
+        eprintln!(
+            "xtask: no --firmware given: add bootcode.bin, start.elf, fixup.dat, bcm2710-rpi-3-b.dtb and\nxtask: overlays/disable-bt.dtbo from the Raspberry Pi firmware repository yourself."
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run(o: &Opts) -> Result<ExitCode, String> {
     let mut o = o.clone();
+    if o.board == Board::Rpi3 {
+        check_rpi3(&o)?;
+        o.no_disk = true;
+    }
     if !o.tz_given
         && let Some(tz) = host_utc_offset()
     {
@@ -655,15 +782,21 @@ fn start_relay() {
 }
 
 fn test(o: &Opts) -> Result<ExitCode, String> {
+    let rpi3 = o.board == Board::Rpi3;
+    if rpi3 {
+        check_rpi3(o)?;
+    }
     let kernel = build(o)?;
+    // The Pi has no NIC: no host servers, no TLS fronts.
+    let no_net = o.no_net || rpi3;
     // Hermetic peers for the network tests (host loopback only), unless there is no NIC.
-    let servers = if o.no_net {
+    let servers = if no_net {
         None
     } else {
         Some(netserve::Servers::start()?)
     };
     // The fake model server for the agent's tests (host loopback only).
-    let model = if o.no_net {
+    let model = if no_net {
         None
     } else {
         Some(fakemodel::FakeModel::start()?)
@@ -685,11 +818,14 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         _ => None,
     };
     // `--append utest=FILTER` runs only those tests (init takes the first `utest`).
+    // (The Pi has no virtio-blk disks: no `data=vdc`.)
+    let data = if rpi3 { "" } else { " data=vdc" };
     let mut append = String::from(if o.append.contains("utest=") {
-        "test data=vdc"
+        "test"
     } else {
-        "test utest data=vdc"
+        "test utest"
     });
+    append.push_str(data);
     if o.no_rng {
         append.push_str(" norng");
     }
@@ -714,12 +850,16 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         append.push_str(&f.cmdline("agenttls2"));
     }
     let mut cfg = qemu_config(o, kernel, Display::Headless, &append);
-    let drives = disk::test_drives()?;
+    let drives = if rpi3 {
+        Vec::new()
+    } else {
+        disk::test_drives()?
+    };
     // Fake keys for this run in the test disk's secret store, bound to the front (or to a
     // port where nothing listens): the agent's direct-path tests use them, the scans below
     // look for them.
     let (key_a, key_d) = tlsfront::fake_keys()?;
-    let test_fs = drives[2].path.clone();
+    let test_fs: Option<PathBuf> = drives.get(2).map(|d| d.path.clone());
     let origin = front
         .as_ref()
         .map_or_else(|| String::from("https://tls.test:1"), |f| f.origin());
@@ -728,14 +868,17 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         (vibe_agent::ProviderId::Anthropic, &key_a),
         (vibe_agent::ProviderId::DeepSeek, &key_d),
     ] {
-        agentkey::store_record(&test_fs, 0, p, &origin, k.as_bytes())?;
+        if let Some(test_fs) = &test_fs {
+            agentkey::store_record(test_fs, 0, p, &origin, k.as_bytes())?;
+        }
     }
     // The second front's CA, for the guest to install as a user certificate.
     if front2.is_some()
+        && let Some(test_fs) = &test_fs
         && let Some(certs) = tlsserve::test_certs(&root())
     {
         let pem = std::fs::read(certs.join("untrusted.chain.pem")).map_err(|e| e.to_string())?;
-        let mut fs = vibe_fs::host::open_image(&test_fs, false)?;
+        let mut fs = vibe_fs::host::open_image(test_fs, false)?;
         ssh::write_file(&mut fs, "/agenttest-ca2.pem", &pem)?;
         fs.sync().map_err(|e| e.to_string())?;
     }
@@ -821,7 +964,7 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     // TLS front in their provider's header, never to the plain fake model.
     let mut key_problems = tlsfront::scan_for_keys(
         &lines,
-        Some(&test_fs),
+        test_fs.as_deref(),
         &[key_a.as_str(), key_d.as_str(), fakemodel::LEAK_MARKER],
     );
     let marked = model.as_ref().map_or(0, |m| m.marked())
@@ -937,6 +1080,12 @@ fn main() -> ExitCode {
         eprintln!("xtask: {e}");
         return ExitCode::FAILURE;
     }
+    if matches!(cmd.as_str(), "screenshot" | "e2e" | "fstest" | "image")
+        && args.windows(2).any(|w| w[0] == "--board" && w[1] == "rpi3")
+    {
+        eprintln!("xtask: {cmd} does not support --board rpi3 yet (build, run and test do)");
+        return ExitCode::FAILURE;
+    }
     // Commands with their own positional arguments (they use `parse` for the common options).
     let own = match cmd.as_str() {
         "screenshot" => Some(screenshot::main(&args[1..])),
@@ -945,6 +1094,7 @@ fn main() -> ExitCode {
         "disk" => Some(disk::main(&args[1..])),
         "image" => Some(image_cmd(&args[1..])),
         "relay" => Some(relay::main(&args[1..])),
+        "rpi3-sd" => Some(rpi3_sd(&args[1..])),
         _ => None,
     };
     if let Some(r) = own {

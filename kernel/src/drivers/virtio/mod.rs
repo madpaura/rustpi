@@ -124,7 +124,7 @@ pub fn init() {
     // descending address order makes discovery order match the command line.
     let mut slots: Vec<_> = fdt
         .find_compatible("virtio,mmio")
-        .filter_map(|n| Some((n.reg().next()?, n.interrupts().next()?)))
+        .filter_map(|n| Some((n.reg().next()?, crate::dtb::irq_spec(fdt, &n, 0)?)))
         .collect();
     slots.sort_unstable_by_key(|&((pa, _), _)| core::cmp::Reverse(pa));
     for ((pa, len), irq) in slots {

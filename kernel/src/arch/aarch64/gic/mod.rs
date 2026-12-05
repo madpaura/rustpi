@@ -20,6 +20,13 @@ pub struct Ack {
     raw: u32,
 }
 
+impl Ack {
+    /// An acknowledge of a controller with no separate EOI step (not a GIC).
+    pub fn plain(intid: u32) -> Self {
+        Self { intid, raw: intid }
+    }
+}
+
 // Lives once in a static; the size difference between variants does not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum Gic {

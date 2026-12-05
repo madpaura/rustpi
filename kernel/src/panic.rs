@@ -26,7 +26,7 @@ fn panic(info: &PanicInfo) -> ! {
         // Another CPU is already reporting; get out of its way.
         cpu::halt();
     }
-    if crate::arch::gic::try_get().is_some() {
+    if crate::arch::irqchip::try_get().is_some() {
         for c in percpu::online_cpus().filter(|c| c.id() != me) {
             irq::send_ipi(c.id(), Ipi::Stop);
         }

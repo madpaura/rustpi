@@ -106,16 +106,20 @@ pub fn cpu_on(mpidr: u64, entry: u64, context: u64) -> Result<(), PsciError> {
     call(CPU_ON_64, mpidr, entry, context).map(|_| ())
 }
 
-/// Powers the machine off (QEMU exits). Falls back to halting this CPU.
+/// Powers the machine off (QEMU exits): PSCI if there is a conduit, else the BCM2835 watchdog
+/// (Raspberry Pi), else halts this CPU.
 pub fn system_off() -> ! {
     // Queued console output must not be lost.
     crate::console::flush();
     let _ = call(SYSTEM_OFF, 0, 0, 0);
+    crate::drivers::bcm2835_wdt::power_off();
     super::cpu::halt()
 }
 
+/// Resets the machine: PSCI, else the BCM2835 watchdog, else halts this CPU.
 pub fn system_reset() -> ! {
     crate::console::flush();
     let _ = call(SYSTEM_RESET, 0, 0, 0);
+    crate::drivers::bcm2835_wdt::reset();
     super::cpu::halt()
 }

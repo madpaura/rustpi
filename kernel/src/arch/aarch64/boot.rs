@@ -19,6 +19,7 @@
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
+use core::sync::atomic::AtomicU64;
 
 use crate::arch::mmu;
 use crate::mm::layout::DIRECT_MAP_BASE;
@@ -43,6 +44,18 @@ unsafe impl Sync for BootPageTables {}
 
 #[unsafe(link_section = ".boot_pt")]
 pub static BOOT_PT: BootPageTables = BootPageTables(UnsafeCell::new([0; 4 * 512]));
+
+/// Physical address of the [`SecondaryBoot`] block for the one CPU being released through a
+/// spin table (the Raspberry Pi firmware / QEMU `raspi3b` stub). `spin_entry` reads it with the
+/// MMU off. The spin table passes no context (`x0` = 0), so the block travels in this slot.
+///
+/// There is exactly one slot: `smp::start_cpu` releases one CPU at a time and waits until it is
+/// online before releasing the next, so the slot is never rewritten while a CPU may still read
+/// it. Alone on its own cache line so cleaning it to the PoC touches nothing else.
+#[repr(C, align(128))]
+pub struct SpinSlot(pub AtomicU64);
+
+pub static SPIN_SLOT: SpinSlot = SpinSlot(AtomicU64::new(0));
 
 /// Handed to a secondary CPU through PSCI CPU_ON's context argument (physical address).
 #[repr(C)]
@@ -256,6 +269,14 @@ secondary_entry:
     ldr     x9, =secondary_high
     br      x9
 
+// Spin-table release (the parked core is at EL2/EL1 in `wfe`, MMU off, x0 = 0): fetch the
+// SecondaryBoot PA from the slot (PC-relative: PC is physical here) and join secondary_entry.
+.global spin_entry
+spin_entry:
+    adrp    x0, {spin_slot}
+    ldr     x0, [x0, :lo12:{spin_slot}]
+    b       secondary_entry
+
 .ltorg
 
 .section .text, "ax"
@@ -326,6 +347,7 @@ secondary_high:
     b       boot_hang
 "#,
     boot_pt = sym BOOT_PT,
+    spin_slot = sym SPIN_SLOT,
     boot_stack = sym BOOT_STACK,
     boot_stack_size = const BOOT_STACK_SIZE,
     cpus = sym crate::percpu::CPUS,

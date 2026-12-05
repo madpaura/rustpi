@@ -413,6 +413,12 @@ impl Console {
         if self.idle() {
             return Claim::Idle;
         }
+        // No safe early UART mapping (Raspberry Pi: RAM and peripherals share a Normal-mapped
+        // block): keep the output queued until `swap_uart`. Past half the ring, drop it as
+        // with no UART at all, so a chatty early boot cannot wedge on a full ring.
+        if self.uart.is_none() && DEFERRED.load(Ordering::Acquire) && self.len < TX_RING / 2 {
+            return Claim::Idle;
+        }
         TX_BUSY.store(true, Ordering::Relaxed);
         self.holder_end = None;
         match self.next_burst(out) {
@@ -827,10 +833,13 @@ mod section {
     }
 }
 
-/// QEMU `virt` PL011; used only if the device tree does not name a usable console.
+/// QEMU `virt` PL011; used only when there is no device tree at all.
 const FALLBACK_UART_PA: usize = 0x0900_0000;
-/// The boot page tables map the first GiB of physical space as device memory.
+/// The boot page tables map the first GiB of physical space as device memory, unless RAM lives
+/// there (then it is Normal memory and must never be used for MMIO).
 const EARLY_DEVICE_LIMIT: usize = 1 << 30;
+/// Output is held in the ring until the final UART mapping is installed ([`swap_uart`]).
+static DEFERRED: AtomicBool = AtomicBool::new(false);
 
 fn install(regs: MmioRegion) {
     RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
@@ -853,17 +862,33 @@ pub fn uart_from_dtb(fdt: &Fdt) -> Option<(usize, usize)> {
     if !node.is_compatible("arm,pl011") {
         return None;
     }
-    let (pa, len) = node.reg().next()?;
+    let (pa, len) = fdt.translate_reg(&node).next()?;
     Some((pa as usize, len as usize))
 }
 
 /// Earliest console: through the boot device mapping, before the real page tables exist.
 pub fn early_init(fdt: Option<&Fdt>) {
-    let pa = fdt
-        .and_then(uart_from_dtb)
-        .map(|(pa, _)| pa)
-        .filter(|&pa| pa < EARLY_DEVICE_LIMIT)
-        .unwrap_or(FALLBACK_UART_PA);
+    let pa = match fdt {
+        None => FALLBACK_UART_PA,
+        Some(fdt) => {
+            let ram_in_block0 = fdt
+                .memory_regions()
+                .any(|(base, _)| base < EARLY_DEVICE_LIMIT as u64);
+            match uart_from_dtb(fdt) {
+                Some((pa, _)) if pa < EARLY_DEVICE_LIMIT && !ram_in_block0 => pa,
+                Some(_) => {
+                    DEFERRED.store(true, Ordering::Release);
+                    return;
+                }
+                // No console named: the QEMU `virt` UART, as before, if that is not RAM.
+                None if !ram_in_block0 => FALLBACK_UART_PA,
+                None => {
+                    DEFERRED.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    };
     // SAFETY: the boot page tables map [0, 1 GiB) of physical space as device memory at
     // DIRECT_MAP_BASE until `swap_uart` installs the final mapping.
     install(unsafe { MmioRegion::from_raw(DIRECT_MAP_BASE + pa, 0x1000) });
@@ -882,7 +907,16 @@ pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {
     );
     switch();
     RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
-    c.uart = Some(Pl011::new(regs));
+    let uart = Pl011::new(regs);
+    if DEFERRED.swap(false, Ordering::AcqRel) {
+        // Never touched by the early path: set it up now, then write out what was held.
+        uart.init();
+        c.imsc = uart.imsc();
+        c.uart = Some(uart);
+        write_out(c, true);
+        return;
+    }
+    c.uart = Some(uart);
 }
 
 pub fn set_max_level(level: Level) {

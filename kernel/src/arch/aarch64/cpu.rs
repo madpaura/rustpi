@@ -55,9 +55,7 @@ pub fn dit() -> bool {
     }
     let v: u64;
     // SAFETY: MRS from DIT, present per the check above.
-    unsafe {
-        asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack, preserves_flags))
-    };
+    unsafe { asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v & PSTATE_DIT != 0
 }
 
@@ -121,6 +119,13 @@ pub fn irq_disable() {
 pub fn wfi() {
     // SAFETY: WFI only suspends execution until an interrupt/event.
     unsafe { asm!("dsb sy", "wfi", options(nostack, preserves_flags)) };
+}
+
+/// Sends an event to every CPU (wakes CPUs parked in `wfe`, e.g. spin-table secondaries).
+#[inline(always)]
+pub fn sev() {
+    // SAFETY: SEV only signals the global event register.
+    unsafe { asm!("dsb sy", "sev", options(nostack, preserves_flags)) };
 }
 
 pub fn halt() -> ! {
@@ -251,7 +256,11 @@ crate::ktest!(
             return;
         }
         assert!(has_dit() && dit(), "PSTATE.DIT clear on this CPU");
-        assert_ne!(tf.spsr & PSTATE_DIT, 0, "new user threads must start with DIT");
+        assert_ne!(
+            tf.spsr & PSTATE_DIT,
+            0,
+            "new user threads must start with DIT"
+        );
         // It survives a context switch (another thread runs in between).
         crate::sched::yield_now();
         crate::sched::sleep(core::time::Duration::from_millis(1));

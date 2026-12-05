@@ -1,0 +1,316 @@
+//! Raspberry Pi 3 support: the generated device tree for `-M raspi3b`, the QEMU boot arguments
+//! and the SD card boot partition (`cargo xtask rpi3-sd`).
+//!
+//! The device tree is laid out like the firmware's `bcm2710-rpi-3-b.dtb` (same node names,
+//! compatibles, interrupt wiring), so the kernel takes the same code paths as on the board.
+
+use std::path::{Path, PathBuf};
+
+use vibe_fdt::tree::{Tree, TreeNode, cells, reg};
+
+/// RAM `-M raspi3b` insists on.
+pub const MEM_MB: u32 = 1024;
+/// CPUs `-M raspi3b` insists on.
+pub const CPUS: u32 = 4;
+/// Where the spin tables sit (0xd8, 0xe0, 0xe8, 0xf0 for CPUs 0..3).
+pub const SPIN_BASE: u64 = 0xd8;
+
+const PH_LOCAL_INTC: u32 = 1;
+const PH_INTC: u32 = 2;
+
+/// A string-list property value: strings, each NUL-terminated.
+fn strs(list: &[&str]) -> Vec<u8> {
+    list.iter()
+        .flat_map(|s| s.bytes().chain(std::iter::once(0)))
+        .collect()
+}
+
+/// A child of `/soc` with `compatible` and `reg` (1 address cell, 1 size cell).
+fn dev<'a>(
+    parent: &'a mut TreeNode,
+    name: &str,
+    compat: &[&str],
+    regs: &[(u64, u64)],
+) -> &'a mut TreeNode {
+    let n = parent.child_or_insert(name);
+    n.set_prop("compatible", &strs(compat));
+    n.set_prop("reg", &reg(1, 1, regs));
+    n
+}
+
+/// The Pi 3 Model B device tree.
+pub fn tree() -> Tree {
+    let mut t = Tree::new();
+    // The spin tables and QEMU's SMP boot stub live in the first page.
+    t.reservations.push((0, 0x1000));
+    let root = &mut t.root;
+    root.set_prop(
+        "compatible",
+        &strs(&["raspberrypi,3-model-b", "brcm,bcm2837"]),
+    );
+    root.set_str("model", "Raspberry Pi 3 Model B");
+    root.set_u32("#address-cells", 1);
+    root.set_u32("#size-cells", 1);
+    root.set_u32("interrupt-parent", PH_INTC);
+
+    root.child_or_insert("aliases")
+        .set_str("serial0", "/soc/serial@7e201000");
+    root.child_or_insert("chosen")
+        .set_str("stdout-path", "serial0:115200n8");
+
+    let mem = root.child_or_insert("memory@0");
+    mem.set_str("device_type", "memory");
+    mem.set_prop("reg", &reg(1, 1, &[(0, 0x3c00_0000)]));
+
+    let cpus = root.child_or_insert("cpus");
+    cpus.set_u32("#address-cells", 1);
+    cpus.set_u32("#size-cells", 0);
+    for i in 0..CPUS {
+        let c = cpus.child_or_insert(&format!("cpu@{i}"));
+        c.set_str("device_type", "cpu");
+        c.set_str("compatible", "arm,cortex-a53");
+        c.set_u32("reg", i);
+        c.set_str("enable-method", "spin-table");
+        c.set_u64("cpu-release-addr", SPIN_BASE + 8 * u64::from(i));
+    }
+
+    // "armv7-timer" is what the real bcm2837 device tree says.
+    let timer = root.child_or_insert("timer");
+    timer.set_str("compatible", "arm,armv7-timer");
+    timer.set_u32("interrupt-parent", PH_LOCAL_INTC);
+    timer.set_prop("interrupts", &cells(&[0, 4, 1, 4, 3, 4, 2, 4]));
+    timer.set_prop("always-on", &[]);
+
+    let soc = root.child_or_insert("soc");
+    soc.set_str("compatible", "simple-bus");
+    soc.set_u32("#address-cells", 1);
+    soc.set_u32("#size-cells", 1);
+    soc.set_prop(
+        "ranges",
+        &cells(&[
+            0x7e00_0000,
+            0x3f00_0000,
+            0x0100_0000,
+            0x4000_0000,
+            0x4000_0000,
+            0x1000,
+        ]),
+    );
+    soc.set_prop("dma-ranges", &cells(&[0xc000_0000, 0, 0x3f00_0000]));
+
+    let l = dev(
+        soc,
+        "local_intc@40000000",
+        &["brcm,bcm2836-l1-intc"],
+        &[(0x4000_0000, 0x100)],
+    );
+    l.set_prop("interrupt-controller", &[]);
+    l.set_u32("#interrupt-cells", 2);
+    l.set_u32("interrupt-parent", PH_LOCAL_INTC);
+    l.set_u32("phandle", PH_LOCAL_INTC);
+
+    let i = dev(
+        soc,
+        "interrupt-controller@7e00b200",
+        &["brcm,bcm2836-armctrl-ic"],
+        &[(0x7e00_b200, 0x200)],
+    );
+    i.set_prop("interrupt-controller", &[]);
+    i.set_u32("#interrupt-cells", 2);
+    i.set_u32("interrupt-parent", PH_LOCAL_INTC);
+    i.set_prop("interrupts", &cells(&[8, 4]));
+    i.set_u32("phandle", PH_INTC);
+
+    let s = dev(
+        soc,
+        "serial@7e201000",
+        &["arm,pl011", "arm,primecell"],
+        &[(0x7e20_1000, 0x200)],
+    );
+    s.set_prop("interrupts", &cells(&[2, 25]));
+    s.set_str("status", "okay");
+
+    let r = dev(
+        soc,
+        "rng@7e104000",
+        &["brcm,bcm2835-rng"],
+        &[(0x7e10_4000, 0x10)],
+    );
+    r.set_prop("interrupts", &cells(&[2, 29]));
+
+    let w = dev(
+        soc,
+        "watchdog@7e100000",
+        &["brcm,bcm2835-pm", "brcm,bcm2835-pm-wdt"],
+        &[(0x7e10_0000, 0x114), (0x7e00_a000, 0x24)],
+    );
+    w.set_prop("reg-names", &strs(&["pm", "asb"]));
+    t
+}
+
+/// Writes `rpi3.dtb` into `dir` (the profile directory, `target/vibeos/<profile>`).
+pub fn write_dtb(dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let p = dir.join("rpi3.dtb");
+    std::fs::write(&p, tree().to_blob()).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(p)
+}
+
+pub const CONFIG_TXT: &str = "\
+arm_64bit=1
+kernel=kernel8.img
+kernel_address=0x200000
+initramfs system.img followkernel
+enable_uart=1
+dtoverlay=disable-bt
+";
+
+/// Firmware files copied from `--firmware` (relative paths).
+pub const FIRMWARE: [&str; 5] = [
+    "bootcode.bin",
+    "start.elf",
+    "fixup.dat",
+    "bcm2710-rpi-3-b.dtb",
+    "overlays/disable-bt.dtbo",
+];
+
+/// Writes the boot partition contents into `out`.
+pub fn write_sd(
+    out: &Path,
+    kernel: &Path,
+    system: &Path,
+    cmdline: &str,
+    firmware: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(fw) = firmware {
+        let missing: Vec<&str> = FIRMWARE
+            .iter()
+            .copied()
+            .filter(|f| !fw.join(f).is_file())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "--firmware {}: missing {}",
+                fw.display(),
+                missing.join(", ")
+            ));
+        }
+    }
+    let cp = |from: &Path, to: &Path| {
+        std::fs::copy(from, to)
+            .map(|_| ())
+            .map_err(|e| format!("{} -> {}: {e}", from.display(), to.display()))
+    };
+    std::fs::create_dir_all(out.join("overlays")).map_err(|e| format!("{}: {e}", out.display()))?;
+    cp(kernel, &out.join("kernel8.img"))?;
+    cp(system, &out.join("system.img"))?;
+    let w =
+        |name: &str, s: &str| std::fs::write(out.join(name), s).map_err(|e| format!("{name}: {e}"));
+    w("config.txt", CONFIG_TXT)?;
+    w("cmdline.txt", &format!("{cmdline}\n"))?;
+    if let Some(fw) = firmware {
+        for f in FIRMWARE {
+            cp(&fw.join(f), &out.join(f))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibe_fdt::Fdt;
+
+    #[test]
+    fn dtb_round_trips() {
+        let blob = tree().to_blob();
+        let f = Fdt::new(&blob).unwrap();
+        assert_eq!(f.mem_reservations().collect::<Vec<_>>(), [(0, 0x1000)]);
+        let root = f.root().unwrap();
+        assert!(root.is_compatible("brcm,bcm2837"));
+        assert_eq!(root.prop_str("model"), Some("Raspberry Pi 3 Model B"));
+        assert_eq!(f.alias("serial0"), Some("/soc/serial@7e201000"));
+        assert_eq!(
+            f.chosen().unwrap().prop_str("stdout-path"),
+            Some("serial0:115200n8")
+        );
+        assert_eq!(f.memory_regions().collect::<Vec<_>>(), [(0, 0x3c00_0000)]);
+        assert!(f.find_path("/memory").is_some());
+    }
+
+    #[test]
+    fn cpus_and_timer() {
+        let blob = tree().to_blob();
+        let f = Fdt::new(&blob).unwrap();
+        let cpus = f.find_compatible("arm,cortex-a53").collect::<Vec<_>>();
+        assert_eq!(cpus.len(), 4);
+        for (i, c) in cpus.iter().enumerate() {
+            assert_eq!(c.prop_u32("reg"), Some(i as u32));
+            assert_eq!(c.prop_str("enable-method"), Some("spin-table"));
+            assert_eq!(c.prop_u64("cpu-release-addr"), Some(0xd8 + 8 * i as u64));
+        }
+        let t = f.find_compatible("arm,armv7-timer").next().unwrap();
+        assert!(t.prop("always-on").is_some());
+        assert_eq!(t.prop("interrupts").map(<[u8]>::len), Some(32));
+    }
+
+    #[test]
+    fn soc_devices() {
+        let blob = tree().to_blob();
+        let f = Fdt::new(&blob).unwrap();
+        let uart = f.find_compatible("arm,pl011").next().unwrap();
+        assert_eq!(uart.reg().collect::<Vec<_>>(), [(0x7e20_1000, 0x200)]);
+        assert_eq!(uart.prop_str("status"), Some("okay"));
+        let ic = f.find_compatible("brcm,bcm2836-armctrl-ic").next().unwrap();
+        let l1 = f.find_compatible("brcm,bcm2836-l1-intc").next().unwrap();
+        assert_eq!(ic.phandle(), Some(PH_INTC));
+        assert_eq!(l1.phandle(), Some(PH_LOCAL_INTC));
+        assert_eq!(
+            f.root().unwrap().prop_u32("interrupt-parent"),
+            Some(PH_INTC)
+        );
+        let wd = f.find_compatible("brcm,bcm2835-pm-wdt").next().unwrap();
+        assert_eq!(
+            wd.reg().collect::<Vec<_>>(),
+            [(0x7e10_0000, 0x114), (0x7e00_a000, 0x24)]
+        );
+        assert!(f.find_compatible("brcm,bcm2835-rng").next().is_some());
+        let soc = f.find_path("/soc").unwrap();
+        assert_eq!(soc.prop("ranges").map(<[u8]>::len), Some(24));
+        assert_eq!(soc.prop("dma-ranges").map(<[u8]>::len), Some(12));
+    }
+
+    #[test]
+    fn sd_layout_and_missing_firmware() {
+        let base = std::env::temp_dir().join(format!("vibe-rpi3-sd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (k, s) = (base.join("k"), base.join("s"));
+        std::fs::write(&k, b"kernel").unwrap();
+        std::fs::write(&s, b"system").unwrap();
+        let fw = base.join("fw");
+        std::fs::create_dir_all(fw.join("overlays")).unwrap();
+        let out = base.join("out");
+        let err = write_sd(&out, &k, &s, "net=off", Some(&fw)).unwrap_err();
+        assert!(
+            err.contains("start.elf") && err.contains("disable-bt.dtbo"),
+            "{err}"
+        );
+        for f in FIRMWARE {
+            std::fs::write(fw.join(f), b"x").unwrap();
+        }
+        write_sd(&out, &k, &s, "net=off", Some(&fw)).unwrap();
+        assert_eq!(std::fs::read(out.join("kernel8.img")).unwrap(), b"kernel");
+        assert_eq!(
+            std::fs::read_to_string(out.join("cmdline.txt")).unwrap(),
+            "net=off\n"
+        );
+        assert!(
+            std::fs::read_to_string(out.join("config.txt"))
+                .unwrap()
+                .contains("kernel_address=0x200000")
+        );
+        assert!(out.join("overlays/disable-bt.dtbo").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
-use crate::arch::gic;
+use crate::arch::irqchip;
 use crate::dtb::Trigger;
 use crate::sync::Event;
 use crate::{irq, ktest, percpu, sched};
@@ -19,7 +19,10 @@ fn handler(_intid: u32, ctx: usize) {
 
 ktest!(
     fn spi_register_trigger_route() {
-        let g = gic::get();
+        let Some(g) = irqchip::get().as_gic() else {
+            crate::info!("irq: SPI test skipped (not a GIC)");
+            return;
+        };
         let intid = g.num_irqs() - 1; // highest SPI: never used by QEMU virt devices
         irq::register(intid, handler, &EVENT as *const Event as usize).expect("register");
         assert_eq!(

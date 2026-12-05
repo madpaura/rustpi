@@ -37,6 +37,12 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::display::init,
     },
     InitStage {
+        name: "bcm2835-rng",
+        run: || {
+            crate::drivers::bcm2835_rng::init(crate::dtb::get());
+        },
+    },
+    InitStage {
         name: "rtc",
         run: crate::drivers::rtc::init,
     },

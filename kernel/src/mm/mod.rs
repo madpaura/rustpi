@@ -295,6 +295,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     let kernel_ttbr = kpt.ttbr();
     vm::set_kernel_space(kpt);
 
+    // Translated through the buses' `ranges` (the Pi describes its UART at a bus address).
     let (upa, ulen) = crate::console::uart_from_dtb(fdt).unwrap_or((0x0900_0000, 0x1000));
     let uart = vm::ioremap(upa, ulen.max(0x1000)).expect("mm: ioremap console");
     let empty = frame::alloc_zeroed_frame().expect("mm: no memory for empty TTBR0");

@@ -8,6 +8,8 @@
 //! * [`block`] — [`block::BlockDevice`] trait + registry. Backed by virtio-blk, and by
 //!   [`partition`] for vibeOS GPT partitions (the data volume of a UEFI boot disk).
 //! * [`entropy`] — random bytes from the host (virtio-rng), when present.
+//! * [`bcm2835_rng`] / [`bcm2835_wdt`] — Raspberry Pi hardware RNG (entropy) and PM watchdog (reset /
+//!   power off without PSCI).
 //! * [`rtc`] — wall-clock time from the PL031 real-time clock, when present.
 //! * [`pci`] — PCI host bridges (ECAM), enumeration, BAR assignment, INTx and MSI-X.
 //! * [`virtio`] — the virtio-mmio and virtio-pci transports, split virtqueues and the
@@ -18,6 +20,8 @@
 //! then the `display` stage ([`display::init`]) picks a framebuffer fallback if virtio-gpu is
 //! absent.
 
+pub mod bcm2835_rng;
+pub mod bcm2835_wdt;
 pub mod block;
 pub mod display;
 pub mod entropy;

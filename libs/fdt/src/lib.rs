@@ -13,8 +13,21 @@
 //!     let irq = node.interrupts().next().unwrap(); // IrqSpec { intid, trigger }
 //! }
 //! ```
-//! `reg` addresses are as written in the node (parent bus `ranges` are not applied — all QEMU
-//! `virt` devices sit on the root bus with identity mapping).
+//! [`Node::reg`] and [`Node::interrupts`] are unchanged: `reg` addresses are as written in the
+//! node and `interrupts` assumes a 3-cell GIC parent (all QEMU `virt` devices sit on the root bus
+//! with identity mapping).
+//!
+//! For trees with bus hierarchies and several interrupt controllers (Raspberry Pi 3) use:
+//! - [`Fdt::parent_of`]: the parent node (found by scanning from the root; nodes are identified
+//!   by their offset in the struct block).
+//! - [`Fdt::interrupt_parent`]: the `interrupt-parent` of the node or its nearest ancestor that
+//!   has one, resolved by phandle.
+//! - [`Fdt::interrupt_specs`]: raw `interrupts` cells ([`RawIrq`]) split with the interrupt
+//!   parent's `#interrupt-cells` (3 when unknown, as [`Node::interrupts`] assumes).
+//! - [`Fdt::translate`] / [`Fdt::translate_reg`]: apply the `ranges` of every ancestor bus up to
+//!   the root. An empty `ranges` is the identity mapping; an **absent** `ranges` on a non-root
+//!   bus, an address outside every range, or unsupported cell counts (more than 2) make the
+//!   address untranslatable (`None` / skipped), never silently wrong.
 
 #![no_std]
 
@@ -183,6 +196,93 @@ impl<'d> Fdt<'d> {
         })
     }
 
+    /// The parent of `node` (`None` for the root, or when `node` is not in this tree).
+    /// One scan from the root; bounded by the tree size and [`MAX_DEPTH`].
+    pub fn parent_of<'a>(&'a self, node: &Node<'a>) -> Option<Node<'a>> {
+        let anc = self.ancestry(node)?;
+        anc.parent()
+    }
+
+    /// Ancestors of `node` (root first) plus `node` itself, in one scan.
+    fn ancestry<'a>(&'a self, node: &Node<'a>) -> Option<Ancestry<'a>> {
+        let mut nodes = [None; MAX_DEPTH];
+        for n in self.nodes() {
+            nodes[n.depth] = Some(n);
+            if n.body == node.body && n.depth == node.depth {
+                return Some(Ancestry {
+                    nodes,
+                    depth: n.depth,
+                });
+            }
+        }
+        None
+    }
+
+    /// The node `node`'s interrupts are routed to: the `interrupt-parent` phandle of `node` or
+    /// its nearest ancestor that has one, resolved with [`Fdt::find_phandle`]. A controller's
+    /// `interrupt-parent` may name another controller or itself (the caller must bound any
+    /// chain walk).
+    pub fn interrupt_parent<'a>(&'a self, node: &Node<'a>) -> Option<Node<'a>> {
+        if let Some(ph) = node.prop_u32("interrupt-parent") {
+            return self.find_phandle(ph);
+        }
+        let anc = self.ancestry(node)?;
+        let ph = anc.nodes[..anc.depth]
+            .iter()
+            .rev()
+            .flatten()
+            .find_map(|n| n.prop_u32("interrupt-parent"))?;
+        self.find_phandle(ph)
+    }
+
+    /// Raw `interrupts` entries of `node`, each split with the interrupt parent's
+    /// `#interrupt-cells` (3 when the parent or the property is missing). Ends at truncated
+    /// data; yields nothing when the cell count is 0 or more than 4.
+    pub fn interrupt_specs<'a>(
+        &'a self,
+        node: &Node<'a>,
+    ) -> impl Iterator<Item = RawIrq<'a>> + use<'a> {
+        let parent = self.interrupt_parent(node);
+        let n = parent
+            .and_then(|p| p.prop_u32("#interrupt-cells"))
+            .unwrap_or(3) as usize;
+        let data = node.prop("interrupts").unwrap_or(&[]);
+        let mut off = 0;
+        core::iter::from_fn(move || {
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let mut cells = [0u32; 4];
+            for (i, c) in cells.iter_mut().enumerate().take(n) {
+                *c = be32(data, off + 4 * i)?;
+            }
+            off += 4 * n;
+            Some(RawIrq {
+                parent,
+                cells,
+                len: n,
+            })
+        })
+    }
+
+    /// Translates `addr` (a child address in `node`'s `reg` address space) to the root address
+    /// space through the `ranges` of every ancestor bus. `None` if a bus has no `ranges`, no
+    /// range covers the address, or cell counts exceed 2.
+    pub fn translate<'a>(&'a self, node: &Node<'a>, addr: u64) -> Option<u64> {
+        self.ancestry(node)?.translate(addr)
+    }
+
+    /// `(address, size)` of `node`'s `reg` with addresses translated by [`Fdt::translate`];
+    /// untranslatable entries are skipped.
+    pub fn translate_reg<'a>(
+        &'a self,
+        node: &Node<'a>,
+    ) -> impl Iterator<Item = (u64, u64)> + use<'a> {
+        let anc = self.ancestry(node);
+        node.reg()
+            .filter_map(move |(a, s)| Some((anc.as_ref()?.translate(a)?, s)))
+    }
+
     pub fn chosen<'a>(&'a self) -> Option<Node<'a>> {
         self.find_path("/chosen")
     }
@@ -239,6 +339,71 @@ impl<'d> Fdt<'d> {
             .into_iter()
             .flat_map(|n| n.children())
             .flat_map(|c| c.reg())
+    }
+}
+
+/// Path from the root to a node: `nodes[0..=depth]`.
+struct Ancestry<'a> {
+    nodes: [Option<Node<'a>>; MAX_DEPTH],
+    depth: usize,
+}
+
+impl<'a> Ancestry<'a> {
+    fn parent(&self) -> Option<Node<'a>> {
+        self.nodes[self.depth.checked_sub(1)?]
+    }
+
+    fn translate(&self, mut addr: u64) -> Option<u64> {
+        // Node at depth d: its reg is in the address space of nodes[d-1]; crossing bus
+        // nodes[i] (i >= 1) uses nodes[i]'s ranges to reach nodes[i-1]'s space.
+        for i in (1..self.depth).rev() {
+            let bus = self.nodes[i]?;
+            let parent = self.nodes[i - 1]?;
+            let ranges = bus.prop("ranges")?;
+            if ranges.is_empty() {
+                continue;
+            }
+            let (cac, csc) = bus.child_cells();
+            let pac = parent.child_cells().0;
+            if cac > 2 || csc > 2 || pac > 2 {
+                return None;
+            }
+            let (cac, csc, pac) = (cac as usize, csc as usize, pac as usize);
+            let stride = 4 * (cac + pac + csc);
+            if stride == 0 {
+                return None;
+            }
+            let mut off = 0;
+            let mut found = None;
+            while off + stride <= ranges.len() {
+                let cb = read_cells(ranges, off, cac as u32)?;
+                let pb = read_cells(ranges, off + 4 * cac, pac as u32)?;
+                let sz = read_cells(ranges, off + 4 * (cac + pac), csc as u32)?;
+                off += stride;
+                if addr >= cb && addr - cb < sz {
+                    found = Some(pb.checked_add(addr - cb)?);
+                    break;
+                }
+            }
+            addr = found?;
+        }
+        Some(addr)
+    }
+}
+
+/// One raw `interrupts` entry: the controller it goes to and its specifier cells.
+#[derive(Clone, Copy, Debug)]
+pub struct RawIrq<'a> {
+    /// The interrupt parent (controller), if it could be resolved.
+    pub parent: Option<Node<'a>>,
+    cells: [u32; 4],
+    len: usize,
+}
+
+impl RawIrq<'_> {
+    /// The specifier cells (1 to 4 of them).
+    pub fn cells(&self) -> &[u32] {
+        &self.cells[..self.len]
     }
 }
 

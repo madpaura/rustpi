@@ -1,13 +1,14 @@
-//! Secondary CPU bring-up through PSCI CPU_ON.
+//! Secondary CPU bring-up through PSCI CPU_ON, or the device tree spin table (Raspberry Pi).
 //!
 //! Each secondary enters `secondary_entry` (boot.rs) with the MMU off, switches to the final
 //! kernel page tables, then runs [`secondary_main`]: GIC CPU interface, timer, idle thread.
 //! Disable with the `nosmp` boot argument.
 
 use alloc::boxed::Box;
+use core::sync::atomic::Ordering;
 use core::time::Duration;
 
-use crate::arch::boot::SecondaryBoot;
+use crate::arch::boot::{self, SecondaryBoot};
 use crate::arch::{cpu, mmu, psci};
 use crate::mm::kstack::KernelStack;
 use crate::mm::{self, layout::DIRECT_MAP_BASE};
@@ -17,6 +18,15 @@ use crate::{bootargs, dtb, info, irq, sched, time, warn};
 
 unsafe extern "C" {
     fn secondary_entry();
+    fn spin_entry();
+}
+
+/// How a parked CPU is released.
+#[derive(Clone, Copy)]
+enum Method {
+    Psci,
+    /// `cpu-release-addr`: physical address of the 64-bit word the CPU polls in `wfe`.
+    SpinTable(u64),
 }
 
 /// Stack handed to each secondary (becomes its idle thread's stack).
@@ -48,11 +58,24 @@ pub fn init() {
             warn!("smp: more than {} CPUs, ignoring the rest", MAX_CPUS);
             break;
         }
-        if node.prop_str("enable-method") != Some("psci") {
-            warn!("smp: {} has no PSCI enable-method", node.name());
-            continue;
-        }
-        if start_cpu(index, mpidr) {
+        let method = match node.prop_str("enable-method") {
+            Some("psci") => Method::Psci,
+            Some("spin-table") => match node
+                .prop_u64("cpu-release-addr")
+                .filter(|&a| in_ram(fdt, a))
+            {
+                Some(a) => Method::SpinTable(a),
+                None => {
+                    warn!("smp: {} has no usable cpu-release-addr", node.name());
+                    continue;
+                }
+            },
+            _ => {
+                warn!("smp: {} has no supported enable-method", node.name());
+                continue;
+            }
+        };
+        if start_cpu(index, mpidr, method) {
             index += 1;
         }
     }
@@ -61,7 +84,35 @@ pub fn init() {
     }
 }
 
-fn start_cpu(index: usize, mpidr: u64) -> bool {
+/// Whether the 8 bytes at `pa` are RAM (so the direct map reaches them).
+fn in_ram(fdt: &dtb::Fdt, pa: u64) -> bool {
+    pa.is_multiple_of(8)
+        && fdt
+            .memory_regions()
+            .any(|(b, s)| pa >= b && pa + 8 <= b + s)
+}
+
+/// Releases a spin-table CPU. The CPU is parked (any EL, MMU off) in a `wfe` loop re-reading
+/// `release_pa`; it jumps to the address it finds there with `x0` = 0.
+///
+/// Must only be called for one CPU at a time (see [`SPIN_SLOT`]).
+fn spin_table_release(release_pa: u64, boot_pa: u64) {
+    let slot = &boot::SPIN_SLOT.0;
+    slot.store(boot_pa, Ordering::Relaxed);
+    // `spin_entry` reads the slot with the MMU and caches off.
+    cpu::dcache_clean_poc(slot as *const _ as usize, 8);
+    let entry = mm::kernel_virt_to_phys(spin_entry as *const () as usize) as u64;
+    let word = (DIRECT_MAP_BASE + release_pa as usize) as *mut u64;
+    // SAFETY: `in_ram` checked that the aligned 8 bytes at `release_pa` are RAM, which the
+    // direct map covers read-write; nothing else in the kernel uses this word (page 0 on the Pi
+    // is a firmware reservation, never handed out by the frame allocator).
+    unsafe { core::ptr::write_volatile(word, entry) };
+    // The parked CPU reads it with caches off: clean to the PoC, then wake it.
+    cpu::dcache_clean_poc(word as usize, 8);
+    cpu::sev();
+}
+
+fn start_cpu(index: usize, mpidr: u64, method: Method) -> bool {
     let Some(stack) = KernelStack::new() else {
         return false;
     };
@@ -76,11 +127,17 @@ fn start_cpu(index: usize, mpidr: u64) -> bool {
     let boot_va = &*boot as *const SecondaryBoot as usize;
     // The secondary reads this with its MMU (and caches) off.
     cpu::dcache_clean_poc(boot_va, core::mem::size_of::<SecondaryBoot>());
-    let entry = mm::kernel_virt_to_phys(secondary_entry as *const () as usize);
-    if let Err(e) = psci::cpu_on(mpidr, entry as u64, (boot_va - DIRECT_MAP_BASE) as u64) {
-        warn!("smp: CPU_ON({:#x}) failed: {:?}", mpidr, e);
-        STACKS.lock()[index] = None;
-        return false;
+    let boot_pa = (boot_va - DIRECT_MAP_BASE) as u64;
+    match method {
+        Method::Psci => {
+            let entry = mm::kernel_virt_to_phys(secondary_entry as *const () as usize);
+            if let Err(e) = psci::cpu_on(mpidr, entry as u64, boot_pa) {
+                warn!("smp: CPU_ON({:#x}) failed: {:?}", mpidr, e);
+                STACKS.lock()[index] = None;
+                return false;
+            }
+        }
+        Method::SpinTable(release_pa) => spin_table_release(release_pa, boot_pa),
     }
     if !ONLINE_SIGNAL.acquire_timeout(Duration::from_secs(1)) {
         // The CPU may still come up and use `boot`; leak it rather than free it under its feet.

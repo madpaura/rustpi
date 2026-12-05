@@ -82,14 +82,24 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
     }
     irq::init(fdt);
     time::timer::init(fdt);
-    if !psci::init(fdt) {
-        warn!("no PSCI node: power off / SMP unavailable");
+    let psci_ok = psci::init(fdt);
+    let wdt_ok = drivers::bcm2835_wdt::init(fdt);
+    if !psci_ok {
+        warn!(
+            "no PSCI node: power off / reset via {}",
+            if wdt_ok {
+                "the BCM2835 watchdog"
+            } else {
+                "nothing (halt)"
+            }
+        );
     }
     info!(
-        "cpu0: MIDR {:#x}, timer {} Hz, PSCI via {}",
+        "cpu0: MIDR {:#x}, timer {} Hz, PSCI via {} (fallback: {})",
         cpu::midr(),
         time::frequency(),
-        psci::conduit_name()
+        psci::conduit_name(),
+        if wdt_ok { "bcm2835 watchdog" } else { "halt" }
     );
 
     let boot_cpu = percpu::get(0);

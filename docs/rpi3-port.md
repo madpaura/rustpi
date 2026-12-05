@@ -1,0 +1,102 @@
+# Raspberry Pi 3 port — milestone 1: serial shell
+
+Goal: the unchanged kernel + system image boot to the vibeOS shell on the serial console of a
+Raspberry Pi 3 (BCM2837, 4x Cortex-A53, 1 GiB), first on QEMU `-M raspi3b`, then on the board.
+No display, input, storage or network in this milestone (later: framebuffer, SDHCI, USB/DWC2,
+USB Ethernet). The QEMU `virt` target must keep working exactly as before.
+
+## Status (2026-12-05)
+
+Milestone 1 works on QEMU `-M raspi3b` (`cargo xtask run --board rpi3 --headless`):
+`irq: BCM2836 local + armctrl, 128 interrupt lines`, `smp: 4 CPUs online` (spin-table),
+`bcm2835-rng: entropy source ready` + `random: CSPRNG seeded`, shell answers `uname`/`ps`/`mem`,
+`time sleep 1` = 1.01 s, `poweroff` and `reboot` end QEMU through the PM watchdog.
+`virt` unchanged: desktop screenshot identical, `cargo xtask test` reaches the same point as before
+the port (25 tests, then the x86-TCG timing bound in `heap_survivors_stay_together`).
+`cargo xtask test --board rpi3`: 39 tests pass, then a timing bound
+(`console::tests::kernel_lines_dropped_in_irq_context_are_counted_and_reported`, 43 ms handler
+under 4-CPU TCG on x86); GIC-only and virtio/display tests skip.
+Not yet tried on a real board.
+
+## What the Pi 3 changes (found in the code)
+
+| # | Assumption in the code today | Pi 3 reality | Where |
+|---|---|---|---|
+| 1 | `Node::interrupts()` decodes 3-cell GIC specifiers | No GIC. Two controllers with 2-cell specifiers: `brcm,bcm2836-l1-intc` (per-core "local", at 0x4000_0000) and `brcm,bcm2836-armctrl-ic` (peripherals, chained into local IRQ 8). `interrupt-parent` is inherited from ancestors (`/soc`). | `libs/fdt/src/lib.rs:347` |
+| 2 | `reg` addresses used as written (no `ranges`) | Peripherals are described at bus addresses 0x7E00_0000, translated by `/soc` `ranges` to 0x3F00_0000 | `libs/fdt/src/lib.rs:16` |
+| 3 | Interrupt controller = GICv2/v3 enum | Need a third controller: IPIs via local mailboxes, timer via local per-core routing, devices via armctrl banks | `kernel/src/arch/aarch64/gic/`, `kernel/src/irq/mod.rs` |
+| 4 | Secondary CPUs only via PSCI `CPU_ON` (`x0` = boot block) | `enable-method = "spin-table"`, `cpu-release-addr` 0xd8/0xe0/0xe8/0xf0; cores wait at **EL2** with no argument | `kernel/src/smp.rs:51`, `boot.rs` secondary path |
+| 5 | Power off / reset via PSCI | No PSCI: BCM2835 PM watchdog (`brcm,bcm2835-pm-wdt`) for reset; "halt" partition for power off | `kernel/src/arch/aarch64/psci.rs` |
+| 6 | Entropy from virtio-rng (CSPRNG fails closed without it) | `brcm,bcm2835-rng` at 0x7E10_4000 (no DT interrupt: read by sleeping, not spinning) | `kernel/src/drivers/entropy.rs` |
+| 7 | Early console: UART below 1 GiB else fallback 0x0900_0000; boot maps block 0 as device only if RAM is not there | On the Pi, RAM **and** peripherals share block 0 (Normal mapping in early boot) and 0x0900_0000 is RAM: the fallback would scribble on RAM. Early console must stay silent (buffer) until the final `ioremap` | `kernel/src/console/mod.rs:831-869`, `boot.rs:177` |
+| 8 | xtask boots `-M virt` with virtio devices | `-M raspi3b` (TCG only, 4 CPUs, 1 GiB), no virtio, needs `-dtb` | `xtask/src/qemu.rs` |
+
+Unchanged and fine: Image header + `x0`=DTB entry, EL2→EL1 drop on CPU 0, initrd from
+`/chosen linux,initrd-*`, generic timer (CNTFRQ from firmware), RAM from `/memory`, PL011 (the
+driver does not touch the baud rate: firmware sets it), final direct map covers RAM only.
+
+## Design decisions
+
+- **Flat interrupt numbers** on the BCM2836/7 controller, so `irq::register`/handler table stay as is:
+  `0..=15` IPIs (bits of local mailbox 0), `16 + n` local source *n* (0 CNTPS, 1 CNTPNS, 2 CNTHP,
+  3 CNTV, 4-7 mailboxes, 8 GPU, 9 PMU), `32 + 32*bank + irq` for armctrl (bank 0 basic, 1 and 2 GPU).
+  All level-triggered; `set_target` routes nothing (GPU interrupts go to core 0), `eoi` is a no-op,
+  IPIs are acked by writing the mailbox clear register.
+- **DT decoding**: `vibe-fdt` gains interrupt-parent resolution (walk ancestors, follow phandle),
+  raw cells + `#interrupt-cells`, and `reg` translation through `ranges`. The kernel turns
+  (parent controller, cells) into a flat interrupt number through the active controller. For a GIC
+  parent the result is bit-identical to today.
+- **Spin-table**: a small `spin_entry` that drops EL2→EL1, loads the boot-block address from one
+  static slot (one CPU is started at a time; `start_cpu` already waits for it) and joins
+  `secondary_entry`. Release = write entry PA to `cpu-release-addr`, clean to PoC, `dsb`, `sev`.
+- **Power**: `power::off()/reset()` try PSCI, then the PM watchdog, then halt.
+- **QEMU DTB**: xtask generates a Pi 3 device tree with `vibe-fdt`'s writer, laid out like the
+  firmware's `bcm2710-rpi-3-b.dtb` (same compatibles, cells, `ranges`, chaining). Nothing
+  third-party is committed or downloaded by xtask.
+
+## Work items (Sonnet agents in git worktrees; coordinator integrates and verifies)
+
+Wave 1 (parallel):
+- **A — vibe-fdt**: `interrupt_parent`, raw interrupt cells, `reg` through `ranges`; host tests
+  with a Pi-shaped tree. `cargo test -p vibe-fdt`.
+- **D — xtask**: `--board rpi3` (common option): generated DTB, `-M raspi3b`, no virtio, `-no-reboot`,
+  for `run --headless` and `screenshot`; `cargo xtask rpi3-sd DIR --firmware FWDIR` writes
+  `kernel8.img`, `system.img`, `config.txt`, `cmdline.txt` and copies the user's firmware files.
+
+Wave 2 (parallel, on top of A):
+- **B — kernel interrupts**: `Gic` → controller enum with a `Bcm2836` variant; DT spec translation;
+  timer and console use it; GIC-only self-tests skip on other controllers; early-console fix (#7).
+- **C — kernel platform**: spin-table SMP, PM watchdog reset/power off, bcm2835 RNG driver.
+
+## Acceptance
+
+1. `cargo xtask run --board rpi3 --headless` on QEMU: kernel log shows the BCM2836 controller,
+   4 CPUs online, RNG seeded; the shell prompt answers `uname`, `ps`, `mem`; `reboot` and
+   `poweroff` end QEMU.
+2. `virt` unchanged: `cargo xtask screenshot` shows the desktop; `cargo test -p vibe-fdt` and the
+   other host tests pass; `cargo xtask test` behaves as before the port (on this x86 host it already
+   fails a timing bound under TCG — compare against that baseline).
+3. Real board (user): SD card from `cargo xtask rpi3-sd`, 3.3 V USB-serial on GPIO 14/15, 115200 8N1.
+
+## Known risks for the real board (not visible in QEMU)
+
+- QEMU ignores cache attributes: MMIO through a Normal mapping, missing cache maintenance and
+  speculative reads of peripherals all "work" in QEMU. Early boot maps block 0 (RAM + peripherals)
+  as Normal; follow-up: map block 0 with 2 MiB granularity, peripherals as Device.
+- Firmware load address: `config.txt` sets `kernel_address=0x200000` (the kernel needs 2 MiB alignment).
+- The PL011 is wired to Bluetooth unless `dtoverlay=disable-bt` (needs `overlays/disable-bt.dtbo`).
+- Cortex-A53 erratum 843419: consider `-C link-arg=--fix-cortex-a53-843419` for the kernel.
+
+## Config for the SD card (FAT32 boot partition)
+
+```
+# config.txt
+arm_64bit=1
+kernel=kernel8.img
+kernel_address=0x200000
+initramfs system.img followkernel
+enable_uart=1
+dtoverlay=disable-bt
+```
+Firmware files from the Raspberry Pi firmware repository (`boot/`): `bootcode.bin`, `start.elf`,
+`fixup.dat`, `bcm2710-rpi-3-b.dtb`, `overlays/disable-bt.dtbo`.

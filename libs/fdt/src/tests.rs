@@ -260,3 +260,208 @@ fn hostile_blobs_never_panic() {
     assert_eq!(Tree::from_blob(&blob).err(), Some(DtbError::TooDeep));
     assert!(Fdt::new(&blob).unwrap().nodes().count() <= crate::MAX_DEPTH);
 }
+
+const LOCAL: u32 = 1;
+const ARMCTRL: u32 = 2;
+
+fn rpi3() -> Tree {
+    let mut t = Tree::new();
+    t.root.set_u32("#address-cells", 1);
+    t.root.set_u32("#size-cells", 1);
+    t.root.set_u32("interrupt-parent", ARMCTRL);
+    let soc = t.ensure("/soc");
+    soc.set_str("compatible", "simple-bus");
+    soc.set_u32("#address-cells", 1);
+    soc.set_u32("#size-cells", 1);
+    soc.set_prop(
+        "ranges",
+        &cells(&[
+            0x7e00_0000,
+            0x3f00_0000,
+            0x0100_0000,
+            0x4000_0000,
+            0x4000_0000,
+            0x1000,
+        ]),
+    );
+    let l = t.ensure("/soc/local_intc@40000000");
+    l.set_str("compatible", "brcm,bcm2836-l1-intc");
+    l.set_prop("reg", &cells(&[0x4000_0000, 0x100]));
+    l.set_prop("interrupt-controller", &[]);
+    l.set_u32("#interrupt-cells", 2);
+    l.set_u32("interrupt-parent", LOCAL);
+    l.set_u32("phandle", LOCAL);
+    let a = t.ensure("/soc/interrupt-controller@7e00b200");
+    a.set_str("compatible", "brcm,bcm2836-armctrl-ic");
+    a.set_prop("reg", &cells(&[0x7e00_b200, 0x200]));
+    a.set_prop("interrupt-controller", &[]);
+    a.set_u32("#interrupt-cells", 2);
+    a.set_u32("interrupt-parent", LOCAL);
+    a.set_prop("interrupts", &cells(&[8, 4]));
+    a.set_u32("phandle", ARMCTRL);
+    let tm = t.ensure("/timer");
+    tm.set_str("compatible", "arm,armv7-timer");
+    tm.set_u32("interrupt-parent", LOCAL);
+    tm.set_prop("interrupts", &cells(&[0, 4, 1, 4, 3, 4, 2, 4]));
+    let s = t.ensure("/soc/serial@7e201000");
+    s.set_prop("compatible", b"arm,pl011\0arm,primecell\0");
+    s.set_prop("reg", &cells(&[0x7e20_1000, 0x200]));
+    s.set_prop("interrupts", &cells(&[2, 25]));
+    t
+}
+
+#[test]
+fn rpi3_translation_and_irqs() {
+    let blob = rpi3().to_blob();
+    let f = Fdt::new(&blob).unwrap();
+    let serial = f.find_compatible("arm,pl011").next().unwrap();
+    assert_eq!(f.parent_of(&serial).unwrap().name(), "soc");
+    assert!(f.parent_of(&f.root().unwrap()).is_none());
+    assert_eq!(
+        f.translate_reg(&serial).collect::<Vec<_>>(),
+        [(0x3f20_1000, 0x200)]
+    );
+    let local = f.find_compatible("brcm,bcm2836-l1-intc").next().unwrap();
+    assert_eq!(
+        f.translate_reg(&local).collect::<Vec<_>>(),
+        [(0x4000_0000, 0x100)]
+    );
+    let armctrl = f.find_compatible("brcm,bcm2836-armctrl-ic").next().unwrap();
+    assert_eq!(
+        f.translate_reg(&armctrl).collect::<Vec<_>>(),
+        [(0x3f00_b200, 0x200)]
+    );
+    // Address outside every range.
+    assert_eq!(f.translate(&serial, 0x7f00_0000), None);
+
+    let p = f.interrupt_parent(&serial).unwrap();
+    assert_eq!(p.name(), armctrl.name());
+    let specs: Vec<_> = f.interrupt_specs(&serial).collect();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].cells(), [2, 25]);
+    assert_eq!(specs[0].parent.unwrap().phandle(), Some(ARMCTRL));
+
+    let timer = f.find_compatible("arm,armv7-timer").next().unwrap();
+    let specs: Vec<_> = f.interrupt_specs(&timer).collect();
+    assert_eq!(specs.len(), 4);
+    for (i, s) in specs.iter().enumerate() {
+        assert_eq!(s.cells(), [[0, 4], [1, 4], [3, 4], [2, 4]][i]);
+        assert_eq!(s.parent.unwrap().phandle(), Some(LOCAL));
+    }
+    let specs: Vec<_> = f.interrupt_specs(&armctrl).collect();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].cells(), [8, 4]);
+    assert_eq!(specs[0].parent.unwrap().phandle(), Some(LOCAL));
+    // Self-referential controller terminates (one lookup, no chain walk).
+    assert_eq!(f.interrupt_parent(&local).unwrap().phandle(), Some(LOCAL));
+}
+
+#[test]
+fn qemu_virt_new_apis_match_old() {
+    let f = Fdt::new(QEMU_VIRT).unwrap();
+    let mut seen = 0;
+    for n in f.nodes() {
+        let old: Vec<_> = n.reg().collect();
+        if n.depth() > 0 && f.parent_of(&n).unwrap().depth() == 0 {
+            assert_eq!(f.translate_reg(&n).collect::<Vec<_>>(), old);
+        }
+        if n.prop("interrupts").is_some() && n.prop("interrupt-parent").is_none() {
+            let specs: Vec<_> = f.interrupt_specs(&n).collect();
+            let irqs: Vec<_> = n.interrupts().collect();
+            assert_eq!(specs.len(), irqs.len());
+            for (s, i) in specs.iter().zip(&irqs) {
+                assert_eq!(s.cells().len(), 3);
+                let id = match s.cells()[0] {
+                    0 => s.cells()[1] + 32,
+                    1 => s.cells()[1] + 16,
+                    _ => s.cells()[1],
+                };
+                assert_eq!(id, i.intid);
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn irq_parent_loops_and_malformed() {
+    // interrupt-parent cycle between two nodes terminates (single lookups only).
+    let mut t = Tree::new();
+    let a = t.ensure("/a");
+    a.set_u32("phandle", 1);
+    a.set_u32("interrupt-parent", 2);
+    let b = t.ensure("/b");
+    b.set_u32("phandle", 2);
+    b.set_u32("interrupt-parent", 1);
+    b.set_prop("interrupts", &cells(&[1, 2, 3, 4]));
+    let blob = t.to_blob();
+    let f = Fdt::new(&blob).unwrap();
+    let b = f.find_path("/b").unwrap();
+    assert_eq!(f.interrupt_parent(&b).unwrap().name(), "a");
+    // Parent a has no #interrupt-cells: default 3 -> one full entry, then truncated.
+    assert_eq!(f.interrupt_specs(&b).count(), 1);
+
+    // Dangling phandle: parent None, default 3 cells.
+    let mut t = Tree::new();
+    let n = t.ensure("/n");
+    n.set_u32("interrupt-parent", 99);
+    n.set_prop("interrupts", &cells(&[1, 2, 3]));
+    let blob = t.to_blob();
+    let f = Fdt::new(&blob).unwrap();
+    let n = f.find_path("/n").unwrap();
+    assert!(f.interrupt_parent(&n).is_none());
+    let s: Vec<_> = f.interrupt_specs(&n).collect();
+    assert_eq!(s.len(), 1);
+    assert!(s[0].parent.is_none());
+
+    // Huge / zero #interrupt-cells yield nothing.
+    for cnt in [0u32, 5, 0xffff_ffff] {
+        let mut t = Tree::new();
+        let c = t.ensure("/c");
+        c.set_u32("phandle", 7);
+        c.set_u32("#interrupt-cells", cnt);
+        let d = t.ensure("/d");
+        d.set_u32("interrupt-parent", 7);
+        d.set_prop("interrupts", &cells(&[1, 2, 3, 4, 5, 6, 7, 8]));
+        let blob = t.to_blob();
+        let f = Fdt::new(&blob).unwrap();
+        assert_eq!(f.interrupt_specs(&f.find_path("/d").unwrap()).count(), 0);
+    }
+}
+
+#[test]
+fn ranges_edge_cases() {
+    let build = |ranges: Option<Vec<u8>>, soc_ac: u32| {
+        let mut t = Tree::new();
+        t.root.set_u32("#address-cells", 1);
+        t.root.set_u32("#size-cells", 1);
+        let soc = t.ensure("/soc");
+        soc.set_u32("#address-cells", soc_ac);
+        soc.set_u32("#size-cells", 1);
+        if let Some(r) = ranges {
+            soc.set_prop("ranges", &r);
+        }
+        let d = t.ensure("/soc/d@100");
+        d.set_prop("reg", &cells(&[0x100, 0x10]));
+        t.to_blob()
+    };
+    let run = |blob: &[u8]| {
+        let f = Fdt::new(blob).unwrap();
+        let d = f.find_path("/soc/d").unwrap();
+        f.translate_reg(&d).collect::<Vec<_>>()
+    };
+    // Absent ranges: not translatable.
+    assert!(run(&build(None, 1)).is_empty());
+    // Empty ranges: identity.
+    assert_eq!(run(&build(Some(Vec::new()), 1)), [(0x100, 0x10)]);
+    // Truncated triplet: no match, no panic.
+    assert!(run(&build(Some(cells(&[0x100, 0x2000])), 1)).is_empty());
+    // Valid range plus truncated tail.
+    assert_eq!(
+        run(&build(Some(cells(&[0, 0x8000, 0x1000, 5])), 1)),
+        [(0x8100, 0x10)]
+    );
+    // Too many address cells: untranslatable.
+    assert!(run(&build(Some(cells(&[0, 0, 0, 0x8000, 0x1000])), 3)).is_empty());
+}
