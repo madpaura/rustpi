@@ -189,3 +189,17 @@ split transactions, USB Ethernet.
   identified vibeOS data area. Where that lives on the bench card (its FAT boot partition has
   ~426 MiB free; Raspberry Pi OS's root fills the rest) is the owner's choice: a data file on
   the FAT partition, or a partition made with a card reader.
+
+## Storage and network on the real board (2026-12-05)
+
+- SD card (SDHOST): the bench card (128 GB SDXC, FAT32 boot + Raspberry Pi OS root) is read,
+  its partition table logged, and left untouched (registered read-only; no 0xDA partition).
+  Multi-block reads needed the stop command before waiting for the controller (QEMU hid it).
+- /data: on a USB stick (mass storage, SCSI over Bulk-Only; late-mounted when it appears),
+  tested in QEMU; waits for a stick on the board.
+- Wired Ethernet (LAN9514, smsc95xx): eth0 attached after boot, link up full duplex when the
+  cable went in (no reboot), DHCP lease 192.168.68.108/24 from the home router, ping from the
+  LAN 0% loss at ~2 ms, 1400-byte packets included. Boot with `rpi3-jtag boot --cmdline ""`
+  (the JTAG card's cmdline.txt says net=off).
+- Open: the first PHY read after bring-up times out once (later ones succeed; retried after
+  1 s); no wall clock yet (no RTC, no NTP), so HTTPS fails closed.
