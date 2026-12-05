@@ -78,6 +78,8 @@ struct Manager {
     devices: Vec<Device>,
     /// Bit n: address n in use (0 is the default address, never assigned).
     addrs: u128,
+    /// Enumeration attempts on the root port since its device was connected.
+    root_tries: u8,
 }
 
 /// The thread body: never returns.
@@ -86,6 +88,7 @@ pub fn run(hc: &'static Dwc2) -> ! {
         hc,
         devices: Vec::new(),
         addrs: 1,
+        root_tries: 0,
     };
     loop {
         WORK.wait();
@@ -162,9 +165,19 @@ impl Manager {
         {
             self.remove(root);
         }
-        if !connected || self.devices.iter().any(|d| d.parent.is_none()) {
+        if !connected {
+            self.root_tries = 0;
             return;
         }
+        if self.devices.iter().any(|d| d.parent.is_none()) {
+            return;
+        }
+        // A device that never answers would otherwise be reset and retried forever (each
+        // reset is a port change): three tries per connection.
+        if self.root_tries >= 3 {
+            return;
+        }
+        self.root_tries += 1;
         // Debounce (USB 2.0 7.1.7.3: 100 ms), then reset.
         sched::sleep(Duration::from_millis(100));
         self.hc.port_reset();
@@ -173,7 +186,11 @@ impl Manager {
             warn!("usb: root port not enabled after reset");
             return;
         }
-        self.enumerate(speed, None, None);
+        if self.enumerate(speed, None, None) {
+            self.root_tries = 0;
+        } else if self.root_tries >= 3 {
+            warn!("usb: root port: giving up on this device until it is plugged in again");
+        }
     }
 
     fn alloc_addr(&mut self) -> Option<u8> {
@@ -184,7 +201,8 @@ impl Manager {
         })
     }
 
-    fn enumerate(&mut self, speed: Speed, parent: Option<(u8, u8)>, tt: Option<(u8, u8)>) {
+    /// Enumerates and configures the device just reset on `parent`'s port; whether it worked.
+    fn enumerate(&mut self, speed: Speed, parent: Option<(u8, u8)>, tt: Option<(u8, u8)>) -> bool {
         let hc = self.hc;
         let mut t = Target {
             addr: 0,
@@ -205,24 +223,24 @@ impl Manager {
                 "usb: no device descriptor from a new {:?}-speed device: {:?}",
                 speed, e
             );
-            return;
+            return false;
         }
         let mps0 = match vibe_usb::desc::DeviceDescriptor::max_packet0(&buf[..8]) {
             Some(m @ (8 | 16 | 32 | 64)) => m as u16,
             other => {
                 warn!("usb: bad control packet size {:?}", other);
-                return;
+                return false;
             }
         };
         let Some(addr) = self.alloc_addr() else {
             warn!("usb: no free address");
-            return;
+            return false;
         };
         t.max_packet = mps0;
         if let Err(e) = control(hc, t, Setup::set_address(addr), &mut []) {
             warn!("usb: SET_ADDRESS {}: {:?}", addr, e);
             self.addrs &= !(1 << addr);
-            return;
+            return false;
         }
         // SET_ADDRESS recovery (USB 2.0 9.2.6.3: 2 ms).
         sched::sleep(Duration::from_millis(10));
@@ -249,7 +267,7 @@ impl Manager {
             None => {
                 warn!("usb: device {}: unreadable device descriptor", addr);
                 self.addrs &= !(1 << addr);
-                return;
+                return false;
             }
         };
         let mut cfg_buf = alloc::vec![0u8; MAX_CONFIG];
@@ -275,12 +293,12 @@ impl Manager {
         let Some(cfg) = cfg else {
             warn!("usb: device {}: unreadable configuration descriptor", addr);
             self.addrs &= !(1 << addr);
-            return;
+            return false;
         };
         if let Err(e) = control(hc, t, Setup::set_configuration(cfg.value), &mut []) {
             warn!("usb: device {}: SET_CONFIGURATION: {:?}", addr, e);
             self.addrs &= !(1 << addr);
-            return;
+            return false;
         }
         info!(
             "usb: device {} {:04x}:{:04x} class {:02x} at {:?} speed{}",
@@ -322,6 +340,7 @@ impl Manager {
             p.changes.fetch_or(all, Ordering::AcqRel);
             WORK.set();
         }
+        true
     }
 
     fn hub_attach(&self, dev: &Device, cfg: &Configuration) -> Option<Hub> {

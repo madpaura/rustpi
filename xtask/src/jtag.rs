@@ -25,6 +25,9 @@ usage: cargo xtask rpi3-jtag CMD [options]
   boot             build, reset, wait for core 0 in the JTAG stub, load and start the kernel,
                    then print its log (needs the JTAG card: cargo xtask rpi3-sd OUT --jtag)
   log              print the kernel log history (core 0 is halted for the read, then resumed)
+  peek ADDR[:N]..  read N (default 1) 32-bit words at each physical address (device registers),
+                   e.g. `peek 0x3f980014 0x3f980500:6`; core 0 is halted for the reads and always
+                   resumed (a failed read cannot leave it halted with its MMU off)
   gdb [ARGS..]     OpenOCD's GDB server + gdb-multiarch with the kernel's symbols; ARGS are
                    passed to gdb (e.g. -batch -ex bt -ex 'info registers')
 
@@ -85,6 +88,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         "reset" => reset(&o).map(|_| ExitCode::SUCCESS),
         "boot" => boot(&o),
         "log" => log(&o),
+        "peek" => peek(&o, &rest),
         "gdb" => gdb(&o, &rest),
         _ => {
             print!("{HELP}");
@@ -214,7 +218,7 @@ fn parked(o: &Opts) -> Result<Option<(u64, u64)>, String> {
             "set pc [lindex [reg pc] 2]".into(),
             "echo PC=$pc".into(),
             format!(
-                "if {{$pc >= {lo:#x} && $pc < {hi:#x}}} {{ echo MAGIC=[read_memory {:#x} 8 8]; echo SLOT=[read_memory {:#x} 64 1] }} else {{ resume; echo RESUMED=yes }}",
+                "if {{$pc >= {lo:#x} && $pc < {hi:#x}}} {{ echo MAGIC=[read_memory {:#x} 8 8]; echo SLOT=[read_memory {:#x} 32 2] }} else {{ resume; echo RESUMED=yes }}",
                 rpi3::STUB_MAGIC_ADDR,
                 rpi3::STUB_DTB_SLOT
             ),
@@ -240,10 +244,19 @@ fn parked(o: &Opts) -> Result<Option<(u64, u64)>, String> {
         .collect();
     let dtb = field(&out, "SLOT")
         .map(words)
-        .and_then(|w| w.first().copied());
+        .and_then(|w| u64s(&w).first().copied());
     if magic != rpi3::STUB_MAGIC || !rpi3::STUB_LOOP.contains(&pc) {
         return Err(format!(
             "core 0 is in the stub's loop (pc {pc:#x}) but the stub's magic is not there"
+        ));
+    }
+    // Only RAM below 1 GiB is plausible: reading anywhere else from a debugger can fault, and a
+    // fault in Debug state moves the core's resume address to its exception vector.
+    if let Some(d) = dtb
+        && (d == 0 || d >= 1 << 30)
+    {
+        return Err(format!(
+            "the stub recorded an implausible device tree address {d:#x}"
         ));
     }
     Ok(dtb.map(|d| (pc, d)))
@@ -268,47 +281,62 @@ fn wait_parked(o: &Opts) -> Result<u64, String> {
     }
 }
 
-/// Reads `len` bytes at virtual/physical `addr` through core 0 (halted by the caller's script).
-fn read_cmd(addr: u64, len: usize, phys: bool) -> String {
-    format!(
-        "echo DATA=[read_memory {addr:#x} 32 {} {}]",
-        len.div_ceil(4),
-        if phys { "phys" } else { "" }
-    )
+/// Reads `len` bytes at `addr` through core 0 in one OpenOCD session, with `dump_image` into a
+/// file (an echoed `read_memory` list is cut at a few KiB). Virtual addresses: through the core's
+/// own translation and caches (in the stub the MMU is off, so they are physical). Core 0 is
+/// left halted unless `resume`.
+fn read_block(o: &Opts, addr: u64, len: usize, resume: bool) -> Result<Vec<u8>, String> {
+    let dir = crate::root().join("target").join("vibeos").join("jtag");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("read-{}.bin", std::process::id()));
+    let _ = std::fs::write(&file, b"");
+    let mut cmds = vec![
+        "targets bcm2837.cpu0".to_string(),
+        "halt".into(),
+        format!("dump_image {} {addr:#x} {len:#x}", file.display()),
+    ];
+    if resume {
+        cmds.push("resume".into());
+    }
+    let t = Duration::from_secs(30 + (len / 4096) as u64);
+    let out = openocd(o, &cmds, t)?;
+    let v = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    if v.len() != len {
+        return Err(format!(
+            "reading {addr:#x}: {} of {len} bytes came back:\n{}",
+            v.len(),
+            tail(&out, 6)
+        ));
+    }
+    Ok(v)
 }
 
-fn to_bytes(w: &[u64], len: usize) -> Vec<u8> {
-    let mut v: Vec<u8> = w.iter().flat_map(|x| (*x as u32).to_le_bytes()).collect();
-    v.truncate(len);
-    v
+/// Pairs of 32-bit words (low first) as 64-bit values. OpenOCD's 64-bit-wide `read_memory`
+/// returns wrong upper halves on the BCM2837: every read here is 32 bits wide.
+fn u64s(w: &[u64]) -> Vec<u64> {
+    w.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[lo, hi]| (lo & 0xffff_ffff) | hi << 32)
+        .collect()
 }
 
 /// Checks that the kernel at [`rpi3::JTAG_KERNEL_ADDR`] overlaps nothing the firmware placed.
 fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<(), String> {
-    let out = openocd(
-        o,
-        &[
-            "targets bcm2837.cpu0".into(),
-            "halt".into(),
-            read_cmd(dtb_addr, 40, false),
-        ],
-        Duration::from_secs(15),
-    )?;
-    let head = to_bytes(&field(&out, "DATA").map(words).unwrap_or_default(), 40);
-    if head.len() < 8 || head[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
+    let head = read_block(o, dtb_addr, 40, false)?;
+    if head[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
         return Err(format!("no device tree at {dtb_addr:#x}"));
     }
     let total = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    let out = openocd(
-        o,
-        &[
-            "targets bcm2837.cpu0".into(),
-            "halt".into(),
-            read_cmd(dtb_addr, total, false),
-        ],
-        Duration::from_secs(60),
-    )?;
-    let blob = to_bytes(&field(&out, "DATA").map(words).unwrap_or_default(), total);
+    if !(40..=1 << 20).contains(&total) {
+        return Err(format!("implausible device tree size {total}"));
+    }
+    let t0 = Instant::now();
+    let blob = read_block(o, dtb_addr, total, false)?;
+    eprintln!(
+        "xtask: read the {total}-byte device tree in {:.1} s",
+        t0.elapsed().as_secs_f64()
+    );
     let fdt = vibe_fdt::Fdt::new(&blob).map_err(|e| format!("firmware device tree: {e:?}"))?;
     let k = rpi3::JTAG_KERNEL_ADDR..rpi3::JTAG_KERNEL_ADDR + kernel_len;
     let overlaps = |s: u64, e: u64| s < k.end && k.start < e;
@@ -418,12 +446,12 @@ fn read_log(o: &Opts, va: u64, from: u64) -> Result<(u64, Vec<u8>), String> {
         &[
             "targets bcm2837.cpu0".into(),
             "halt".into(),
-            format!("echo HEAD=[read_memory {va:#x} 64 2]"),
+            format!("echo HEAD=[read_memory {va:#x} 32 4]"),
             "resume".into(),
         ],
         Duration::from_secs(20),
     )?;
-    let head = field(&out, "HEAD").map(words).unwrap_or_default();
+    let head = u64s(&field(&out, "HEAD").map(words).unwrap_or_default());
     if head.len() != 2 || head[0] != u64::from_le_bytes(*b"VIBELOG1") {
         return Err(format!(
             "no kernel log at {va:#x} (is the kernel running? is core 0 at EL0?):\n{}",
@@ -437,20 +465,12 @@ fn read_log(o: &Opts, va: u64, from: u64) -> Result<(u64, Vec<u8>), String> {
     while pos < written {
         let off = pos % LOG_SIZE;
         let n = (written - pos).min(LOG_SIZE - off).min(16 * 1024);
-        let out = openocd(
+        data.extend(read_block(
             o,
-            &[
-                "targets bcm2837.cpu0".into(),
-                "halt".into(),
-                read_cmd(va + LOG_HEADER as u64 + off, n as usize, false),
-                "resume".into(),
-            ],
-            Duration::from_secs(120),
-        )?;
-        data.extend(to_bytes(
-            &field(&out, "DATA").map(words).unwrap_or_default(),
+            va + LOG_HEADER as u64 + off,
             n as usize,
-        ));
+            true,
+        )?);
         pos += n;
     }
     Ok((written, data))
@@ -478,6 +498,41 @@ fn follow_log(o: &Opts, secs: u64) -> Result<ExitCode, String> {
 
 fn log(o: &Opts) -> Result<ExitCode, String> {
     follow_log(o, o.follow.unwrap_or(0))
+}
+
+/// Physical reads through core 0. `phys` makes OpenOCD turn the core's MMU off for the access;
+/// it is turned back on only when the same session resumes the core, so every read is wrapped
+/// in `catch` (an error must not abort the command list) and the session always resumes.
+fn peek(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
+    if args.is_empty() {
+        return Err("peek needs addresses: peek 0x3f980014 0x3f980500:6".into());
+    }
+    let mut cmds = vec!["targets bcm2837.cpu0".to_string(), "halt".into()];
+    for a in args {
+        let (addr, n) = match a.split_once(':') {
+            Some((a, n)) => (
+                a,
+                n.parse::<u32>().map_err(|_| format!("bad count in {a}"))?,
+            ),
+            None => (a.as_str(), 1),
+        };
+        let addr = hex(addr).ok_or(format!("bad address {addr}"))?;
+        cmds.push(format!(
+            "if {{[catch {{set v [read_memory {addr:#x} 32 {n} phys]}} e]}} {{echo \"PEEK {addr:#x}: error $e\"}} else {{echo \"PEEK {addr:#x}: $v\"}}"
+        ));
+    }
+    cmds.push("catch resume".into());
+    cmds.push("echo PEEK resumed".into());
+    let out = openocd(o, &cmds, Duration::from_secs(30))?;
+    let mut any = false;
+    for l in out.lines().filter_map(|l| l.strip_prefix("PEEK ")) {
+        println!("{l}");
+        any = true;
+    }
+    if !any {
+        return Err(format!("no answer:\n{}", tail(&out, 10)));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn gdb(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
@@ -564,8 +619,11 @@ mod tests {
     fn helpers() {
         assert_eq!(field("x\nPC=0x80010\n", "PC"), Some("0x80010"));
         assert_eq!(words("0x56 0x49 zz 0x10"), [0x56, 0x49, 0x10]);
-        assert_eq!(to_bytes(&[0x4c45_4256, 0x0031_474f], 6), b"VBELOG".to_vec());
         assert_eq!(elf_symbol(b"not an elf", "x"), None);
+        assert_eq!(
+            u64s(&[0x2e4e_a400, 0, 0x1, 0x2]),
+            [0x2e4e_a400, 0x2_0000_0001]
+        );
     }
 
     #[test]

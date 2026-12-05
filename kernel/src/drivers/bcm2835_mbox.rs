@@ -36,8 +36,9 @@ const REQUEST: u32 = 0;
 const RESPONSE_OK: u32 = 0x8000_0000;
 /// Largest request, in words (one page would do; this bounds the copy).
 pub const MAX_WORDS: usize = 256;
-/// The firmware answers in microseconds; a missing answer is a broken mailbox, not a slow one.
-const TIMEOUT: Duration = Duration::from_millis(500);
+/// Most requests are answered in microseconds, but powering a domain with "wait" (the USB
+/// controller on a Pi 3) took more than 500 ms on real hardware.
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MboxError {

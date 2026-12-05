@@ -72,6 +72,8 @@ const GRSTCTL_AHBIDLE: u32 = 1 << 31;
 const GINT_PRTINT: u32 = 1 << 24;
 const GINT_HCHINT: u32 = 1 << 25;
 const GINT_DISCONN: u32 = 1 << 29;
+/// GINTSTS.CurMod: the core is in host mode (host registers are live only then).
+const GINT_CURMOD_HOST: u32 = 1 << 0;
 
 const HPRT_CONN_STS: u32 = 1 << 0;
 const HPRT_CONN_DET: u32 = 1 << 1;
@@ -297,6 +299,11 @@ impl Dwc2 {
         // Host mode; the PHY settings are the firmware's (UTMI+ on the Pi): left alone.
         let u = r.read32(GUSBCFG);
         r.write32(GUSBCFG, (u & !GUSBCFG_FORCE_DEVICE) | GUSBCFG_FORCE_HOST);
+        // Host registers written before the core has switched are lost (seen on a Pi 3: HCFG
+        // and HAINTMSK kept their old values), so wait for CurMod, then give it a little more.
+        if !self.wait_reg(GINTSTS, GINT_CURMOD_HOST, true, 200) {
+            return Err("the core did not enter host mode");
+        }
         sched::sleep(Duration::from_millis(25));
         r.write32(PCGCCTL, 0);
         // High-speed PHY clock for FS/LS too (FSLSPclkSel = 0), high speed allowed.
@@ -429,6 +436,10 @@ impl Dwc2 {
                 | (job.pid as u32) << HCTSIZ_PID_SHIFT,
         );
         r.write32(HCDMA + base, self.bus(c));
+        // This channel's interrupts on, every time (cheap, and immune to a mask lost earlier).
+        r.write32(HCINT + base, !0);
+        r.write32(HCINTMSK + base, HCINT_CHHLTD | HCINT_AHBERR);
+        r.write32(HAINTMSK, r.read32(HAINTMSK) | 1 << c);
         let mut ch = (t.max_packet as u32 & 0x7ff)
             | (t.ep as u32 & 0xf) << 11
             | (t.ep_type as u32) << 18
