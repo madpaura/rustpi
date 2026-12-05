@@ -508,6 +508,23 @@ impl Stack {
         Ok(())
     }
 
+    /// Gives a stack created without an interface (`Config::mac` `None`: loopback only) its
+    /// Ethernet interface, for a device that appears after boot (a USB adapter). The link
+    /// starts down (report carrier with [`set_link`](Self::set_link)); configure the address
+    /// with [`start_dhcp`](Self::start_dhcp) or [`configure_static`](Self::configure_static) as
+    /// for an interface present from the start. Returns false (and changes nothing) if the
+    /// stack already has one.
+    pub fn attach_interface(&mut self, mac: MacAddr, mtu: usize) -> bool {
+        if self.cfg.mac.is_some() {
+            return false;
+        }
+        self.cfg.mac = Some(mac);
+        self.cfg.mtu = mtu;
+        self.link_up = false;
+        self.dhcp = Some(dhcp::Client::new(mac));
+        true
+    }
+
     /// Link state from the device (carrier).
     pub fn set_link(&mut self, up: bool, now: u64) {
         if self.cfg.mac.is_none() || up == self.link_up {

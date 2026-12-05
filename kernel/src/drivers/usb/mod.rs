@@ -8,6 +8,7 @@
 pub mod bus;
 pub mod dwc2;
 pub mod hid;
+pub mod smsc95xx;
 pub mod storage;
 
 use crate::drivers::bcm2835_mbox;

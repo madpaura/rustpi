@@ -237,6 +237,23 @@ pub fn set_power(device: u32, on: bool) -> Result<bool, MboxError> {
     Ok(v.get(1).is_some_and(|s| s & 2 == 0 && (s & 1 == 1) == on))
 }
 
+/// The board's Ethernet MAC address (tag 0x10003), as the firmware knows it: the LAN9514 of a
+/// Pi 3 has no EEPROM of its own.
+pub fn board_mac() -> Option<[u8; 6]> {
+    const TAG_GET_BOARD_MAC: u32 = 0x0001_0003;
+    let mut msg = [0u32; 16];
+    let n = build(&mut msg, &[(TAG_GET_BOARD_MAC, &[0, 0])]).ok()?;
+    let msg = &mut msg[..n];
+    property(msg).ok()?;
+    let v = find(msg, TAG_GET_BOARD_MAC)?;
+    let b: [u8; 8] = [v.first()?.to_le_bytes(), v.get(1)?.to_le_bytes()]
+        .concat()
+        .try_into()
+        .ok()?;
+    let mac = [b[0], b[1], b[2], b[3], b[4], b[5]];
+    (mac != [0; 6] && mac[0] & 1 == 0).then_some(mac)
+}
+
 /// The CPU physical address of bus address `bus` (inverse of [`bus_address`]).
 pub fn cpu_address(bus: u32) -> u64 {
     // The Pi 3's aliases (0x0, 0x4, 0x8, 0xc in the top two bits) all name the same RAM.

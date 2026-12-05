@@ -34,6 +34,8 @@ usage: cargo xtask rpi3-jtag CMD [options]
 options:
   --release        the release kernel
   --no-reset       boot: the board is already parked in the stub
+  --cmdline ARGS   boot: the kernel command line instead of the card's cmdline.txt (patched into
+                   the firmware's device tree in RAM; it must fit in the firmware's bootargs)
   --system         boot: also load this build's system.img over JTAG in place of the card's
                    (into the firmware's initrd area, which it must fit; ~45 s for 11 MiB)
   --follow SECS    boot/log: keep printing new log lines for SECS seconds (default: boot 30, log 0)
@@ -53,6 +55,8 @@ struct Opts {
     no_reset: bool,
     /// boot: also load this build's system.img in place of the card's.
     system: bool,
+    /// boot: the kernel command line instead of the card's cmdline.txt.
+    cmdline: Option<String>,
     follow: Option<u64>,
     speed: u32,
     cfg: PathBuf,
@@ -67,6 +71,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         release: false,
         no_reset: false,
         system: false,
+        cmdline: None,
         follow: None,
         speed: 4000,
         cfg: crate::root().join("xtask/jtag/rpi3-ft232h.cfg"),
@@ -79,6 +84,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             "--release" => o.release = true,
             "--no-reset" => o.no_reset = true,
             "--system" => o.system = true,
+            "--cmdline" => o.cmdline = Some(val("--cmdline")?),
             "--follow" => o.follow = Some(val("--follow")?.parse().map_err(|_| "bad --follow")?),
             "--speed" => o.speed = val("--speed")?.parse().map_err(|_| "bad --speed")?,
             "--cfg" => o.cfg = PathBuf::from(val("--cfg")?),
@@ -334,6 +340,8 @@ struct Layout {
     initrd: Option<(u64, u64)>,
     /// Address and cell count of the `linux,initrd-end` value, to patch for a new system.img.
     initrd_end: Option<(u64, usize)>,
+    /// Address and length (NUL included) of the `bootargs` value, to patch for `--cmdline`.
+    bootargs: Option<(u64, usize)>,
 }
 
 fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<Layout, String> {
@@ -387,9 +395,18 @@ fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<Layout, Stri
             let off = v.as_ptr() as usize - blob.as_ptr() as usize;
             (dtb_addr + off as u64, v.len() / 4)
         });
+    let bootargs = fdt
+        .chosen()
+        .and_then(|c| c.prop("bootargs"))
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            let off = v.as_ptr() as usize - blob.as_ptr() as usize;
+            (dtb_addr + off as u64, v.len())
+        });
     Ok(Layout {
         initrd: fdt.initrd(),
         initrd_end,
+        bootargs,
     })
 }
 
@@ -445,6 +462,31 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
             len / 1024
         );
         loaded += len as usize;
+    }
+    if let Some(args) = &o.cmdline {
+        let Some((at, len)) = layout.bootargs else {
+            return Err("--cmdline: the firmware's device tree has no bootargs to replace".into());
+        };
+        if args.len() + 1 > len {
+            return Err(format!(
+                "--cmdline: {} bytes do not fit the firmware's {}-byte bootargs",
+                args.len(),
+                len - 1
+            ));
+        }
+        // Same length as before (the tree's layout must not move): pad with spaces, then NUL.
+        let mut bytes = args.as_bytes().to_vec();
+        bytes.resize(len - 1, b' ');
+        bytes.push(0);
+        for (i, piece) in bytes.chunks(64).enumerate() {
+            let list: Vec<String> = piece.iter().map(|b| format!("{b:#x}")).collect();
+            cmds.push(format!(
+                "write_memory {:#x} 8 {{{}}}",
+                at + (i * 64) as u64,
+                list.join(" ")
+            ));
+        }
+        eprintln!("xtask: kernel command line: \"{args}\"");
     }
     let t0 = Instant::now();
     let out = openocd(

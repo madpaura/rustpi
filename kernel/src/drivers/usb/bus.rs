@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 
 use super::dwc2::{Dwc2, EpType, Pid, Target, XferError};
-use super::{hid, storage};
+use super::{hid, smsc95xx, storage};
 use crate::sync::Event;
 use crate::{info, sched, warn};
 use vibe_usb::desc::{
@@ -59,6 +59,7 @@ struct Device {
     hub: Option<Hub>,
     hids: Vec<hid::Handle>,
     storage: Vec<storage::Handle>,
+    eth: Option<smsc95xx::Handle>,
 }
 
 impl Device {
@@ -254,6 +255,7 @@ impl Manager {
             hub: None,
             hids: Vec::new(),
             storage: Vec::new(),
+            eth: None,
         };
         t = dev.control_target();
         let dd = match control(
@@ -322,6 +324,10 @@ impl Manager {
                 .any(|i| i.class == class::HUB);
         if is_hub {
             dev.hub = self.hub_attach(&dev, &cfg);
+        } else if smsc95xx::matches(dd.vendor, dd.product) {
+            if let Some(iface) = cfg.interfaces.iter().flatten().next() {
+                dev.eth = smsc95xx::attach(hc, &dev.control_target(), iface);
+            }
         } else {
             for iface in cfg.interfaces.iter().flatten() {
                 if iface.class == class::HID
@@ -540,6 +546,9 @@ impl Manager {
         }
         for h in d.storage {
             storage::detach(h);
+        }
+        if let Some(h) = d.eth {
+            smsc95xx::detach(h);
         }
         if let Some(Hub {
             pipe: Some((c, _pipe)),

@@ -331,3 +331,32 @@ fn batched_and_allocation_free_calls() {
     }
     assert_eq!(got, w);
 }
+
+#[test]
+fn interface_attached_after_creation() {
+    // Host 0 starts loopback-only (a USB adapter that appears after boot), then gets its NIC.
+    let mut n = Net::with(2, 11, |k, c| {
+        if k == 0 {
+            c.mac = None;
+        }
+    });
+    assert!(!n.s(0).info().present);
+    assert!(n.s(0).attach_interface(mac(1), 1500));
+    assert!(!n.s(0).attach_interface(mac(9), 1500), "only once");
+    let now = n.now;
+    assert!(n.s(0).info().present);
+    assert!(!n.s(0).info().link_up, "carrier comes from the device");
+    n.s(0).set_link(true, now);
+    n.s(0)
+        .configure_static(Some((ip(1), 24)), Some(ip(254)), &[])
+        .unwrap();
+    let a = n.s(0).socket(Kind::Udp).unwrap();
+    let b = n.s(1).socket(Kind::Udp).unwrap();
+    n.s(1).bind(b, sa(2, 7)).unwrap();
+    n.s(0).connect(a, sa(2, 7), now).unwrap();
+    n.s(0).send(a, b"late", now).unwrap();
+    n.run_for(10 * common::MS);
+    let mut buf = [0u8; 16];
+    let (k, _) = n.s(1).recv_from(b, &mut buf).unwrap();
+    assert_eq!(&buf[..k], b"late");
+}

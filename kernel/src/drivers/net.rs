@@ -39,6 +39,8 @@ static DEVICES: SpinLock<Vec<&'static dyn NetDevice>> = SpinLock::new(Vec::new()
 
 pub fn register(dev: &'static dyn NetDevice) {
     DEVICES.lock().push(dev);
+    // Registered after the network stack started (a USB adapter): attach it now.
+    crate::net::device_added(dev);
 }
 
 /// The first network device, if any.

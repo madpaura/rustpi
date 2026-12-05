@@ -101,7 +101,8 @@ struct Inner {
 
 pub struct Net {
     inner: Mutex<Inner>,
-    dev: Option<&'static dyn NetDevice>,
+    /// The interface: set at boot, or later by [`device_added`] (a USB adapter).
+    dev: Once<&'static dyn NetDevice>,
     disabled: bool,
     /// Socket objects by stack id, with their creating process.
     sockets: SpinLock<BTreeMap<u32, (Weak<Socket>, u64)>>,
@@ -205,30 +206,7 @@ pub fn init() {
     let mut how = "loopback only";
     if let Some(d) = dev {
         stack.set_link(d.link_up(), now);
-        match bootargs::value("ip").map(|v| (v, static_config(v))) {
-            Some((_, Some((addr, gw, dns)))) => {
-                let dns: Vec<Ipv4Addr> = dns.into_iter().collect();
-                if stack.configure_static(Some(addr), gw, &dns).is_err() {
-                    warn!("net: invalid ip= configuration, using DHCP");
-                    stack.start_dhcp(now);
-                    how = "DHCP";
-                } else {
-                    how = "static";
-                }
-            }
-            Some((v, None)) => {
-                warn!(
-                    "net: cannot parse ip={} (ADDR/PREFIX,GATEWAY[,DNS]), using DHCP",
-                    v
-                );
-                stack.start_dhcp(now);
-                how = "DHCP";
-            }
-            None => {
-                stack.start_dhcp(now);
-                how = "DHCP";
-            }
-        }
+        how = configure_address(&mut stack, now);
     }
     let shape = Shape::of(&stack);
     let net = Net {
@@ -240,7 +218,7 @@ pub fn init() {
             shown_link: true,
             shape,
         }),
-        dev,
+        dev: Once::new(),
         disabled,
         sockets: SpinLock::new(BTreeMap::new()),
         closing: SpinLock::new(Vec::new()),
@@ -249,6 +227,9 @@ pub fn init() {
         watches: SpinLock::new(Vec::new()),
         generation: AtomicU32::new(0),
     };
+    if let Some(d) = dev {
+        let _ = net.dev.set(d);
+    }
     if NET.set(net).is_err() {
         return;
     }
@@ -266,6 +247,61 @@ pub fn init() {
             t0.elapsed().as_micros()
         ),
     }
+}
+
+/// The address configuration the command line asks for (`ip=`), else DHCP; returns how.
+fn configure_address(stack: &mut Stack, now: u64) -> &'static str {
+    match bootargs::value("ip").map(|v| (v, static_config(v))) {
+        Some((_, Some((addr, gw, dns)))) => {
+            let dns: Vec<Ipv4Addr> = dns.into_iter().collect();
+            if stack.configure_static(Some(addr), gw, &dns).is_err() {
+                warn!("net: invalid ip= configuration, using DHCP");
+                stack.start_dhcp(now);
+                "DHCP"
+            } else {
+                "static"
+            }
+        }
+        Some((v, None)) => {
+            warn!(
+                "net: cannot parse ip={} (ADDR/PREFIX,GATEWAY[,DNS]), using DHCP",
+                v
+            );
+            stack.start_dhcp(now);
+            "DHCP"
+        }
+        None => {
+            stack.start_dhcp(now);
+            "DHCP"
+        }
+    }
+}
+
+/// A network device registered after [`init`] (a USB adapter enumerated after boot): it
+/// becomes the interface if there is none yet, configured as one present at boot would be.
+/// Thread context.
+pub fn device_added(d: &'static dyn NetDevice) {
+    let Some(net) = NET.get() else {
+        return; // `init` has not run: it takes the first device itself
+    };
+    if net.disabled || net.dev.set(d).is_err() {
+        return;
+    }
+    let how = with(|stack, now| {
+        if !stack.attach_interface(vibe_net::MacAddr(d.mac()), d.mtu()) {
+            return "nothing (the stack already had an interface)";
+        }
+        stack.set_link(d.link_up(), now);
+        configure_address(stack, now)
+    })
+    .unwrap_or("nothing");
+    info!(
+        "net: {} attached after boot, configured by {}",
+        d.name(),
+        how
+    );
+    net.changed();
+    kick();
 }
 
 /// Runs `f` on the stack, then lets it make progress and publishes readiness changes.
@@ -311,9 +347,9 @@ impl Net {
     /// Timers, loopback and transmission; signals; makes sure the thread's deadline is
     /// early enough.
     fn after(&self, g: &mut Inner, now: u64) {
-        let mut link = DevLink(self.dev);
+        let mut link = DevLink(self.device());
         g.stack.process(&mut link, now);
-        if let Some(d) = self.dev {
+        if let Some(d) = self.device() {
             d.tx_flush();
         }
         // In batches through two vectors sized at boot: no allocation here, however many
@@ -390,7 +426,7 @@ impl Net {
     }
 
     pub fn device(&self) -> Option<&'static dyn NetDevice> {
-        self.dev
+        self.dev.get().copied()
     }
 
     pub fn disabled(&self) -> bool {
@@ -403,7 +439,7 @@ impl Net {
     }
 
     fn link_up(&self) -> bool {
-        self.dev.is_some_and(|d| d.link_up()) && !self.admin_down.load(Ordering::Acquire)
+        self.device().is_some_and(|d| d.link_up()) && !self.admin_down.load(Ordering::Acquire)
     }
 
     pub fn configured_at(&self) -> u64 {
@@ -482,7 +518,7 @@ fn worker() {
             let mut g = net.inner.lock();
             let now = time::now_ns();
             net.close_dropped(&mut g.stack, now);
-            if let Some(d) = net.dev {
+            if let Some(d) = net.device() {
                 g.stack.set_link(net.link_up(), now);
                 let stack = &mut g.stack;
                 let n = d.receive(RX_BUDGET, &mut |f| stack.ingest(f, now));
