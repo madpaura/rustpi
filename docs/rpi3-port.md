@@ -81,11 +81,16 @@ Wave 2 (parallel, on top of A):
 ## Known risks for the real board (not visible in QEMU)
 
 - QEMU ignores cache attributes: MMIO through a Normal mapping, missing cache maintenance and
-  speculative reads of peripherals all "work" in QEMU. Early boot maps block 0 (RAM + peripherals)
-  as Normal; follow-up: map block 0 with 2 MiB granularity, peripherals as Device.
+  speculative reads of peripherals all "work" in QEMU, so they need checking on the board.
+- *Fixed:* early boot mapped block 0 (RAM + peripherals) as one Normal, executable 1 GiB block.
+  `arch::boot::restrict_early_map` now narrows the early blocks to RAM, the kernel and the DTB
+  (2 MiB blocks, 4 KiB pages at the edges) first thing in `kmain`; checked with `at s1e1r` on
+  raspi3b: the UART's direct-map address faults, RAM/kernel/DTB stay mapped. The window left is
+  the few instructions between enabling the MMU and that call.
 - Firmware load address: `config.txt` sets `kernel_address=0x200000` (the kernel needs 2 MiB alignment).
 - The PL011 is wired to Bluetooth unless `dtoverlay=disable-bt` (needs `overlays/disable-bt.dtbo`).
-- Cortex-A53 erratum 843419: consider `-C link-arg=--fix-cortex-a53-843419` for the kernel.
+- *Fixed:* Cortex-A53 erratum 843419: the kernel (`kernel/build.rs`) and user programs
+  (`.cargo/config.toml`) link with `--fix-cortex-a53-843419`.
 
 ## Config for the SD card (FAT32 boot partition)
 

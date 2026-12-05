@@ -37,6 +37,25 @@ mod time;
 use arch::{cpu, psci};
 use mm::layout::DIRECT_MAP_BASE;
 
+/// Narrows the early 1 GiB Normal mappings to RAM, the kernel image and the device tree (see
+/// [`arch::boot::restrict_early_map`]), before anything else reads memory through them.
+fn restrict_early_map(
+    fdt: &dtb::Fdt,
+    dtb_pa: usize,
+    kernel_pa: usize,
+) -> arch::boot::EarlyMapReport {
+    const MAX: usize = 16;
+    let mut keep = [(0u64, 0u64); MAX];
+    keep[0] = (kernel_pa as u64, mm::kernel_image_size() as u64);
+    keep[1] = (dtb_pa as u64, fdt.total_size() as u64);
+    let mut n = 2;
+    for r in fdt.memory_regions().take(MAX - n) {
+        keep[n] = r;
+        n += 1;
+    }
+    arch::boot::restrict_early_map(kernel_pa, &keep[..n])
+}
+
 /// Rust entry point on the boot CPU, MMU on (boot page tables), IRQs masked.
 #[unsafe(no_mangle)]
 extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el: u64) -> ! {
@@ -48,6 +67,7 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
     let fdt = unsafe { dtb::init((DIRECT_MAP_BASE + dtb_pa) as *const u8) };
     console::early_init(fdt.as_ref().ok().copied());
     let fdt = fdt.unwrap_or_else(|e| panic!("invalid device tree at {dtb_pa:#x}: {e:?}"));
+    let early_map = restrict_early_map(fdt, dtb_pa, kernel_pa);
     bootargs::init(fdt.bootargs());
     if bootargs::has("debug") {
         console::set_max_level(console::Level::Debug);
@@ -59,6 +79,13 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
         dtb_pa,
         bootargs::get()
     );
+    debug!("boot: early map narrowed to RAM: {:?}", early_map);
+    if early_map.kept_whole + early_map.rounded_chunks > 0 {
+        warn!(
+            "boot: early map not fully narrowed to RAM ({:?}): device memory may be mapped Normal until the final tables",
+            early_map
+        );
+    }
     // The virtual counter starts near 0 when QEMU starts the VM (TCG and HVF), so raw values
     // are times since power-on; the UEFI loader records when it started.
     if let Some(t) = fdt

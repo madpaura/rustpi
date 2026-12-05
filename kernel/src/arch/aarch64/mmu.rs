@@ -76,6 +76,20 @@ const COUNT_MASK: u64 = 0x3ff << COUNT_SHIFT;
 
 /// Early boot block descriptors (used by the boot assembly).
 pub const BOOT_NORMAL_BLOCK: u64 = DESC_BLOCK | (MT_NORMAL << ATTR_SHIFT) | SH_INNER | AF;
+/// Early 4 KiB page of Normal memory (same attributes as [`BOOT_NORMAL_BLOCK`]).
+pub const BOOT_NORMAL_PAGE: u64 = DESC_PAGE | (MT_NORMAL << ATTR_SHIFT) | SH_INNER | AF;
+/// Early table descriptor (next-level table address | this).
+pub const BOOT_TABLE: u64 = DESC_TABLE;
+
+/// Whether `desc` is an early block descriptor of Normal memory (as the boot assembly writes).
+pub const fn is_boot_normal_block(desc: u64) -> bool {
+    desc & (DESC_TYPE_MASK | (7 << ATTR_SHIFT)) == DESC_BLOCK | (MT_NORMAL << ATTR_SHIFT)
+}
+
+/// Output address of a block or table descriptor.
+pub const fn desc_addr(desc: u64) -> u64 {
+    desc & ADDR_MASK
+}
 pub const BOOT_DEVICE_BLOCK: u64 = DESC_BLOCK | (MT_DEVICE_NGNRNE << ATTR_SHIFT) | AF | PXN | UXN;
 
 /// Above this many pages a range operation flushes the whole ASID / TLB instead of per page.

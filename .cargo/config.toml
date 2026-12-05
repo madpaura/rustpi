@@ -4,4 +4,5 @@ xtask = "run --quiet --package xtask --"
 # Userspace programs (vibe-rt): static executables whose segments start on page boundaries in
 # the file, so the kernel maps text/rodata zero-copy from the system image with W^X.
 [target.aarch64-unknown-none]
-rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-zseparate-loadable-segments", "-C", "force-unwind-tables=no"]
+# --fix-cortex-a53-843419: the Raspberry Pi 3's cores (see kernel/build.rs).
+rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-zseparate-loadable-segments", "-C", "link-arg=--fix-cortex-a53-843419", "-C", "force-unwind-tables=no"]
