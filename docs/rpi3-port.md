@@ -203,3 +203,19 @@ split transactions, USB Ethernet.
   (the JTAG card's cmdline.txt says net=off).
 - Open: the first PHY read after bring-up times out once (later ones succeed; retried after
   1 s); no wall clock yet (no RTC, no NTP), so HTTPS fails closed.
+
+## Standalone boot from the SD card (2026-12-05)
+
+The bench Pi 3B boots RustPi from its own card, no PC, JTAG or Linux involved:
+`cargo xtask rpi3-sd DIR --alongside --release` writes `vibeos-kernel8.img`,
+`vibeos-system.img`, `config-vibeos.txt` and `cmdline-vibeos.txt` (plus `vibeos-card.sh`, which
+installs them on the mounted boot partition and switches the next boot between `vibeos`, `jtag`
+and `rpios`). Raspberry Pi OS stays on the card untouched; JTAG stays enabled for `rpi3-jtag log`.
+
+Measured (kernel entry = 0): 4 CPUs 0.09 s, init 0.98 s, /data (USB stick) 1.76 s, WiFi joined
+(saved network) 5.3 s, address 6.5 s, NTP, desktop after the boot animation 6.7 s.
+
+Found on the way: the boot identity map's global TLB entries survived the switch to the empty
+TTBR0; with the firmware's kernel address (0x200000, inside init's code range) init's first
+instruction ran kernel bytes. Fixed by flushing on leaving the identity map (every CPU).
+Over JTAG the kernel sits at 0x2000000 and QEMU keeps no stale entries, so neither showed it.
