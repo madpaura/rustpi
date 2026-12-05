@@ -46,10 +46,16 @@ pub(crate) struct TextField {
     offs: Vec<u32>,
     drag: bool,
     pub role: TextRole,
-    valid: bool,
+    pub(crate) valid: bool,
     /// Caret width in pixels (set at arrange time).
     caret_w: i32,
+    /// A password: shown as one dot per character; no copy or cut, word moves and word
+    /// selection treat it as one word (they would tell where its spaces are).
+    pub secret: bool,
 }
+
+/// What a password field shows for each character.
+const DOT: &str = "\u{2022}";
 
 impl TextField {
     pub fn new(text: &str, mono: bool) -> TextField {
@@ -66,6 +72,7 @@ impl TextField {
             role: if mono { TextRole::Mono } else { TextRole::Body },
             valid: false,
             caret_w: 2,
+            secret: false,
         }
     }
 
@@ -76,7 +83,22 @@ impl TextField {
     /// Recomputes glyph boundaries after the text changed.
     pub fn text_changed(&mut self, t: &Theme) {
         let st = self.role.style(t, t.colors.text);
-        boundaries(&st, self.buf.text(), &mut self.xs, &mut self.offs);
+        if self.secret {
+            // Every dot is as wide as the first; boundaries are the text's character starts.
+            boundaries(&st, DOT, &mut self.xs, &mut self.offs);
+            let w = self.xs.last().copied().unwrap_or(0.0);
+            let text = self.buf.text();
+            self.xs.clear();
+            self.offs.clear();
+            for (k, (i, _)) in text.char_indices().enumerate() {
+                self.xs.push(k as f32 * w);
+                self.offs.push(i as u32);
+            }
+            self.xs.push(text.chars().count() as f32 * w);
+            self.offs.push(text.len() as u32);
+        } else {
+            boundaries(&st, self.buf.text(), &mut self.xs, &mut self.offs);
+        }
         self.valid = true;
         self.reveal_caret();
     }
@@ -163,7 +185,12 @@ impl TextField {
             }
         } else {
             let col = if s.enabled { c.text } else { c.text_disabled };
-            p.text(role, x0, b, self.buf.text(), col);
+            if self.secret {
+                let dots = DOT.repeat(self.buf.text().chars().count());
+                p.text(role, x0, b, &dots, col);
+            } else {
+                p.text(role, x0, b, self.buf.text(), col);
+            }
         }
         if active && blink_on(self.blink_start, p.now) {
             let x = x0 + iround(self.x_of(self.buf.caret()));
@@ -185,10 +212,21 @@ impl TextField {
     }
 
     fn key(&mut self, key: Key, mods: Modifiers, cx: &mut WCx<'_>) -> bool {
+        let secret = self.secret;
         let b = &mut self.buf;
         let ext = mods.shift;
         let mut edited = false;
         match key {
+            Key::Left if secret && mods.word() => b.set_caret(0, ext),
+            Key::Right if secret && mods.word() => b.set_caret(b.text().len(), ext),
+            Key::Backspace if secret && mods.word() => {
+                b.set_caret(0, true);
+                edited = b.delete_selection();
+            }
+            Key::Delete if secret && mods.word() => {
+                b.set_caret(b.text().len(), true);
+                edited = b.delete_selection();
+            }
             Key::Left => b.move_left(mods.word(), ext),
             Key::Right => b.move_right(mods.word(), ext),
             Key::Home | Key::Up => b.set_caret(0, ext),
@@ -201,6 +239,7 @@ impl TextField {
             }
             Key::Char(ch) if mods.ctrl => match ch {
                 'a' => b.select_all(),
+                'c' | 'x' if secret => {}
                 'c' | 'x' => {
                     if b.has_selection() {
                         cx.request(Request::SetClipboard(String::from(b.selected_text())));
@@ -231,6 +270,7 @@ impl TextField {
                 let i = self.index_at((pos.x - x0) as f32);
                 match clicks {
                     1 => self.buf.set_caret(i, mods.shift),
+                    2 if self.secret => self.buf.select_all(),
                     2 => {
                         let w = self.buf.word_at(i);
                         self.buf.select(w);

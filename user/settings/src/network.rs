@@ -1,5 +1,5 @@
-//! The Network page: what the interface is doing (status card) and how it gets its address
-//! (configuration card).
+//! The Network page: what the interface is doing (status card), WiFi networks on machines with
+//! a radio ([`crate::wifi`]), and how the interface gets its address (configuration card).
 //!
 //! * **Live, without polling**: a `vibe_rt::net::Watch` is watched by the event loop; the
 //!   kernel signals it when the link or the configuration changes (DHCP finished, cable,
@@ -34,6 +34,7 @@ pub enum NetMsg {
     Edited,
     Apply,
     Glyph(CanvasEvent),
+    Wifi(crate::wifi::WifiMsg),
 }
 
 const FIELDS: usize = 4;
@@ -63,6 +64,7 @@ pub struct NetIds {
     result_error: WidgetId,
     apply: WidgetId,
     note: WidgetId,
+    wifi: crate::wifi::WifiIds,
 }
 
 const DETAIL_ROWS: [&str; 4] = ["IP address", "Gateway", "DNS servers", "MAC address"];
@@ -116,7 +118,7 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut NetIds) -> WidgetId {
     page(
         b,
         "Network",
-        "The wired network connection (IPv4). Changes apply when you press Apply.",
+        "The network connection (IPv4). Changes apply when you press Apply.",
         |b| {
             b.card().spacing(12).children(|b| {
                 b.row()
@@ -146,6 +148,7 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut NetIds) -> WidgetId {
                     b.label("").small().dim().bind(&mut ids.traffic);
                 });
             });
+            crate::wifi::build(b, &mut ids.wifi);
             ids.config = b.card().spacing(10).children(|b| {
                 b.heading("Configuration");
                 b.segmented(&["Automatic (DHCP)", "Manual"], 0)
@@ -211,6 +214,9 @@ pub struct NetPage {
     tick: Option<SourceId>,
     /// The last status logged (one line per change, for automated checks).
     logged: String,
+    wifi: crate::wifi::WifiCard,
+    /// The radio's MAC (the interface is WiFi when it has this one).
+    wifi_mac: Option<[u8; 6]>,
 }
 
 fn ip(a: Ipv4Addr) -> String {
@@ -234,32 +240,48 @@ fn bytes_text(b: u64) -> String {
 }
 
 impl NetPage {
-    pub fn new(ids: NetIds, cx: &Context<Msg>) -> NetPage {
+    pub fn new(mut ids: NetIds, cx: &Context<Msg>) -> NetPage {
         let watch = net::Watch::new().ok();
         if let Some(w) = &watch {
             let _ = cx.watch(w, net::Watch::SIGNAL, |_| Msg::Net(NetMsg::Changed));
         }
+        let resource = vibe_rt::process::take_startup_handle_of_type(vibe_rt::abi::obj::RESOURCE);
+        let wifi_res = resource
+            .as_ref()
+            .and_then(|r| r.duplicate(vibe_rt::wifi::ADMIN_RIGHTS).ok());
+        let wifi = crate::wifi::WifiCard::new(core::mem::take(&mut ids.wifi), cx, wifi_res);
+        let wifi_mac = vibe_rt::wifi::status()
+            .ok()
+            .filter(|s| s.state != vibe_rt::abi::wifi::STATE_ABSENT)
+            .map(|s| s.mac);
         NetPage {
             ids,
             cx: cx.clone(),
             watch,
-            resource: vibe_rt::process::take_startup_handle_of_type(vibe_rt::abi::obj::RESOURCE),
+            resource,
             iface: None,
             dirty: false,
             shown: false,
             tick: None,
             logged: String::new(),
+            wifi,
+            wifi_mac,
         }
     }
 
     /// First fill (the page is built hidden).
     pub fn init(&mut self, ui: &mut Ui<Msg>) {
         self.refresh(ui);
+        self.wifi.refresh(ui);
     }
 
     pub fn update(&mut self, ui: &mut Ui<Msg>, m: NetMsg) {
         match m {
-            NetMsg::Changed => self.refresh(ui),
+            NetMsg::Changed => {
+                self.refresh(ui);
+                self.wifi.refresh(ui);
+            }
+            NetMsg::Wifi(m) => self.wifi.update(ui, m),
             NetMsg::Tick => {
                 if let Ok(i) = net::interface() {
                     self.traffic(ui, &i);
@@ -307,6 +329,9 @@ impl NetPage {
     /// The page became shown or hidden, or the window was minimized or restored: the
     /// counters tick only while they can be seen.
     pub fn set_shown(&mut self, ui: &mut Ui<Msg>, shown: bool) {
+        if shown && !self.shown {
+            self.wifi.shown(ui);
+        }
         self.shown = shown;
         let want = shown && self.iface.as_ref().is_some_and(|i| i.present);
         match (want, self.tick) {
@@ -340,7 +365,8 @@ impl NetPage {
         };
         let Ok(i) = i else { return };
         let ids = &self.ids;
-        let (title, caption) = status_text(&i);
+        let on_wifi = self.wifi_mac == Some(i.mac);
+        let (title, caption) = status_text(&i, on_wifi);
         ui.set_text(ids.title, title);
         ui.set_text(ids.caption, &caption);
         ui.set_text(
@@ -589,7 +615,8 @@ fn describe(c: &conf::NetConf) -> String {
 }
 
 /// The status card's title and caption.
-fn status_text(i: &Interface) -> (&'static str, String) {
+fn status_text(i: &Interface, wifi: bool) -> (&'static str, String) {
+    let kind = if wifi { "WiFi" } else { "Wired" };
     if i.disabled {
         return (
             "Networking is off",
@@ -609,24 +636,26 @@ fn status_text(i: &Interface) -> (&'static str, String) {
     if !i.link_up {
         return (
             "Disconnected",
-            String::from(
-                "The network link is down: the cable is unplugged or the link was turned off.",
-            ),
+            String::from(if wifi {
+                "Not connected to a WiFi network: pick one below."
+            } else {
+                "The network link is down: the cable is unplugged or the link was turned off."
+            }),
         );
     }
     match (i.addr, i.dhcp) {
         (Some(_), Some(_)) if i.lease_secs > 0 => (
             "Connected",
             format!(
-                "Wired \u{b7} address assigned by DHCP ({} lease)",
+                "{kind} \u{b7} address assigned by DHCP ({} lease)",
                 lease_text(i.lease_secs)
             ),
         ),
         (Some(_), Some(_)) => (
             "Connected",
-            String::from("Wired \u{b7} address assigned by DHCP"),
+            format!("{kind} \u{b7} address assigned by DHCP"),
         ),
-        (Some(_), None) => ("Connected", String::from("Wired \u{b7} manual address")),
+        (Some(_), None) => ("Connected", format!("{kind} \u{b7} manual address")),
         (None, Some(_)) => (
             "Connecting\u{2026}",
             String::from("Asking the network for an address (DHCP)\u{2026}"),

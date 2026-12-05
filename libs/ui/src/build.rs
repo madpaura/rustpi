@@ -612,6 +612,15 @@ impl<'a, M: Clone + 'static> WidgetRef<'a, M, marker::TextField> {
         self.on(Trigger::Change, Handler::Msg(msg))
     }
 
+    /// A password field: one dot per character, no copy or cut, no word-wise moves (they
+    /// would reveal its spaces). Erase it after use with [`Ui::wipe_text`].
+    pub fn password(mut self) -> Self {
+        let f = self.field();
+        f.secret = true;
+        f.valid = false;
+        self
+    }
+
     /// Sends `msg` when Enter is pressed in the field.
     pub fn on_submit(mut self, msg: M) -> Self {
         self.field().submits = true;

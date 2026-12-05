@@ -22,6 +22,7 @@ mod network;
 mod pages;
 mod preview;
 mod remote;
+mod wifi;
 
 use alloc::format;
 use alloc::string::String;
