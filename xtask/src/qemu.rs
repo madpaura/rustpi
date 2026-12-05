@@ -159,6 +159,8 @@ pub struct QemuConfig {
     pub board: Board,
     /// `raspi3b`: the device tree handed to `-dtb`.
     pub dtb: Option<PathBuf>,
+    /// `raspi3b`: the SD card image (`-drive if=sd`).
+    pub sd_card: Option<PathBuf>,
 }
 
 impl QemuConfig {
@@ -265,6 +267,10 @@ impl QemuConfig {
         c.arg("-kernel").arg(&self.kernel);
         if let Some(initrd) = &self.initrd {
             c.arg("-initrd").arg(initrd);
+        }
+        if let Some(card) = &self.sd_card {
+            c.arg("-drive")
+                .arg(format!("if=sd,format=raw,file={}", card.display()));
         }
         if let Some(dtb) = &self.dtb {
             c.arg("-dtb").arg(dtb);

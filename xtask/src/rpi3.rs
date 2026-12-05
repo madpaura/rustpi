@@ -159,6 +159,24 @@ pub fn tree() -> Tree {
     u.set_prop("#address-cells", &cells(&[1]));
     u.set_prop("#size-cells", &cells(&[0]));
 
+    let g = dev(
+        soc,
+        "gpio@7e200000",
+        &["brcm,bcm2835-gpio"],
+        &[(0x7e20_0000, 0xb4)],
+    );
+    g.set_prop("gpio-controller", &[]);
+    g.set_prop("#gpio-cells", &cells(&[2]));
+
+    // The card slot: SDHOST (GPU interrupt 56). The Arasan SDHCI (the WiFi chip's) is left out.
+    let sd = dev(
+        soc,
+        "mmc@7e202000",
+        &["brcm,bcm2835-sdhost"],
+        &[(0x7e20_2000, 0x100)],
+    );
+    sd.set_prop("interrupts", &cells(&[2, 24]));
+
     let w = dev(
         soc,
         "watchdog@7e100000",
@@ -231,6 +249,44 @@ dtoverlay=disable-bt
 /// Where `rpi3-jtag boot` loads the kernel: 2 MiB aligned (the kernel needs it), past the
 /// system image the firmware put after the stub.
 pub const JTAG_KERNEL_ADDR: u64 = 0x0200_0000;
+
+/// Size of the QEMU SD card image (QEMU wants a power of two).
+pub const CARD_BYTES: u64 = 128 << 20;
+/// First sector of the card's FAT boot partition, and its size in sectors (48 MiB: FAT32 needs 65525 clusters).
+const CARD_BOOT: (u32, u32) = (2048, 98304);
+
+/// Creates the QEMU card image at `path` unless it exists: an MBR like a Raspberry Pi card's —
+/// partition 1 a FAT32 boot partition, partition 2 the vibeOS data area (type 0xDA, blank: the
+/// kernel formats it at first boot). It persists across runs like the virt data disk.
+pub fn card_image(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    let mut fat = crate::fat::Builder::new(CARD_BOOT.1 as u64 * 512, CARD_BOOT.0, "VIBEBOOT");
+    fat.add("README.TXT", b"vibeOS test card (QEMU raspi3b)\n".to_vec())?;
+    let (vol, _) = fat.build()?;
+    let mut img = vec![0u8; CARD_BYTES as usize];
+    let data_start = CARD_BOOT.0 + CARD_BOOT.1;
+    let data_len = (CARD_BYTES / 512) as u32 - data_start;
+    let mut entry = |i: usize, ty: u8, start: u32, len: u32| {
+        let e = 446 + 16 * i;
+        img[e + 4] = ty;
+        img[e + 8..e + 12].copy_from_slice(&start.to_le_bytes());
+        img[e + 12..e + 16].copy_from_slice(&len.to_le_bytes());
+    };
+    entry(0, 0x0c, CARD_BOOT.0, CARD_BOOT.1);
+    entry(1, 0xda, data_start, data_len);
+    img[510] = 0x55;
+    img[511] = 0xaa;
+    let off = CARD_BOOT.0 as usize * 512;
+    img[off..off + vol.len()].copy_from_slice(&vol);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    std::fs::write(path, img).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("xtask: created the SD card image {}", path.display());
+    Ok(())
+}
 
 /// Firmware files copied from `--firmware` (relative paths).
 pub const FIRMWARE: [&str; 5] = [

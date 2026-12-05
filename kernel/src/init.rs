@@ -43,6 +43,10 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::bcm2835_clk::init,
     },
     InitStage {
+        name: "sdhost",
+        run: crate::drivers::sdhost::init,
+    },
+    InitStage {
         name: "display",
         run: crate::drivers::display::init,
     },

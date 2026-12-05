@@ -596,6 +596,14 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
                 std::process::exit(1)
             })
         }),
+        sd_card: (o.board == Board::Rpi3).then(|| {
+            let p = root().join("target").join("vibeos").join("rpi3-card.img");
+            rpi3::card_image(&p).unwrap_or_else(|e| {
+                eprintln!("xtask: {e}");
+                std::process::exit(1)
+            });
+            p
+        }),
     }
 }
 

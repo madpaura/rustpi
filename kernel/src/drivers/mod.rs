@@ -24,6 +24,7 @@
 
 pub mod bcm2835_clk;
 pub mod bcm2835_fb;
+pub mod bcm2835_gpio;
 pub mod bcm2835_mbox;
 pub mod bcm2835_rng;
 pub mod bcm2835_wdt;
@@ -40,5 +41,6 @@ pub mod observer;
 pub mod partition;
 pub mod pci;
 pub mod rtc;
+pub mod sdhost;
 pub mod usb;
 pub mod virtio;

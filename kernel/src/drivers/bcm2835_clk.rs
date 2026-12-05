@@ -17,10 +17,26 @@ const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
 const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
 const TAG_GET_CLOCK_RATE_MEASURED: u32 = 0x0003_0047;
 const CLOCK_ARM: u32 = 3;
+/// The VPU ("core") clock: peripherals such as the SD host divide it.
+const CLOCK_CORE: u32 = 4;
+
+/// The core clock in Hz, if the firmware says.
+pub fn core_clock_hz() -> Option<u32> {
+    if !mbox::available() {
+        return None;
+    }
+    get_clock(TAG_GET_CLOCK_RATE, CLOCK_CORE)
+        .ok()
+        .filter(|&hz| hz > 0)
+}
 
 fn get(tag: u32) -> Result<u32, MboxError> {
+    get_clock(tag, CLOCK_ARM)
+}
+
+fn get_clock(tag: u32, clock: u32) -> Result<u32, MboxError> {
     let mut msg = [0u32; 16];
-    let n = mbox::build(&mut msg, &[(tag, &[CLOCK_ARM, 0])])?;
+    let n = mbox::build(&mut msg, &[(tag, &[clock, 0])])?;
     let msg = &mut msg[..n];
     mbox::property(msg)?;
     mbox::find(msg, tag)
