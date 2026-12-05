@@ -283,14 +283,20 @@ esac
 "#;
 
 /// The files of a shared card (`rpi3-sd --alongside`): vibeOS next to Raspberry Pi OS.
-pub fn write_alongside(out: &Path, kernel: &Path, system: &Path, cmdline: &str) -> Result<(), String> {
+pub fn write_alongside(
+    out: &Path,
+    kernel: &Path,
+    system: &Path,
+    cmdline: &str,
+) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let cp = |from: &Path, name: &str| {
         std::fs::copy(from, out.join(name))
             .map(|_| ())
             .map_err(|e| format!("{} -> {name}: {e}", from.display()))
     };
-    let w = |name: &str, s: &str| std::fs::write(out.join(name), s).map_err(|e| format!("{name}: {e}"));
+    let w =
+        |name: &str, s: &str| std::fs::write(out.join(name), s).map_err(|e| format!("{name}: {e}"));
     cp(kernel, "vibeos-kernel8.img")?;
     cp(system, "vibeos-system.img")?;
     w("config-vibeos.txt", CONFIG_TXT_ALONGSIDE)?;
@@ -299,7 +305,10 @@ pub fn write_alongside(out: &Path, kernel: &Path, system: &Path, cmdline: &str) 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(out.join("vibeos-card.sh"), std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(
+            out.join("vibeos-card.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        );
     }
     Ok(())
 }
