@@ -5,5 +5,6 @@ edition.workspace = true
 
 [dependencies]
 vibe-gfx = { workspace = true }
+vibe-brand = { workspace = true }
 vibe-ui = { workspace = true }
 vibe-proto = { workspace = true }

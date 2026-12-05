@@ -513,6 +513,14 @@ pub fn init() {
         block_addressed,
         blocks,
     });
+    crate::hwinfo::set(
+        "storage.sd_card",
+        &alloc::format!(
+            "{} MiB ({})",
+            blocks / 2048,
+            if block_addressed { "SDHC/SDXC" } else { "SDSC" }
+        ),
+    );
     info!(
         "sd: card of {} MiB ({}), ready in {} ms",
         blocks / 2048,

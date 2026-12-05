@@ -99,6 +99,10 @@ fn thread(pa: usize, irq: Option<dtb::IrqSpec>) {
                 "wifi: Broadcom chip {} rev {} (id {:#x})",
                 c.id, c.rev, c.raw_id
             );
+            crate::hwinfo::set(
+                "wifi.chip",
+                &alloc::format!("Broadcom/Cypress BCM{} rev {} (SDIO)", c.id, c.rev),
+            );
             c
         }
         Err(e) => {
@@ -207,10 +211,9 @@ fn configure(bus: &mut sdpcm::Bus) -> Result<[u8; 6], sdpcm::BusError> {
         .iter()
         .position(|&c| c == 0 || c == b'\n')
         .unwrap_or(ver.len());
-    info!(
-        "wifi: firmware {}",
-        core::str::from_utf8(&ver[..end]).unwrap_or("?").trim()
-    );
+    let ver_s = core::str::from_utf8(&ver[..end]).unwrap_or("?").trim();
+    info!("wifi: firmware {}", ver_s);
+    crate::hwinfo::set("wifi.firmware", ver_s);
     let mut mac = [0u8; 6];
     bus.get_var("cur_etheraddr", &mut mac)?;
     info!(

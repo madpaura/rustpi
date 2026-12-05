@@ -1343,6 +1343,14 @@ pub mod info {
     pub const CMDLINE: u32 = 19;
     /// `SYS_INFO`: `MemInfo` (physical memory and the kernel heap in detail).
     pub const MEMORY: u32 = 20;
+    /// `SYS_INFO`: the kernel log (its last 64 KiB, oldest first, UTF-8 lines): `dmesg`.
+    /// Copies up to `len` bytes (the newest when it does not all fit) and returns the full
+    /// length.
+    pub const KLOG: u32 = 21;
+    /// `SYS_INFO`: what the machine is (board, CPU, memory, SoC sensors, firmware, display,
+    /// storage, network, USB, input), UTF-8 text, one `section.key=value` per line. Copies up
+    /// to `len` bytes and returns the full length.
+    pub const HARDWARE: u32 = 22;
 }
 
 /// Exit codes the kernel assigns.

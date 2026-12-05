@@ -73,6 +73,11 @@ pub fn set_prefer(p: u32) {
     PREFER.store(p as u8, core::sync::atomic::Ordering::Release);
 }
 
+/// Every registered network device.
+pub fn list() -> Vec<&'static dyn NetDevice> {
+    DEVICES.lock().clone()
+}
+
 /// Whether `d` may be the interface under the preference.
 pub fn allowed(d: &dyn NetDevice) -> bool {
     match prefer() {

@@ -131,6 +131,8 @@ struct ThemeProbe {
 
 struct Compositor {
     opts: Options,
+    /// The desktop fonts (the boot animation's wordmark).
+    fonts: vibe_ui::Fonts,
     eng: Engine,
     store: prefs::Store,
     theme_probe: Option<ThemeProbe>,
@@ -261,6 +263,7 @@ fn main() -> i32 {
         tz_minutes: settings.tz_minutes,
         clock_24h: settings.clock_24h,
         apps,
+        rustpi: opts.rustpi,
         ..Config::default()
     };
     let napps = cfg.apps.len();
@@ -291,6 +294,7 @@ fn main() -> i32 {
     );
     let mut c = Compositor {
         opts,
+        fonts,
         eng,
         store,
         theme_probe: None,
@@ -351,6 +355,9 @@ impl Compositor {
     }
 
     fn run(&mut self) -> i32 {
+        if self.opts.boot_anim {
+            self.boot_animation();
+        }
         loop {
             let (now_ns, now) = self.now();
             self.periodic(now);
@@ -370,6 +377,71 @@ impl Compositor {
             }
             self.dispatch();
         }
+    }
+
+    /// The RustPi boot animation (`bootanim`; the Raspberry Pi's command line), played once
+    /// before the first desktop frame: the logo assembles, the wordmark rises, the bar fills
+    /// (about 5 s; a key or click skips it). Drawn straight into the framebuffer: the whole
+    /// screen once, then only the animated area, at ~30 frames per second.
+    fn boot_animation(&mut self) {
+        const END_S: f32 = vibe_brand::BOOT_LOOP * 0.9;
+        const FRAME: core::time::Duration = core::time::Duration::from_millis(33);
+        let mut rast = vibe_gfx::Rasterizer::new();
+        let mut cache = vibe_gfx::GlyphCache::new(1 << 20);
+        let start = Instant::now();
+        let mut full = true;
+        let mut frames = 0u32;
+        let mut evs = [InputEvent::default(); 32];
+        loop {
+            let t = (Instant::now() - start).as_secs_f32();
+            if t > END_S {
+                break;
+            }
+            let (w, h, stride) = (self.fb.width() as i32, self.fb.height() as i32, self.fb.stride());
+            let Some(mut canvas) = Canvas::new(self.fb.pixels(), w, h, stride) else {
+                return;
+            };
+            let mut f = vibe_brand::Fonts {
+                sans: self.fonts.ui,
+                mono: self.fonts.mono,
+                cache: &mut cache,
+            };
+            vibe_brand::draw_boot_frame(&mut canvas, &mut rast, &mut f, t, full);
+            let r = if full {
+                vibe_gfx::Rect::new(0, 0, w, h)
+            } else {
+                vibe_brand::boot_area(w, h).intersect(&vibe_gfx::Rect::new(0, 0, w, h))
+            };
+            full = false;
+            frames += 1;
+            if self
+                .display
+                .present(&[display::Rect::new(r.x as u32, r.y as u32, r.w as u32, r.h as u32)])
+                .is_ok()
+            {
+                let mut done = [wait_item(&self.display, signals::PRESENT_DONE)];
+                let _ = wait_many(&mut done, Some(Instant::now() + FRAME * 4));
+            }
+            // A key press or a click skips the rest.
+            let mut skip = false;
+            while let Ok(n) = self.input.read(&mut evs) {
+                if n == 0 {
+                    break;
+                }
+                skip |= evs[..n]
+                    .iter()
+                    .any(|e| e.ev_type == vibe_rt::abi::input::EV_KEY && e.value == 1);
+            }
+            if skip {
+                break;
+            }
+            vibe_rt::time::sleep_until(start + FRAME * frames);
+        }
+        println!(
+            "compositor: boot animation, {} frames in {} ms",
+            frames,
+            (Instant::now() - start).as_millis()
+        );
     }
 
     /// The time in ns, and the engine's time in ms. The latter runs ahead by the measured

@@ -304,6 +304,16 @@ impl Manager {
             self.addrs &= !(1 << addr);
             return false;
         }
+        crate::hwinfo::set(
+            &alloc::format!("usb.{addr:03}"),
+            &alloc::format!(
+                "{:04x}:{:04x} {} ({:?} speed)",
+                dd.vendor,
+                dd.product,
+                usb_kind(dd.vendor, dd.product, dd.class, &cfg),
+                speed
+            ),
+        );
         info!(
             "usb: device {} {:04x}:{:04x} class {:02x} at {:?} speed{}",
             addr,
@@ -559,6 +569,7 @@ impl Manager {
             self.hc.stop(c);
         }
         self.addrs &= !(1 << addr);
+        crate::hwinfo::remove_prefix(&alloc::format!("usb.{addr:03}"));
         info!("usb: device {} removed", addr);
     }
 }
@@ -579,5 +590,31 @@ fn hub_report(ctx: usize, data: Result<&[u8], XferError>) {
             }
         }
         Err(e) => super::dwc2::log_error("hub status pipe", e),
+    }
+}
+
+/// A device's kind for the hardware report: known parts by ID, else its class.
+fn usb_kind(
+    vendor: u16,
+    product: u16,
+    class_code: u8,
+    cfg: &vibe_usb::desc::Configuration,
+) -> &'static str {
+    match (vendor, product) {
+        (0x0424, 0x9514) => return "SMSC LAN9514 hub",
+        (0x0424, 0xec00) => return "SMSC LAN9514 Ethernet",
+        _ => {}
+    }
+    let iface = cfg.interfaces.iter().flatten().next().map(|i| i.class);
+    match iface.filter(|_| class_code == 0).unwrap_or(class_code) {
+        0x03 => "HID (keyboard / mouse)",
+        0x08 => "mass storage",
+        0x09 => "hub",
+        0x02 | 0x0a => "communications",
+        0x01 => "audio",
+        0x0e => "video",
+        0xe0 => "wireless controller",
+        0xff => "vendor-specific",
+        _ => "device",
     }
 }

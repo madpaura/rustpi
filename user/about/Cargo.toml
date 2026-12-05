@@ -12,3 +12,5 @@ bench = false
 vibe-rt = { workspace = true }
 vibe-ui = { workspace = true }
 vibe-app = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-brand = { workspace = true }

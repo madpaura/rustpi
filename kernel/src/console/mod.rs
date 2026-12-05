@@ -177,6 +177,24 @@ pub static VIBEOS_LOG: LogHistory = LogHistory {
     buf: core::cell::UnsafeCell::new([0; LOG_HISTORY]),
 };
 
+/// The kernel log history (the last [`LOG_HISTORY`] bytes of console output), oldest first:
+/// `dmesg`. Copied under the console lock (the writer's), so it is a consistent snapshot.
+pub fn log_snapshot() -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec![0u8; LOG_HISTORY];
+    let _g = CONSOLE.lock();
+    let w = VIBEOS_LOG.written.load(Ordering::Acquire);
+    // SAFETY: the console lock excludes the writer (`commit`); the panic path, the only other
+    // writer, runs with every other CPU stopped.
+    let buf = unsafe { &*VIBEOS_LOG.buf.get() };
+    let n = (w as usize).min(LOG_HISTORY);
+    let start = ((w - n as u64) % LOG_HISTORY as u64) as usize;
+    let first = n.min(LOG_HISTORY - start);
+    out[..first].copy_from_slice(&buf[start..start + first]);
+    out[first..n].copy_from_slice(&buf[..n - first]);
+    out.truncate(n);
+    out
+}
+
 impl LogHistory {
     fn record(&self, b: &[u8]) {
         if b.is_empty() {

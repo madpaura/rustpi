@@ -18,6 +18,7 @@ mod console;
 mod drivers;
 mod dtb;
 mod fs;
+mod hwinfo;
 mod init;
 mod irq;
 mod mm;

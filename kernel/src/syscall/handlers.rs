@@ -847,6 +847,18 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
             copy_to_user(buf, &s[..s.len().min(len)])?;
             Ok(s.len() as u64)
         }
+        info::KLOG => {
+            let s = crate::console::log_snapshot();
+            // The newest part when the buffer is short.
+            copy_to_user(buf, &s[s.len().saturating_sub(len)..])?;
+            Ok(s.len() as u64)
+        }
+        info::HARDWARE => {
+            let s = crate::hwinfo::report();
+            let s = s.as_bytes();
+            copy_to_user(buf, &s[..s.len().min(len)])?;
+            Ok(s.len() as u64)
+        }
         _ => Err(Error::INVALID),
     }
 }

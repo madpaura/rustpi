@@ -1,6 +1,8 @@
-//! about: the "About vibeOS" window — OS version, CPUs, memory, live uptime (a periodic
-//! source of the event loop), process count, display, kernel command line; copy it all to the
-//! clipboard or close.
+//! about: the About window — on a Raspberry Pi "About RustPi" (the RustPi logo, `vibe_brand`),
+//! elsewhere "About vibeOS". Live system figures (uptime, memory, processes; a periodic source
+//! of the event loop) and the machine as the kernel describes it (`SYS_INFO` `HARDWARE`: board,
+//! processor, memory, SoC sensors, firmware, display, storage, network, WiFi, USB, input; the
+//! sensors refreshed every few seconds), the kernel command line; copy it all or close.
 
 #![no_std]
 #![no_main]
@@ -9,6 +11,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use vibe_app::{Context, WindowOptions};
 use vibe_rt::sysinfo;
@@ -21,7 +24,26 @@ enum Msg {
     Second,
     Copy,
     Close,
+    Logo(CanvasEvent),
 }
+
+/// Report sections in display order: key prefix and title.
+const SECTIONS: [(&str, &str); 11] = [
+    ("board", "Board"),
+    ("cpu", "Processor"),
+    ("memory", "Memory"),
+    ("soc", "System on chip"),
+    ("firmware", "Firmware"),
+    ("display", "Display"),
+    ("storage", "Storage"),
+    ("network", "Network"),
+    ("wifi", "WiFi"),
+    ("usb", "USB devices"),
+    ("input", "Input devices"),
+];
+
+/// Keys not worth a row (raw codes shown in a friendlier form elsewhere).
+const HIDDEN: [&str; 2] = ["firmware.board_model", "board.compatible"];
 
 struct About {
     cx: Context<Msg>,
@@ -29,8 +51,12 @@ struct About {
     memory: WidgetId,
     procs: WidgetId,
     status: WidgetId,
+    logo: WidgetId,
     cmdline: String,
-    cpus: u32,
+    rustpi: bool,
+    /// Rows showing sensor values: report key and its label.
+    live: Vec<(String, WidgetId)>,
+    seconds: u32,
 }
 
 fn mib(bytes: u64) -> u64 {
@@ -46,12 +72,82 @@ fn uptime_text(ns: u64) -> String {
     }
 }
 
+/// Unix seconds as `YYYY-MM-DD hh:mm UTC` (days to civil date: H. Hinnant's algorithm).
+fn date_text(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let t = secs % 86_400;
+    format!("{y}-{m:02}-{d:02} {:02}:{:02} UTC", t / 3600, t / 60 % 60)
+}
+
+/// "122000 MiB" as GiB when large.
+fn size_text(v: &str) -> String {
+    let mut out = String::new();
+    let mut words = v.split(' ').peekable();
+    while let Some(w) = words.next() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if words.peek().is_some_and(|n| n.starts_with("MiB"))
+            && let Ok(n) = w.parse::<u64>()
+            && n >= 2048
+        {
+            out.push_str(&format!("{}.{} GiB", n / 1024, n % 1024 * 10 / 1024));
+            let unit = words.next().unwrap_or("");
+            out.push_str(&unit[3..]);
+            continue;
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+/// A row's label and value for report entry `key` (`section.name`) = `value`.
+fn present(key: &str, value: &str) -> (String, String) {
+    let name = key.split_once('.').map_or(key, |(_, n)| n);
+    if key == "firmware.build_time"
+        && let Ok(s) = value.parse::<u64>()
+    {
+        return ("Built".into(), date_text(s));
+    }
+    // Numbered entries (`storage.0`, `usb.004`): the device names itself.
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        if key.starts_with("usb.") {
+            let n = name.trim_start_matches('0');
+            return (format!("Device {n}"), value.into());
+        }
+        if let Some((dev, rest)) = value.split_once(": ") {
+            return (dev.into(), size_text(rest));
+        }
+        return (String::new(), value.into());
+    }
+    let mut label: String = name.replace('_', " ");
+    if let Some(c) = label.get_mut(0..1) {
+        c.make_ascii_uppercase();
+    }
+    let label = match name {
+        "pcb_revision" => "PCB revision".into(),
+        "sd_card" => "SD card".into(),
+        "model" if key.starts_with("cpu.") => "Core type".into(),
+        _ => label,
+    };
+    (label, size_text(value))
+}
+
 /// A "Label ........ value" row; returns the value label.
 fn row(b: &mut Builder<'_, Msg>, name: &str, value: &str) -> WidgetId {
     let mut id = WidgetId::NONE;
     b.row().spacing(16).min_height(26).children(|b| {
-        b.label(name).dim().width(110);
-        b.label(value).fill().bind(&mut id);
+        b.label(name).dim().width(150);
+        b.label(value).fill().wrap().bind(&mut id);
     });
     id
 }
@@ -60,6 +156,10 @@ impl About {
     fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> About {
         let si = sysinfo::system().ok();
         let cmdline = sysinfo::cmdline().unwrap_or_default();
+        let hw = sysinfo::hardware().unwrap_or_default();
+        let rustpi = hw
+            .iter()
+            .any(|(k, v)| k == "board.model" && v.contains("Raspberry Pi"));
         let cpus = si.map_or(1, |s| s.cpu_count);
         let mut a = About {
             cx: cx.clone(),
@@ -67,42 +167,80 @@ impl About {
             memory: WidgetId::NONE,
             procs: WidgetId::NONE,
             status: WidgetId::NONE,
+            logo: WidgetId::NONE,
             cmdline,
-            cpus,
+            rustpi,
+            live: Vec::new(),
+            seconds: 0,
         };
         let screen = cx.screen_size();
         ui.build(|b| {
             b.column().fill().children(|b| {
-                b.column().fill().padding(24).spacing(18).children(|b| {
-                    b.row().spacing(16).children(|b| {
-                        b.icon(Icon::Info, 48).tone(Tone::Accent);
-                        b.column().spacing(2).fill().children(|b| {
-                            b.title("vibeOS");
-                            b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
-                                env!("CARGO_PKG_VERSION")
-                            ));
+                b.scroll().fill().padding(24).spacing(18).children(|b| {
+                    b.row()
+                        .spacing(16)
+                        .align_items(Align::Center)
+                        .children(|b| {
+                            if rustpi {
+                                b.canvas(Color::TRANSPARENT)
+                                    .width(72)
+                                    .height(72)
+                                    .on_event(Msg::Logo)
+                                    .bind(&mut a.logo);
+                            } else {
+                                b.icon(Icon::Info, 48).tone(Tone::Accent);
+                            }
+                            b.column().spacing(2).fill().children(|b| {
+                                b.title(if rustpi { "RustPi" } else { "vibeOS" });
+                                b.caption(&if rustpi {
+                                    format!(
+                                        "An OS for Raspberry Pi, written in Rust \u{b7} vibeOS {}",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else {
+                                    format!("Version {} \u{b7} arm64", env!("CARGO_PKG_VERSION"))
+                                });
+                            });
                         });
-                    });
                     b.card().spacing(2).children(|b| {
-                        row(
-                            b,
-                            "Processor",
-                            &format!(
-                                "{} \u{d7} arm64 CPU{}",
-                                cpus,
-                                if cpus == 1 { "" } else { "s" }
-                            ),
-                        );
-                        b.separator();
-                        a.memory = row(b, "Memory", "");
+                        b.heading("System");
+                        a.memory = row(b, "Memory in use", "");
                         b.separator();
                         a.uptime = row(b, "Uptime", "");
                         b.separator();
                         a.procs = row(b, "Processes", "");
                         b.separator();
-                        row(b, "Display", &format!("{} \u{d7} {}", screen.w, screen.h));
+                        row(
+                            b,
+                            "Screen",
+                            &format!("{} \u{d7} {} ({} CPUs)", screen.w, screen.h, cpus),
+                        );
                     });
+                    for (prefix, title) in SECTIONS {
+                        let entries: Vec<&(String, String)> = hw
+                            .iter()
+                            .filter(|(k, _)| {
+                                k.split_once('.').is_some_and(|(s, _)| s == prefix)
+                                    && !HIDDEN.contains(&k.as_str())
+                            })
+                            .collect();
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        b.card().spacing(2).children(|b| {
+                            b.heading(title);
+                            for (i, (k, v)) in entries.iter().enumerate() {
+                                if i > 0 {
+                                    b.separator();
+                                }
+                                let (label, value) = present(k, v);
+                                let id = row(b, &label, &value);
+                                if k.starts_with("soc.") || k.starts_with("cpu.clock") {
+                                    a.live.push((k.clone(), id));
+                                }
+                            }
+                        });
+                    }
                     b.column().spacing(6).children(|b| {
                         b.label("Kernel command line").small().dim();
                         let shown = if a.cmdline.is_empty() {
@@ -133,30 +271,74 @@ impl About {
         a
     }
 
-    fn refresh(&self, ui: &mut Ui<Msg>) {
+    fn refresh(&mut self, ui: &mut Ui<Msg>) {
         let Ok(s) = sysinfo::system() else { return };
         let used = s.total_ram.saturating_sub(s.free_ram);
         ui.set_text(
             self.memory,
-            &format!("{} MiB used of {} MiB", mib(used), mib(s.total_ram)),
+            &format!("{} MiB of {} MiB", mib(used), mib(s.total_ram)),
         );
         ui.set_text(self.uptime, &uptime_text(s.uptime_ns));
         ui.set_text(
             self.procs,
             &format!("{} processes, {} threads", s.process_count, s.thread_count),
         );
+        // Sensors and clocks move: every 5 s.
+        self.seconds += 1;
+        if self.seconds.is_multiple_of(5)
+            && !self.live.is_empty()
+            && let Ok(hw) = sysinfo::hardware()
+        {
+            for (k, id) in &self.live {
+                if let Some((_, v)) = hw.iter().find(|(hk, _)| hk == k) {
+                    ui.set_text(*id, &present(k, v).1);
+                }
+            }
+        }
+    }
+
+    fn draw_logo(&self, ui: &mut Ui<Msg>) {
+        ui.draw_canvas(self.logo, |d| {
+            let size = d.size();
+            d.canvas.clear(Color::TRANSPARENT);
+            let style = if d.theme.dark {
+                vibe_brand::LogoStyle {
+                    ink: vibe_brand::palette::BONE,
+                    gap: d.theme.colors.bg,
+                }
+            } else {
+                vibe_brand::LogoStyle {
+                    ink: vibe_brand::palette::FORGE,
+                    gap: d.theme.colors.bg,
+                }
+            };
+            let s = size.w.min(size.h) as f32;
+            vibe_brand::draw_logo(
+                &mut d.canvas,
+                &mut vibe_gfx::Rasterizer::new(),
+                0.0,
+                0.0,
+                s,
+                style,
+                None,
+            );
+        });
     }
 
     fn summary(&self) -> String {
         let s = sysinfo::system().ok();
-        format!(
-            "vibeOS {} (arm64, QEMU virt)\nCPUs: {}\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
+        let mut t = format!(
+            "{} (vibeOS {}, arm64)\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
+            if self.rustpi { "RustPi" } else { "vibeOS" },
             env!("CARGO_PKG_VERSION"),
-            self.cpus,
             s.map_or(0, |s| mib(s.total_ram)),
             s.map_or(String::new(), |s| uptime_text(s.uptime_ns)),
             self.cmdline
-        )
+        );
+        for (k, v) in sysinfo::hardware().unwrap_or_default() {
+            t.push_str(&format!("{k}: {v}\n"));
+        }
+        t
     }
 }
 
@@ -172,15 +354,26 @@ impl App for About {
                 ui.set_text(self.status, "Copied to the clipboard");
             }
             Msg::Close => ui.close(),
+            Msg::Logo(CanvasEvent::Resized(_)) => self.draw_logo(ui),
+            Msg::Logo(_) => {}
         }
     }
 }
 
 fn main() -> i32 {
+    let rustpi = sysinfo::hardware()
+        .unwrap_or_default()
+        .iter()
+        .any(|(k, v)| k == "board.model" && v.contains("Raspberry Pi"));
+    let title = if rustpi {
+        "About RustPi"
+    } else {
+        "About vibeOS"
+    };
     vibe_app::run(
-        WindowOptions::new("About vibeOS", 460, 440)
+        WindowOptions::new(title, 540, 620)
             .app("About", Icon::Info)
-            .min_size(380, 400)
+            .min_size(420, 440)
             .centered(),
         About::new,
     )

@@ -251,6 +251,9 @@ pub struct Config {
     pub repeat_interval_ms: u16,
     /// Apps offered by the launcher.
     pub apps: Vec<AppEntry>,
+    /// The RustPi wallpaper (the Raspberry Pi's identity, `vibe_brand`) instead of "Lagoon";
+    /// it is dark in both themes.
+    pub rustpi: bool,
 }
 
 impl Default for Config {
@@ -272,6 +275,7 @@ impl Default for Config {
             repeat_delay_ms: 500,
             repeat_interval_ms: 33,
             apps: Vec::new(),
+            rustpi: false,
         }
     }
 }

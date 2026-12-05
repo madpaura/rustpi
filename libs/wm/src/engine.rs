@@ -75,6 +75,8 @@ pub struct Engine {
     pub(crate) icons: IconCache,
     pub(crate) shadows: ShadowCache,
     pub(crate) wallpaper: Surface<'static>,
+    /// [`Config::rustpi`].
+    rustpi: bool,
     /// Coverage of a bottom-left content corner (`corner_r²`).
     pub(crate) corner: Vec<u8>,
     pub(crate) corner_r: i32,
@@ -213,7 +215,8 @@ impl Engine {
             glyphs: GlyphCache::new(glyph_budget(scale)),
             icons: IconCache::new(),
             shadows: ShadowCache::new(6),
-            wallpaper: wallpaper(screen, cfg.dark),
+            wallpaper: make_wallpaper(screen, cfg.dark, cfg.rustpi, fonts),
+            rustpi: cfg.rustpi,
             corner: corner_mask(corner_r),
             corner_r,
             cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
@@ -383,7 +386,7 @@ impl Engine {
             return;
         }
         self.screen = size;
-        self.wallpaper = wallpaper(size, self.look.dark);
+        self.wallpaper = make_wallpaper(size, self.look.dark, self.rustpi, self.fonts);
         let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);
         if s != self.look.s {
             // The new screen is too small for the scale: lower it first (it re-lays out).
@@ -425,7 +428,9 @@ impl Engine {
             return;
         }
         self.look = Look::new(self.fonts, dark, self.look.s);
-        self.wallpaper = wallpaper(self.screen, dark);
+        if !self.rustpi {
+            self.wallpaper = wallpaper(self.screen, dark);
+        }
         for w in &mut self.wins {
             w.title_dirty = true;
             w.snap_dirty = true;
@@ -915,4 +920,20 @@ impl Engine {
             }
         }
     }
+}
+
+/// The desktop's wallpaper: RustPi's (the same in both themes) or "Lagoon".
+fn make_wallpaper(size: Size, dark: bool, rustpi: bool, fonts: Fonts) -> Surface<'static> {
+    if !rustpi {
+        return wallpaper(size, dark);
+    }
+    let mut s = Surface::new(size.w, size.h);
+    let mut cache = GlyphCache::new(1 << 20);
+    let mut f = vibe_brand::Fonts {
+        sans: fonts.ui,
+        mono: fonts.mono,
+        cache: &mut cache,
+    };
+    vibe_brand::draw_wallpaper(&mut s.canvas(), &mut vibe_gfx::Rasterizer::new(), &mut f);
+    s
 }

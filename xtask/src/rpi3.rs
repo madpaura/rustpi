@@ -5,8 +5,9 @@
 //! compatibles, interrupt wiring), so the kernel takes the same code paths as on the board.
 
 /// Kernel command line every Pi boot gets (before the user's): the dark theme as the
-/// desktop's default (`deftheme=`, below the saved preferences).
-pub const DEFAULT_CMDLINE: &str = "deftheme=dark";
+/// desktop's default (`deftheme=`, below the saved preferences), the RustPi wallpaper and boot
+/// animation.
+pub const DEFAULT_CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim";
 use std::path::{Path, PathBuf};
 
 use vibe_fdt::tree::{Tree, TreeNode, cells, reg};

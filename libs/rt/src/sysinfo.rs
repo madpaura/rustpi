@@ -85,6 +85,35 @@ pub fn cmdline() -> Result<alloc::string::String> {
     }
 }
 
+/// A variable-length text topic (`info::KLOG`, `info::HARDWARE`): asks for the length, then
+/// fetches (retrying if it grew meanwhile).
+fn text_topic(topic: u32) -> Result<alloc::string::String> {
+    let mut cap = 4096;
+    loop {
+        let mut buf = alloc::vec![0u8; cap];
+        let n = sys::sys_info(topic, buf.as_mut_ptr(), buf.len())? as usize;
+        if n <= cap {
+            buf.truncate(n);
+            return Ok(alloc::string::String::from_utf8_lossy(&buf).into_owned());
+        }
+        cap = n + 1024;
+    }
+}
+
+/// The kernel log (its last 64 KiB, oldest first).
+pub fn kernel_log() -> Result<alloc::string::String> {
+    text_topic(info::KLOG)
+}
+
+/// The machine's hardware report: `(section.key, value)` pairs in the kernel's order.
+pub fn hardware() -> Result<Vec<(alloc::string::String, alloc::string::String)>> {
+    let t = text_topic(info::HARDWARE)?;
+    Ok(t.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect())
+}
+
 /// A NUL-padded name field as a string.
 pub fn name_str(name: &[u8]) -> &str {
     let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());

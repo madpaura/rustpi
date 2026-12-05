@@ -23,6 +23,10 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 /// | `debugkeys` | Ctrl+Alt+Shift+F12 crashes the compositor on purpose (restart tests) |
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
+    /// `wallpaper=rustpi`: the RustPi wallpaper (the Raspberry Pi's default command line).
+    pub rustpi: bool,
+    /// `bootanim`: play the RustPi boot animation before the desktop.
+    pub boot_anim: bool,
     pub sw_cursor: bool,
     pub perf: bool,
     pub perf_panel: bool,
@@ -36,8 +40,10 @@ impl Options {
         for a in args {
             match a.split_once('=') {
                 Some(("cursor", "sw")) => o.sw_cursor = true,
+                Some(("wallpaper", "rustpi")) => o.rustpi = true,
                 _ => match a {
                     "swcursor" => o.sw_cursor = true,
+                    "bootanim" => o.boot_anim = true,
                     "perf" => o.perf = true,
                     "perfpanel" => o.perf_panel = true,
                     "wmlog" => o.wmlog = true,

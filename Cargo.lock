@@ -7,6 +7,8 @@ name = "about"
 version = "0.1.0"
 dependencies = [
  "vibe-app",
+ "vibe-brand",
+ "vibe-gfx",
  "vibe-rt",
  "vibe-ui",
 ]
@@ -43,6 +45,7 @@ dependencies = [
 name = "compositor"
 version = "0.1.0"
 dependencies = [
+ "vibe-brand",
  "vibe-flate",
  "vibe-gfx",
  "vibe-proto",
@@ -73,6 +76,13 @@ version = "0.1.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
+]
+
+[[package]]
+name = "dmesg"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
 ]
 
 [[package]]
@@ -156,6 +166,20 @@ dependencies = [
 
 [[package]]
 name = "host"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "htop"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "hwinfo"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
@@ -369,6 +393,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-brand"
+version = "0.1.0"
+dependencies = [
+ "vibe-gfx",
+]
+
+[[package]]
 name = "vibe-crypto"
 version = "0.1.0"
 dependencies = [
@@ -488,6 +519,7 @@ version = "0.1.0"
 name = "vibe-wm"
 version = "0.1.0"
 dependencies = [
+ "vibe-brand",
  "vibe-gfx",
  "vibe-proto",
  "vibe-ui",

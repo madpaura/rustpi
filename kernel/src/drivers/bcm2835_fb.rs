@@ -130,6 +130,12 @@ fn log_edid() {
                 .into();
         }
     }
+    if !name.is_empty() {
+        crate::hwinfo::set("display.monitor", &name);
+    }
+    if let Some((w, h, _)) = preferred {
+        crate::hwinfo::set("display.preferred_mode", &alloc::format!("{w}x{h}"));
+    }
     match preferred {
         Some((w, h, mhz)) => info!(
             "hdmi: display \"{}\", preferred mode {}x{} ({} MHz pixel clock)",
