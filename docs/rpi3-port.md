@@ -112,3 +112,45 @@ dtoverlay=disable-bt
 ```
 Firmware files from the Raspberry Pi firmware repository (`boot/`): `bootcode.bin`, `start.elf`,
 `fixup.dat`, `bcm2710-rpi-3-b.dtb`, `overlays/disable-bt.dtbo`.
+
+## Milestone 3 — input (USB keyboard and mouse)
+
+On the Pi 3 every input device is USB: DWC2 OTG controller (host mode) -> on-board LAN9514
+(high-speed hub with a transaction translator; also the Ethernet) -> keyboard/mouse, usually low
+or full speed (so **split transactions** on the real board). QEMU `raspi3b` emulates the DWC2
+(one root port, DMA mode, no splits); `-device usb-hub` + `usb-kbd` + `usb-tablet` behind it.
+
+Layers:
+
+| Layer | Where | What |
+|---|---|---|
+| `vibe-usb` (pure, host-tested) | `libs/usb` | setup packets, standard/hub/HID descriptors, port status, HID report-descriptor parser and report decoder -> evdev events, HID usage -> Linux key codes |
+| DWC2 host controller | `kernel/src/drivers/usb/dwc2.rs` | power (mailbox), core reset, host mode, FIFOs, root port, channels in DMA mode, control / interrupt / bulk transfers, split transactions, errors and retries, IRQ-driven completion |
+| USB core | `kernel/src/drivers/usb/core.rs` | a `usb` kernel thread: enumeration (reset, MPS0, address, descriptors, configuration), device/port tree, hot plug and unplug, class driver matching |
+| Hub class | `kernel/src/drivers/usb/hub.rs` | hub descriptor, port power, status-change endpoint, port reset, TT info for splits |
+| HID class | `kernel/src/drivers/usb/hid.rs` | report descriptor, SET_IDLE, interrupt-IN reports -> `input::publish` (keyboard, mouse, tablet) |
+| xtask | `xtask/src/rpi3.rs`, `qemu.rs` | `usb@7e980000` node, `-device usb-hub/usb-kbd/usb-tablet`, screenshot input scripts on rpi3 |
+
+Design notes:
+- DMA buffers: the DWC2 does not snoop the ARM caches; buffers are cleaned before OUT, cleaned
+  and invalidated around IN, handed over by bus address (`dma-ranges`).
+- Idle cost: the DWC2 retries control/bulk NAKs in hardware, but a NAK on a periodic (interrupt)
+  endpoint halts the channel. The driver re-issues it after `bInterval` with a one-shot kernel
+  timer: one wakeup per interval per HID endpoint while idle (Linux's dwc2 has the same cost).
+  SET_IDLE(0) keeps devices quiet between changes.
+- Keyboard autorepeat stays in the compositor (`libs/wm/src/keymap.rs`).
+- Not in this milestone: USB Ethernet (bulk transfers are implemented for it), mass storage,
+  isochronous, keyboard LEDs.
+
+Status (2026-12-05): works on QEMU `raspi3b` (`-device usb-hub,port=1 -device usb-kbd,port=1.1
+-device usb-tablet,port=1.2`, added by xtask): the hub and both devices enumerate, the desktop
+is driven end to end with injected input (`cargo xtask screenshot --board rpi3 --script ...`:
+launcher click, typing `term` + Enter opens the Terminal, `uname -a` typed and run). Hot unplug
+and replug (QEMU `device_del`/`device_add`, a whole hub included) remove and re-enumerate devices;
+a relative `usb-mouse` registers as a mouse. Idle with three HID devices: 0 % CPU (polling every
+10 ms). The key table matches keycodemapdb except usage 0x76, which follows Linux's
+`hid_keyboard[]` (KEY_PROPS) rather than KEY_MENU.
+Untested until a real board: split transactions (every device behind the LAN9514), the USB power
+domain request to the firmware, low-speed devices, the FIFO sizes.
+Cosmetic: `uname`, About and Settings say "QEMU virt" (hard-coded in userspace; needs the machine
+model in the ABI).

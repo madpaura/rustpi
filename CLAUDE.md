@@ -35,6 +35,9 @@ libs/wm/       vibe-wm       compositor engine + desktop shell as a pure library
 libs/term/     vibe-term     terminal emulator core: VT parser, screen model, renderer (host-testable)
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
+libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standard/hub descriptors, port status, HID
+                             report descriptors and report decoding to evdev events, HID usage -> Linux key codes
+                             (the kernel's DWC2 host stack in `kernel/src/drivers/usb/` uses it)
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and
@@ -83,7 +86,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 

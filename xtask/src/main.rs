@@ -93,7 +93,8 @@ commands:
 options:
   --release             release profile
   --board virt|rpi3     machine (default virt): `rpi3` is QEMU `-M raspi3b` (BCM2837, 4 Cortex-A53,
-                        1 GiB, TCG only, no virtio; display from the firmware mailbox, no input;
+                        1 GiB, TCG only, no virtio; display from the firmware mailbox, USB hub +
+                        keyboard + tablet as input;
                         a generated device tree target/vibeos/<profile>/rpi3.dtb); for build, run,
                         test and screenshot; refuses --uefi,
                         --bus pci, --ssh, --gpu (other than none), --disk, --hostfwd, --relay,

@@ -147,6 +147,18 @@ pub fn tree() -> Tree {
     m.set_prop("interrupts", &cells(&[0, 1]));
     m.set_prop("#mbox-cells", &cells(&[0]));
 
+    // The DWC2 USB controller (GPU interrupt 9). The firmware's own tree says
+    // "brcm,bcm2708-usb" with a second reg for its FIQ; the kernel accepts both.
+    let u = dev(
+        soc,
+        "usb@7e980000",
+        &["brcm,bcm2835-usb"],
+        &[(0x7e98_0000, 0x10000)],
+    );
+    u.set_prop("interrupts", &cells(&[1, 9]));
+    u.set_prop("#address-cells", &cells(&[1]));
+    u.set_prop("#size-cells", &cells(&[0]));
+
     let w = dev(
         soc,
         "watchdog@7e100000",

@@ -87,7 +87,7 @@ pub fn init(fdt: &Fdt) -> bool {
         return false;
     };
     let buf_pa = buf.pa(0).as_usize() as u64;
-    let Some(bus) = bus_address(fdt, &node, buf_pa).and_then(|b| u32::try_from(b).ok()) else {
+    let Some(bus) = dtb::dma_address(fdt, &node, buf_pa).and_then(|b| u32::try_from(b).ok()) else {
         warn!(
             "mbox: request buffer {:#x} has no 32-bit bus address",
             buf_pa
@@ -223,37 +223,17 @@ pub fn find(msg: &[u32], tag: u32) -> Option<&[u32]> {
     None
 }
 
-/// The GPU's view of physical address `pa`: the parent bus's `dma-ranges` (child = bus address,
-/// parent = CPU physical address), else the Pi's 0xc000_0000 alias.
-fn bus_address(fdt: &Fdt, node: &dtb::Node, pa: u64) -> Option<u64> {
-    let bus = fdt.parent_of(node)?;
-    let Some(ranges) = bus.prop("dma-ranges") else {
-        return Some(0xc000_0000 + pa);
-    };
-    let (cac, csc) = bus.child_cells();
-    let pac = fdt.parent_of(&bus).map_or(2, |p| p.child_cells().0);
-    let (cac, pac, csc) = (cac as usize, pac as usize, csc as usize);
-    let stride = 4 * (cac + pac + csc);
-    if stride == 0 || cac > 2 || pac > 2 || csc > 2 {
-        return None;
-    }
-    let cells = |off: usize, n: usize| -> Option<u64> {
-        (0..n).try_fold(0u64, |acc, i| {
-            let b = ranges.get(off + 4 * i..off + 4 * i + 4)?;
-            Some(acc << 32 | u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64)
-        })
-    };
-    let mut off = 0;
-    while off + stride <= ranges.len() {
-        let child = cells(off, cac)?;
-        let parent = cells(off + 4 * cac, pac)?;
-        let size = cells(off + 4 * (cac + pac), csc)?;
-        if pa >= parent && pa - parent < size {
-            return child.checked_add(pa - parent);
-        }
-        off += stride;
-    }
-    None
+/// Powers firmware power domain `device` on or off and waits for it (tag 0x28001). Returns
+/// whether the domain is on afterwards. Thread context.
+pub fn set_power(device: u32, on: bool) -> Result<bool, MboxError> {
+    const TAG_SET_POWER_STATE: u32 = 0x0002_8001;
+    // State bit 0: on; bit 1: wait until stable. Answer bit 1: no such device.
+    let mut msg = [0u32; 16];
+    let n = build(&mut msg, &[(TAG_SET_POWER_STATE, &[device, on as u32 | 2])])?;
+    let msg = &mut msg[..n];
+    property(msg)?;
+    let v = find(msg, TAG_SET_POWER_STATE).ok_or(MboxError::Firmware(TAG_SET_POWER_STATE))?;
+    Ok(v.get(1).is_some_and(|s| s & 2 == 0 && (s & 1 == 1) == on))
 }
 
 /// The CPU physical address of bus address `bus` (inverse of [`bus_address`]).

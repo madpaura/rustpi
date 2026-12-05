@@ -413,6 +413,7 @@ dependencies = [
  "vibe-fdt",
  "vibe-fs",
  "vibe-net",
+ "vibe-usb",
 ]
 
 [[package]]
@@ -469,6 +470,10 @@ version = "0.1.0"
 dependencies = [
  "vibe-gfx",
 ]
+
+[[package]]
+name = "vibe-usb"
+version = "0.1.0"
 
 [[package]]
 name = "vibe-wm"

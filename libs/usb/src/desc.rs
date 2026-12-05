@@ -1,0 +1,336 @@
+//! Standard, configuration and hub descriptors, and hub port status.
+//!
+//! Parsers take the raw bytes as read from the wire. A device is free to lie about lengths, so
+//! every walk is bounded by the slice and by `bLength`, and nothing indexes without a check.
+
+use crate::setup::desc_type;
+
+/// Device/interface class codes the stack cares about.
+pub mod class {
+    pub const HID: u8 = 3;
+    pub const HUB: u8 = 9;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speed {
+    Low,
+    Full,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescError {
+    /// Fewer bytes than the descriptor needs.
+    Short,
+    /// `bLength` is impossible (too small for the type, or runs past the data).
+    BadLength,
+    /// `bDescriptorType` is not the expected one.
+    BadType,
+    /// Reserved: more items than the fixed capacity (currently surplus is ignored instead).
+    TooMany,
+}
+
+fn le16(b: &[u8], at: usize) -> u16 {
+    let lo = b.get(at).copied().unwrap_or(0);
+    let hi = b.get(at + 1).copied().unwrap_or(0);
+    u16::from_le_bytes([lo, hi])
+}
+
+/// Checks the common `bLength`/`bDescriptorType` header against a minimum size.
+fn check(b: &[u8], min: usize, ty: u8) -> Result<(), DescError> {
+    if b.len() < 2 {
+        return Err(DescError::Short);
+    }
+    if b[1] != ty {
+        return Err(DescError::BadType);
+    }
+    if usize::from(b[0]) < min {
+        return Err(DescError::BadLength);
+    }
+    if b.len() < min {
+        return Err(DescError::Short);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceDescriptor {
+    pub usb: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub max_packet0: u8,
+    pub vendor: u16,
+    pub product: u16,
+    pub release: u16,
+    pub num_configurations: u8,
+}
+
+impl DeviceDescriptor {
+    pub fn parse(b: &[u8]) -> Result<Self, DescError> {
+        check(b, 18, desc_type::DEVICE)?;
+        Ok(DeviceDescriptor {
+            usb: le16(b, 2),
+            class: b[4],
+            subclass: b[5],
+            protocol: b[6],
+            max_packet0: b[7],
+            vendor: le16(b, 8),
+            product: le16(b, 10),
+            release: le16(b, 12),
+            num_configurations: b[17],
+        })
+    }
+
+    /// `bMaxPacketSize0` from the first 8 bytes: enumeration reads only those before the address
+    /// is assigned, because the real endpoint-0 packet size is not yet known.
+    pub fn max_packet0(b: &[u8]) -> Option<u8> {
+        if b.len() >= 8 && b[1] == desc_type::DEVICE {
+            Some(b[7])
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferType {
+    Control,
+    Isochronous,
+    Bulk,
+    Interrupt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub address: u8,
+    pub transfer: TransferType,
+    /// Bits 0..10 of `wMaxPacketSize` (the high bits are the high-speed transaction count).
+    pub max_packet: u16,
+    pub interval: u8,
+}
+
+impl Endpoint {
+    pub fn number(&self) -> u8 {
+        self.address & 0x0f
+    }
+
+    pub fn is_in(&self) -> bool {
+        self.address & 0x80 != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub number: u8,
+    pub alternate: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub endpoints: [Option<Endpoint>; 4],
+    /// Length of the first report descriptor announced by the HID class descriptor.
+    pub hid_report_len: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Configuration {
+    pub value: u8,
+    pub total_length: u16,
+    pub attributes: u8,
+    pub max_power_2ma: u8,
+    pub interfaces: [Option<Interface>; 8],
+}
+
+impl Configuration {
+    /// `wTotalLength` from the 9-byte header, so the caller can fetch the whole blob.
+    pub fn total_length(header: &[u8]) -> Option<u16> {
+        if header.len() >= 9 && header[1] == desc_type::CONFIGURATION {
+            Some(le16(header, 2))
+        } else {
+            None
+        }
+    }
+
+    /// Parses the whole configuration blob. Only alternate setting 0 is kept (the HID devices we
+    /// drive have no others); interfaces/endpoints beyond the fixed capacity and unknown
+    /// descriptors are skipped rather than rejected, so odd devices still enumerate.
+    pub fn parse(b: &[u8]) -> Result<Self, DescError> {
+        check(b, 9, desc_type::CONFIGURATION)?;
+        let total_length = le16(b, 2);
+        let total = usize::from(total_length);
+        if total < usize::from(b[0]) {
+            return Err(DescError::BadLength);
+        }
+        if b.len() < total {
+            return Err(DescError::Short);
+        }
+        let mut cfg = Configuration {
+            value: b[5],
+            total_length,
+            attributes: b[7],
+            max_power_2ma: b[8],
+            interfaces: [None; 8],
+        };
+        let body = &b[..total];
+        let mut pos = usize::from(b[0]);
+        // Slot of the interface (alt 0) that following endpoint/HID descriptors belong to.
+        let mut cur: Option<usize> = None;
+        while pos < body.len() {
+            let rest = &body[pos..];
+            let len = usize::from(rest[0]);
+            if rest.len() < 2 || len < 2 || len > rest.len() {
+                return Err(DescError::BadLength);
+            }
+            let d = &rest[..len];
+            match d[1] {
+                desc_type::INTERFACE if len >= 9 => {
+                    cur = None;
+                    let dup = cfg.interfaces.iter().flatten().any(|i| i.number == d[2]);
+                    if d[3] == 0
+                        && !dup
+                        && let Some(slot) = cfg.interfaces.iter().position(|i| i.is_none())
+                    {
+                        cfg.interfaces[slot] = Some(Interface {
+                            number: d[2],
+                            alternate: d[3],
+                            class: d[5],
+                            subclass: d[6],
+                            protocol: d[7],
+                            endpoints: [None; 4],
+                            hid_report_len: None,
+                        });
+                        cur = Some(slot);
+                    }
+                }
+                desc_type::ENDPOINT if len >= 7 => {
+                    let iface = cur.and_then(|s| cfg.interfaces[s].as_mut());
+                    if let Some(slot) =
+                        iface.and_then(|i| i.endpoints.iter_mut().find(|e| e.is_none()))
+                    {
+                        let transfer = match d[3] & 3 {
+                            0 => TransferType::Control,
+                            1 => TransferType::Isochronous,
+                            2 => TransferType::Bulk,
+                            _ => TransferType::Interrupt,
+                        };
+                        *slot = Some(Endpoint {
+                            address: d[2],
+                            transfer,
+                            max_packet: le16(d, 4) & 0x7ff,
+                            interval: d[6],
+                        });
+                    }
+                }
+                desc_type::HID if len >= 9 => {
+                    if let Some(i) = cur.and_then(|s| cfg.interfaces[s].as_mut()) {
+                        // bNumDescriptors (class descriptor type, length) pairs from byte 6.
+                        let n = usize::from(d[5]);
+                        let mut at = 6;
+                        for _ in 0..n {
+                            if at + 3 > d.len() {
+                                break;
+                            }
+                            if d[at] == desc_type::HID_REPORT {
+                                i.hid_report_len = Some(le16(d, at + 1));
+                                break;
+                            }
+                            at += 3;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            pos += len;
+        }
+        Ok(cfg)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubDescriptor {
+    pub ports: u8,
+    pub characteristics: u16,
+    pub power_on_to_good_2ms: u8,
+    /// DeviceRemovable for ports 1..15 (bit n = port n; bit 0 is reserved and cleared).
+    pub removable: u16,
+}
+
+impl HubDescriptor {
+    pub fn parse(b: &[u8]) -> Result<Self, DescError> {
+        check(b, 7, desc_type::HUB)?;
+        let len = usize::from(b[0]).min(b.len());
+        // DeviceRemovable follows the fixed part; take what the descriptor really contains.
+        let byte = |i: usize| if i < len { u16::from(b[i]) } else { 0 };
+        let removable = (byte(7) | byte(8) << 8) & !1;
+        Ok(HubDescriptor {
+            ports: b[2],
+            characteristics: le16(b, 3),
+            power_on_to_good_2ms: b[5],
+            removable,
+        })
+    }
+
+    /// Transaction-translator think time in full-speed bit times (8, 16, 24 or 32), from
+    /// `wHubCharacteristics` bits 5..6.
+    pub fn tt_think_time_bits(&self) -> u8 {
+        (((self.characteristics >> 5) & 3) as u8 + 1) * 8
+    }
+}
+
+/// `GET_STATUS` result for a hub port: current status and the change bits to acknowledge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PortStatus {
+    pub status: u16,
+    pub change: u16,
+}
+
+impl PortStatus {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < 4 {
+            return None;
+        }
+        Some(PortStatus {
+            status: le16(b, 0),
+            change: le16(b, 2),
+        })
+    }
+
+    pub fn connected(&self) -> bool {
+        self.status & 1 != 0
+    }
+    pub fn enabled(&self) -> bool {
+        self.status & 2 != 0
+    }
+    pub fn over_current(&self) -> bool {
+        self.status & 8 != 0
+    }
+    pub fn resetting(&self) -> bool {
+        self.status & 0x10 != 0
+    }
+    pub fn powered(&self) -> bool {
+        self.status & 0x100 != 0
+    }
+
+    pub fn speed(&self) -> Speed {
+        if self.status & 0x200 != 0 {
+            Speed::Low
+        } else if self.status & 0x400 != 0 {
+            Speed::High
+        } else {
+            Speed::Full
+        }
+    }
+
+    pub fn connection_changed(&self) -> bool {
+        self.change & 1 != 0
+    }
+    pub fn enable_changed(&self) -> bool {
+        self.change & 2 != 0
+    }
+    pub fn over_current_changed(&self) -> bool {
+        self.change & 8 != 0
+    }
+    pub fn reset_changed(&self) -> bool {
+        self.change & 0x10 != 0
+    }
+}

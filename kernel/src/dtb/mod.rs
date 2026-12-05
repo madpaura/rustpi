@@ -105,3 +105,37 @@ pub fn irq_spec(fdt: &Fdt, node: &Node, index: usize) -> Option<IrqSpec> {
         .nth(index)
         .and_then(|raw| decode_irq(raw.parent.as_ref(), raw.cells()))
 }
+
+/// The address a DMA master on `node`'s bus uses for physical address `pa`: the parent bus's
+/// `dma-ranges` (child = bus address, parent = CPU physical address). Without `dma-ranges` the
+/// Raspberry Pi's 0xc000_0000 alias (the uncached view the VideoCore and the USB controller use).
+pub fn dma_address(fdt: &Fdt, node: &Node, pa: u64) -> Option<u64> {
+    let bus = fdt.parent_of(node)?;
+    let Some(ranges) = bus.prop("dma-ranges") else {
+        return Some(0xc000_0000 + pa);
+    };
+    let (cac, csc) = bus.child_cells();
+    let pac = fdt.parent_of(&bus).map_or(2, |p| p.child_cells().0);
+    let (cac, pac, csc) = (cac as usize, pac as usize, csc as usize);
+    let stride = 4 * (cac + pac + csc);
+    if stride == 0 || cac > 2 || pac > 2 || csc > 2 {
+        return None;
+    }
+    let cells = |off: usize, n: usize| -> Option<u64> {
+        (0..n).try_fold(0u64, |acc, i| {
+            let b = ranges.get(off + 4 * i..off + 4 * i + 4)?;
+            Some(acc << 32 | u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64)
+        })
+    };
+    let mut off = 0;
+    while off + stride <= ranges.len() {
+        let child = cells(off, cac)?;
+        let parent = cells(off + 4 * cac, pac)?;
+        let size = cells(off + 4 * (cac + pac), csc)?;
+        if pa >= parent && pa - parent < size {
+            return child.checked_add(pa - parent);
+        }
+        off += stride;
+    }
+    None
+}

@@ -258,6 +258,10 @@ impl QemuConfig {
             }
             Display::Window => c.args(["-display", "default"]),
         };
+        // Input as on a real Pi 3: USB only, behind a hub (the board's is the LAN9514). A tablet
+        // (absolute) rather than a mouse, so injected pointer positions are exact.
+        c.args(["-device", "usb-hub,port=1", "-device", "usb-kbd,port=1.1"]);
+        c.args(["-device", "usb-tablet,port=1.2"]);
         c.arg("-kernel").arg(&self.kernel);
         if let Some(initrd) = &self.initrd {
             c.arg("-initrd").arg(initrd);
