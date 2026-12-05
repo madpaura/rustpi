@@ -264,6 +264,13 @@ pub mod sys {
     /// volume (**blocks**). Errors: `NOT_FOUND`, `READ_ONLY`, `IO`.
     pub const SECRET_REMOVE: u64 = 85;
 
+    /// `fs_wait_data(deadline_ns) -> 0`. **Blocks** until the data volume is mounted at `/data`
+    /// (a USB stick mounts after init has started) or `deadline` (absolute, `DEADLINE_INFINITE`
+    /// allowed; the kernel caps a wait at 10 s). Returns at once with `NOT_FOUND` when no data
+    /// volume is expected: none mounted and the kernel command line names none (`data=NAME`).
+    /// Errors: `NOT_FOUND`, `TIMED_OUT`.
+    pub const FS_WAIT_DATA: u64 = 86;
+
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
     pub const FS_LAST: u64 = 89;

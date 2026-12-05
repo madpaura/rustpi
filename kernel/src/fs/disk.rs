@@ -645,6 +645,32 @@ impl Node for DiskNode {
 
 /// Whether `/data` is mounted (at boot, or later by [`device_added`]).
 static DATA_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Threads in [`wait_data`].
+static DATA_WAIT: crate::sync::WaitQueue = crate::sync::WaitQueue::new();
+
+/// Longest wait [`wait_data`] allows (the caller is not killable meanwhile).
+const DATA_WAIT_MAX: core::time::Duration = core::time::Duration::from_secs(10);
+
+/// `FS_WAIT_DATA`: blocks until `/data` is mounted or `deadline`. A data volume is expected
+/// only when the command line names one (`data=NAME`, e.g. the Pi's USB stick, which shows
+/// up after init has started); otherwise, with nothing mounted, `NOT_FOUND` at once (QEMU's
+/// disks are all there before init).
+pub fn wait_data(deadline: Option<crate::time::Instant>) -> KResult<()> {
+    let mounted = || DATA_MOUNTED.load(Ordering::Acquire);
+    if mounted() {
+        return Ok(());
+    }
+    if !matches!(bootargs::value("data"), Some(n) if n != "none") {
+        return Err(Error::NOT_FOUND);
+    }
+    let cap = crate::time::Instant::now() + DATA_WAIT_MAX;
+    let until = deadline.map_or(cap, |d| d.min(cap));
+    if DATA_WAIT.wait_until_deadline(mounted, Some(until)) {
+        Ok(())
+    } else {
+        Err(Error::TIMED_OUT)
+    }
+}
 
 /// Boot: finds the data disk and mounts it at `/data` (see the module docs).
 pub fn mount_data() {
@@ -733,6 +759,7 @@ fn try_mount(dev: Arc<dyn block::BlockDevice>) -> bool {
         return false;
     }
     DATA_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
+    DATA_WAIT.wake_all();
     info!(
         "fs: /data: {} MiB on {}{}{}, {} MiB free, mounted in {} us",
         (st.total_blocks * 4096) >> 20,

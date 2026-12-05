@@ -488,9 +488,13 @@ fn hostile() {
     check_eq!(raw(nr::FILE_SET_TIMES, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
     // Unused numbers of the range (the secret store's calls follow FILE_SET_TIMES).
     check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
-    for n in [nr::SECRET_REMOVE + 1, nr::FS_LAST] {
+    for n in [nr::FS_WAIT_DATA + 1, nr::FS_LAST] {
         check_eq!(raw(n, [0; 6]), err(E::NOSYS));
     }
+    // The data volume is mounted here: waiting for it returns at once.
+    check_eq!(nr::FS_WAIT_DATA, nr::SECRET_REMOVE + 1);
+    check_eq!(raw(nr::FS_WAIT_DATA, [0; 6]), 0);
+    check!(vibe_rt::fs::wait_data(None));
     for n in [nr::SECRET_READ, nr::SECRET_WRITE, nr::SECRET_REMOVE] {
         check_eq!(raw(n, [0; 6]), err(E::BAD_HANDLE));
     }

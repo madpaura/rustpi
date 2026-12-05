@@ -370,6 +370,18 @@ fn main() {
     if let Some(filter) = value(&args, "utest") {
         run_tests(root, &dev, filter, sshd_manager(&args));
     }
+    // The settings below (net.conf, sshd.conf, the desktop's preferences) live on /data, which
+    // on the Pi is a USB stick mounted a moment after init starts (`data=sda`): wait for it,
+    // bounded (no wait at all when the command line names no data device).
+    let t = Instant::now();
+    if vibe_rt::fs::wait_data(Some(t + core::time::Duration::from_secs(5))) {
+        let ms = (Instant::now() - t).as_millis();
+        if ms > 0 {
+            println!("init: /data ready after {} ms", ms);
+        }
+    } else if value(&args, "data").is_some_and(|d| d != "none") {
+        println!("init: /data not mounted after 5 s; starting without its settings");
+    }
     apply_net_conf(&args, root);
     if let Some(prog) = value(&args, "run").filter(|p| !p.is_empty()) {
         match dev.lend(Command::new(prog)).spawn().and_then(|p| p.wait()) {

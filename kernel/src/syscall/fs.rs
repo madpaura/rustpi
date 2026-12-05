@@ -45,6 +45,11 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
             put(a[2], a[3], &ops::statfs(&p)?)
         }
         sys::FS_SYNC => fs::sync_all().map(|_| 0),
+        sys::FS_WAIT_DATA => {
+            let deadline = (a[0] != vibe_abi::DEADLINE_INFINITE)
+                .then(|| crate::time::Instant::from_nanos(a[0]));
+            fs::disk::wait_data(deadline).map(|_| 0)
+        }
         sys::FILE_STAT => {
             let f = file(a[0], 0)?;
             put(a[1], a[2], &f.stat()?)

@@ -647,6 +647,15 @@ pub fn exists(path: &str) -> bool {
     metadata(path).is_ok()
 }
 
+/// Waits until the data volume is mounted at `/data`, at most until `deadline` (the kernel caps
+/// the wait at 10 s). `true` once mounted; `false` when none is expected (the kernel command
+/// line names no `data=` device and none is mounted) or the deadline passed. For init: a USB
+/// stick mounts after it starts, and the settings it reads live there.
+pub fn wait_data(deadline: Option<crate::time::Instant>) -> bool {
+    let d = deadline.map_or(vibe_abi::DEADLINE_INFINITE, |d| d.as_nanos());
+    sys::syscall(nr::FS_WAIT_DATA, [d, 0, 0, 0, 0, 0]) >= 0
+}
+
 /// Usage of the filesystem holding `path`.
 pub fn statfs(path: &str) -> Result<FsStats> {
     let s = raw::statfs(path)?;
