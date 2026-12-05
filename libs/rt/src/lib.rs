@@ -103,6 +103,7 @@ pub mod time;
 pub mod tls;
 pub mod tty;
 pub mod vmo;
+pub mod wifi;
 
 pub use error::{Error, Result};
 pub use handle::{AsHandle, Handle};

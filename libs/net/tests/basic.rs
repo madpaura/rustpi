@@ -360,3 +360,33 @@ fn interface_attached_after_creation() {
     let (k, _) = n.s(1).recv_from(b, &mut buf).unwrap();
     assert_eq!(&buf[..k], b"late");
 }
+
+#[test]
+fn interface_replaced() {
+    // Host 0 moves to another interface (Ethernet lost its link, WiFi has one): its address and
+    // gateway go, it works again once configured on the new one. (The harness delivers by each
+    // host's original MAC, so the new interface keeps it.)
+    let mut n = Net::new(2, 12);
+    let now = n.now;
+    n.s(0)
+        .configure_static(Some((ip(1), 24)), Some(ip(254)), &[])
+        .unwrap();
+    n.s(0).replace_interface(mac(1), 1400);
+    let i = n.s(0).info();
+    assert!(i.present && !i.link_up);
+    assert_eq!(i.addr, None);
+    assert_eq!(i.gateway, None);
+    n.s(0).set_link(true, now);
+    n.s(0)
+        .configure_static(Some((ip(1), 24)), Some(ip(254)), &[])
+        .unwrap();
+    let a = n.s(0).socket(Kind::Udp).unwrap();
+    let b = n.s(1).socket(Kind::Udp).unwrap();
+    n.s(1).bind(b, sa(2, 7)).unwrap();
+    n.s(0).connect(a, sa(2, 7), now).unwrap();
+    n.s(0).send(a, b"moved", now).unwrap();
+    n.run_for(10 * common::MS);
+    let mut buf = [0u8; 16];
+    let (k, _) = n.s(1).recv_from(b, &mut buf).unwrap();
+    assert_eq!(&buf[..k], b"moved");
+}

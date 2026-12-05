@@ -1,0 +1,662 @@
+//! The WiFi interface `wlan0`: a [`NetDevice`] for the network stack, the join state machine,
+//! and the operations behind the `WIFI` syscall.
+//!
+//! One driver thread owns the traffic: it moves frames between the bus and the queues and turns
+//! firmware events into state. Syscalls (scan, join, leave) take the bus lock for their ioctls,
+//! then wait on the state for the outcome. The firmware runs the WPA2 handshake itself (its
+//! supplicant): the host hands it the passphrase.
+//!
+//! Waiting: until the SDIO interrupt is wired, the thread polls the firmware every few
+//! milliseconds when idle (one 4-byte register read).
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time::Duration;
+
+use vibe_abi::{WifiNetwork, WifiStatus, wifi as w};
+
+use super::sdpcm::{self, Bus, BusError, Rx};
+use crate::drivers::net::{self, NetDevice};
+use crate::object::Error;
+use crate::sync::{Event, Mutex, SpinLock, WaitQueue};
+use crate::time::Instant;
+use crate::{info, sched, warn};
+
+const MTU: usize = 1500;
+const MAX_FRAME: usize = 1514;
+const RX_QUEUE: usize = 256;
+const TX_QUEUE: usize = 64;
+const IDLE_POLL: Duration = Duration::from_millis(4);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONNECT_AFTER: Duration = Duration::from_secs(5);
+
+const WLC_SET_WSEC: u32 = 134;
+const WLC_SET_WPA_AUTH: u32 = 165;
+const WPA_AUTH_PSK: u32 = 0x04;
+const WPA2_AUTH_PSK: u32 = 0x80;
+const TKIP_AES: u32 = 0x2 | 0x4;
+/// PSK_SUP status: the 4-way handshake completed.
+const SUP_KEYED: u32 = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Idle,
+    Joining,
+    Connected,
+    Failed,
+}
+
+struct State {
+    phase: Phase,
+    reason: u32,
+    ssid: Vec<u8>,
+    /// Kept while joined, for reconnecting; erased on leave.
+    psk: Vec<u8>,
+    /// WPA1-only network (else WPA2 when a passphrase is given).
+    wpa1: bool,
+    ssid_ok: bool,
+    link: bool,
+    keyed: bool,
+    /// Handshake trouble seen during the join (a timeout then means a wrong passphrase).
+    auth_trouble: bool,
+    joined_at: Option<Instant>,
+    reconnect_at: Option<Instant>,
+    scanning: bool,
+    results: Vec<WifiNetwork>,
+    rssi: i32,
+    channel: u32,
+}
+
+pub struct Wlan {
+    mac: [u8; 6],
+    link: AtomicBool,
+    bus: Mutex<Bus>,
+    state: SpinLock<State>,
+    changed: WaitQueue,
+    rx: SpinLock<VecDeque<Vec<u8>>>,
+    rx_dropped: AtomicU64,
+    tx: SpinLock<VecDeque<Vec<u8>>>,
+    /// The frame the stack is writing ([`NetDevice::tx_slot`]); the stack serialises callers.
+    tx_buf: UnsafeCell<[u8; MAX_FRAME]>,
+    tx_blocked: AtomicBool,
+    wake: Event,
+}
+
+// SAFETY: `tx_buf` is only touched between `tx_slot` and `tx_commit`, which the network stack
+// serialises (its lock); everything else is atomics and locks.
+unsafe impl Sync for Wlan {}
+// SAFETY: as above; the raw buffer holds plain bytes.
+unsafe impl Send for Wlan {}
+
+fn erase(v: &mut Vec<u8>) {
+    for b in v.iter_mut() {
+        // SAFETY: a valid byte of `v`; volatile so the erasure stays.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    v.clear();
+}
+
+impl Wlan {
+    pub fn new(bus: Bus, mac: [u8; 6]) -> Wlan {
+        Wlan {
+            mac,
+            link: AtomicBool::new(false),
+            bus: Mutex::new(bus),
+            state: SpinLock::new(State {
+                phase: Phase::Idle,
+                reason: w::REASON_NONE,
+                ssid: Vec::new(),
+                psk: Vec::new(),
+                wpa1: false,
+                ssid_ok: false,
+                link: false,
+                keyed: false,
+                auth_trouble: false,
+                joined_at: None,
+                reconnect_at: None,
+                scanning: false,
+                results: Vec::new(),
+                rssi: 0,
+                channel: 0,
+            }),
+            changed: WaitQueue::new(),
+            rx: SpinLock::new(VecDeque::new()),
+            rx_dropped: AtomicU64::new(0),
+            tx: SpinLock::new(VecDeque::new()),
+            tx_buf: UnsafeCell::new([0; MAX_FRAME]),
+            tx_blocked: AtomicBool::new(false),
+            wake: Event::new(),
+        }
+    }
+
+    /// The driver thread: frames both ways, events, reconnection. Never returns.
+    pub fn run(&'static self) -> ! {
+        let mut errors = 0u32;
+        loop {
+            let mut busy = false;
+            let mut got = 0;
+            {
+                let mut bus = self.bus.lock();
+                loop {
+                    let Some(f) = self.tx.lock().pop_front() else {
+                        break;
+                    };
+                    busy = true;
+                    if let Err(e) = bus.send_data(&f) {
+                        errors += 1;
+                        if errors <= 10 {
+                            warn!("wifi: send failed: {:?}", e);
+                        }
+                        break;
+                    }
+                }
+                for _ in 0..64 {
+                    match bus.poll() {
+                        Ok(Some(Rx::Data(eth))) => {
+                            let mut q = self.rx.lock();
+                            if q.len() >= RX_QUEUE {
+                                self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                q.push_back(eth);
+                                got += 1;
+                            }
+                        }
+                        Ok(Some(Rx::Event(eth))) => self.event(&eth),
+                        Ok(None) => break,
+                        Err(e) => {
+                            errors += 1;
+                            if errors <= 10 {
+                                warn!("wifi: receive failed: {:?}", e);
+                            }
+                            break;
+                        }
+                    }
+                    busy = true;
+                }
+            }
+            if got > 0 || self.tx_blocked.swap(false, Ordering::AcqRel) {
+                net::wake();
+            }
+            self.housekeeping();
+            if !busy {
+                self.wake.wait_timeout(IDLE_POLL);
+            }
+            self.wake.reset();
+        }
+    }
+
+    /// Join timeout and reconnection (driver thread).
+    fn housekeeping(&'static self) {
+        let now = Instant::now();
+        let mut s = self.state.lock();
+        if s.phase == Phase::Joining && s.joined_at.is_some_and(|t| now - t > JOIN_TIMEOUT) {
+            let r = if s.auth_trouble {
+                w::REASON_AUTH
+            } else {
+                w::REASON_TIMEOUT
+            };
+            self.fail(&mut s, r);
+        }
+        if s.phase == Phase::Failed && s.reconnect_at.is_some_and(|t| now >= t) {
+            s.reconnect_at = None;
+            let (ssid, psk, wpa1) = (s.ssid.clone(), s.psk.clone(), s.wpa1);
+            drop(s);
+            info!("wifi: reconnecting to {}", Ssid(&ssid));
+            let mut psk = psk;
+            let r = self.start_join(&ssid, &psk, wpa1);
+            erase(&mut psk);
+            if let Err(e) = r {
+                warn!("wifi: reconnect failed: {:?}", e);
+                let mut s = self.state.lock();
+                s.reconnect_at = Some(Instant::now() + RECONNECT_AFTER * 6);
+            }
+        }
+    }
+
+    fn fail(&self, s: &mut State, reason: u32) {
+        let was = s.phase;
+        s.phase = Phase::Failed;
+        s.reason = reason;
+        if self.link.swap(false, Ordering::AcqRel) {
+            net::wake();
+        }
+        // A connection that was working comes back by itself; a failed join does not retry.
+        if was == Phase::Connected {
+            s.reconnect_at = Some(Instant::now() + RECONNECT_AFTER);
+        } else {
+            erase(&mut s.psk);
+        }
+        self.changed.wake_all();
+    }
+
+    fn event(&self, eth: &[u8]) {
+        let Some(ev) = sdpcm::parse_event(eth) else {
+            return;
+        };
+        let mut s = self.state.lock();
+        match ev.kind {
+            sdpcm::E_ESCAN_RESULT => {
+                if !s.scanning {
+                    return;
+                }
+                if ev.status == 8 {
+                    add_results(ev.data, &mut s.results);
+                } else {
+                    s.scanning = false;
+                    self.changed.wake_all();
+                }
+                return;
+            }
+            sdpcm::E_SET_SSID if s.phase == Phase::Joining => {
+                match ev.status {
+                    0 => s.ssid_ok = true,
+                    // NO_NETWORKS
+                    3 => self.fail(&mut s, w::REASON_NOT_FOUND),
+                    2 => self.fail(&mut s, w::REASON_TIMEOUT),
+                    _ => self.fail(&mut s, w::REASON_AUTH),
+                }
+            }
+            sdpcm::E_LINK => {
+                if ev.flags & 1 != 0 {
+                    s.link = true;
+                } else {
+                    s.link = false;
+                    match s.phase {
+                        Phase::Connected => {
+                            warn!("wifi: link lost (reason {})", ev.reason);
+                            self.fail(&mut s, w::REASON_LOST);
+                        }
+                        Phase::Joining if s.ssid_ok => s.auth_trouble = true,
+                        _ => {}
+                    }
+                }
+            }
+            sdpcm::E_PSK_SUP => {
+                if ev.status == SUP_KEYED {
+                    s.keyed = true;
+                } else if ev.reason != 0 && s.phase == Phase::Joining {
+                    s.auth_trouble = true;
+                }
+            }
+            sdpcm::E_DEAUTH | sdpcm::E_DEAUTH_IND | sdpcm::E_DISASSOC | sdpcm::E_DISASSOC_IND => {
+                match s.phase {
+                    Phase::Joining => s.auth_trouble = true,
+                    Phase::Connected => {
+                        warn!(
+                            "wifi: disconnected by the access point (reason {})",
+                            ev.reason
+                        );
+                        s.link = false;
+                        self.fail(&mut s, w::REASON_LOST);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if s.phase == Phase::Joining && s.ssid_ok && s.link && (s.keyed || s.psk.is_empty()) {
+            s.phase = Phase::Connected;
+            s.reason = w::REASON_NONE;
+            s.reconnect_at = None;
+            info!("wifi: connected to {}", Ssid(&s.ssid));
+            self.link.store(true, Ordering::Release);
+            net::wake();
+            self.changed.wake_all();
+        }
+    }
+
+    /// Hands the firmware the network and its key; the outcome comes as events.
+    fn start_join(&self, ssid: &[u8], psk: &[u8], wpa1: bool) -> Result<(), BusError> {
+        {
+            let mut s = self.state.lock();
+            s.phase = Phase::Joining;
+            s.reason = w::REASON_NONE;
+            s.ssid_ok = false;
+            s.link = false;
+            s.keyed = false;
+            s.auth_trouble = false;
+            s.joined_at = Some(Instant::now());
+            s.reconnect_at = None;
+        }
+        if self.link.swap(false, Ordering::AcqRel) {
+            net::wake();
+        }
+        let mut bus = self.bus.lock();
+        let _ = bus.ioctl(sdpcm::WLC_DISASSOC, true, &mut [0u8; 4]);
+        let bsscfg = |v: i32| {
+            let mut b = [0u8; 8]; // bss config 0, then the value
+            b[4..].copy_from_slice(&v.to_le_bytes());
+            b
+        };
+        if psk.is_empty() {
+            bus.set_u32(WLC_SET_WSEC, 0)?;
+            bus.set_var("bsscfg:sup_wpa", &bsscfg(0))?;
+        } else {
+            bus.set_u32(WLC_SET_WSEC, TKIP_AES)?;
+            bus.set_var("bsscfg:sup_wpa", &bsscfg(1))?;
+            let _ = bus.set_var("bsscfg:sup_wpa2_eapver", &bsscfg(-1));
+            let _ = bus.set_var("bsscfg:sup_wpa_tmo", &bsscfg(2500));
+            sched::sleep(Duration::from_millis(2));
+            // wsec_pmk: key length, flags (1: a passphrase, 0: 64 hex digits), key.
+            let mut pmk = [0u8; 4 + w::PSK_MAX + 1];
+            pmk[0..2].copy_from_slice(&(psk.len() as u16).to_le_bytes());
+            let flags: u16 = if psk.len() < w::PSK_MAX { 1 } else { 0 };
+            pmk[2..4].copy_from_slice(&flags.to_le_bytes());
+            pmk[4..4 + psk.len()].copy_from_slice(psk);
+            let r = bus.ioctl(sdpcm::WLC_SET_WSEC_PMK, true, &mut pmk);
+            pmk.fill(0);
+            r?;
+        }
+        bus.set_u32(sdpcm::WLC_SET_INFRA, 1)?;
+        bus.set_u32(sdpcm::WLC_SET_AUTH, 0)?;
+        let auth = match (psk.is_empty(), wpa1) {
+            (true, _) => 0,
+            (false, true) => WPA_AUTH_PSK,
+            (false, false) => WPA2_AUTH_PSK,
+        };
+        bus.set_u32(WLC_SET_WPA_AUTH, auth)?;
+        let mut ss = [0u8; 4 + w::SSID_MAX];
+        ss[0..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
+        ss[4..4 + ssid.len()].copy_from_slice(ssid);
+        bus.ioctl(sdpcm::WLC_SET_SSID, true, &mut ss)?;
+        Ok(())
+    }
+
+    // ---- the WIFI syscall's operations ----------------------------------------------------
+
+    pub fn scan(&self) -> Result<Vec<WifiNetwork>, Error> {
+        {
+            let mut s = self.state.lock();
+            if s.scanning {
+                return Err(Error::BUSY);
+            }
+            s.scanning = true;
+            s.results.clear();
+        }
+        let r = start_escan(&mut self.bus.lock());
+        if let Err(e) = r {
+            warn!("wifi: scan refused: {:?}", e);
+            self.state.lock().scanning = false;
+            return Err(Error::IO);
+        }
+        self.changed
+            .wait_timeout(|| !self.state.lock().scanning, SCAN_TIMEOUT);
+        let mut s = self.state.lock();
+        s.scanning = false;
+        let mut v = core::mem::take(&mut s.results);
+        drop(s);
+        v.sort_by_key(|n| -n.rssi);
+        Ok(v)
+    }
+
+    pub fn join(&self, ssid: &[u8], psk: &[u8]) -> Result<(), Error> {
+        if ssid.is_empty() || ssid.len() > w::SSID_MAX {
+            return Err(Error::INVALID);
+        }
+        let hex = psk.len() == w::PSK_MAX && psk.iter().all(|c| c.is_ascii_hexdigit());
+        if !psk.is_empty() && !(8..w::PSK_MAX).contains(&psk.len()) && !hex {
+            return Err(Error::INVALID);
+        }
+        // What the last scan saw of this network decides the key management.
+        let seen = self.scan().ok().and_then(|v| {
+            v.into_iter()
+                .find(|n| &n.ssid[..n.ssid_len as usize] == ssid)
+        });
+        let Some(net_seen) = seen else {
+            return Err(Error::NOT_FOUND);
+        };
+        match net_seen.security {
+            w::SECURITY_WPA3 | w::SECURITY_ENTERPRISE | w::SECURITY_WEP => {
+                return Err(Error::UNSUPPORTED);
+            }
+            w::SECURITY_OPEN if !psk.is_empty() => return Err(Error::INVALID),
+            w::SECURITY_WPA2 if psk.is_empty() => return Err(Error::ACCESS),
+            _ => {}
+        }
+        let wpa1 = net_seen._pad == 1;
+        {
+            let mut s = self.state.lock();
+            erase(&mut s.psk);
+            s.ssid = ssid.to_vec();
+            s.psk = psk.to_vec();
+            s.wpa1 = wpa1;
+            s.rssi = net_seen.rssi;
+            s.channel = net_seen.channel as u32;
+        }
+        info!("wifi: joining {}", Ssid(ssid));
+        if let Err(e) = self.start_join(ssid, psk, wpa1) {
+            warn!("wifi: join refused by the firmware: {:?}", e);
+            let mut s = self.state.lock();
+            self.fail(&mut s, w::REASON_AUTH);
+            return Err(Error::IO);
+        }
+        self.changed
+            .wait_timeout(|| self.state.lock().phase != Phase::Joining, JOIN_TIMEOUT);
+        let s = self.state.lock();
+        match (s.phase, s.reason) {
+            (Phase::Connected, _) => Ok(()),
+            (_, w::REASON_NOT_FOUND) => Err(Error::NOT_FOUND),
+            (_, w::REASON_AUTH) => Err(Error::ACCESS),
+            _ => Err(Error::TIMED_OUT),
+        }
+    }
+
+    pub fn leave(&self) {
+        {
+            let mut s = self.state.lock();
+            s.phase = Phase::Idle;
+            s.reason = w::REASON_NONE;
+            s.reconnect_at = None;
+            erase(&mut s.psk);
+        }
+        let _ = self
+            .bus
+            .lock()
+            .ioctl(sdpcm::WLC_DISASSOC, true, &mut [0u8; 4]);
+        if self.link.swap(false, Ordering::AcqRel) {
+            net::wake();
+        }
+        self.changed.wake_all();
+        info!("wifi: disconnected");
+    }
+
+    pub fn status(&self) -> WifiStatus {
+        let s = self.state.lock();
+        let mut st = WifiStatus {
+            state: match s.phase {
+                Phase::Idle => w::STATE_IDLE,
+                Phase::Joining => w::STATE_JOINING,
+                Phase::Connected => w::STATE_CONNECTED,
+                Phase::Failed => w::STATE_FAILED,
+            },
+            reason: s.reason,
+            rssi: s.rssi,
+            channel: s.channel,
+            ssid_len: s.ssid.len() as u32,
+            mac: self.mac,
+            ..WifiStatus::default()
+        };
+        st.ssid[..s.ssid.len()].copy_from_slice(&s.ssid);
+        st
+    }
+}
+
+impl NetDevice for Wlan {
+    fn name(&self) -> &str {
+        "wlan0"
+    }
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+    fn link_up(&self) -> bool {
+        self.link.load(Ordering::Acquire)
+    }
+    fn mtu(&self) -> usize {
+        MTU
+    }
+    fn receive(&self, budget: usize, f: &mut dyn FnMut(&[u8])) -> usize {
+        let mut n = 0;
+        while n < budget {
+            let Some(frame) = self.rx.lock().pop_front() else {
+                break;
+            };
+            f(&frame);
+            n += 1;
+        }
+        n
+    }
+    fn tx_slot(&self) -> Option<(*mut u8, usize)> {
+        if self.tx.lock().len() >= TX_QUEUE {
+            self.tx_blocked.store(true, Ordering::Release);
+            return None;
+        }
+        Some((self.tx_buf.get() as *mut u8, MAX_FRAME))
+    }
+    fn tx_commit(&self, len: usize) {
+        // SAFETY: the stack wrote the frame between `tx_slot` and here, serialised by its lock.
+        let buf: &[u8; MAX_FRAME] = unsafe { &*self.tx_buf.get() };
+        self.tx.lock().push_back(buf[..len.min(MAX_FRAME)].to_vec());
+    }
+    fn tx_flush(&self) {
+        self.wake.set();
+    }
+    fn rx_dropped(&self) -> u64 {
+        self.rx_dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// An SSID for logs: printable ASCII kept, the rest escaped.
+pub struct Ssid<'a>(pub &'a [u8]);
+
+impl core::fmt::Display for Ssid<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("\"")?;
+        for &c in self.0 {
+            if (0x20..0x7f).contains(&c) && c != b'"' && c != b'\\' {
+                core::fmt::Write::write_char(f, c as char)?;
+            } else {
+                write!(f, "\\x{:02x}", c)?;
+            }
+        }
+        f.write_str("\"")
+    }
+}
+
+/// Starts one active scan of every channel ("escan"); results come as events.
+pub fn start_escan(bus: &mut Bus) -> Result<(), BusError> {
+    let mut p = [0u8; 72];
+    p[0..4].copy_from_slice(&1u32.to_le_bytes()); // version
+    p[4..6].copy_from_slice(&1u16.to_le_bytes()); // action: start
+    p[6..8].copy_from_slice(&0x1234u16.to_le_bytes()); // sync id
+    let sp = 8;
+    p[sp + 36..sp + 42].fill(0xff); // any BSSID
+    p[sp + 42] = 2; // any BSS type
+    for o in [44, 48, 52, 56] {
+        p[sp + o..sp + o + 4].copy_from_slice(&(-1i32).to_le_bytes()); // firmware defaults
+    }
+    bus.set_var("escan", &p)
+}
+
+/// Adds the BSSs of one escan result (wl_escan_result: buflen, version, sync id, count, BSS
+/// infos) to `out`: one entry per (name, security), the strongest signal kept. Hidden networks
+/// (no name) are left out. `_pad` carries 1 for a WPA1-only network.
+fn add_results(d: &[u8], out: &mut Vec<WifiNetwork>) {
+    if d.len() < 12 {
+        return;
+    }
+    let count = u16::from_le_bytes([d[10], d[11]]) as usize;
+    let mut off = 12;
+    for _ in 0..count {
+        let Some(b) = d.get(off..) else { break };
+        if b.len() < 128 {
+            break;
+        }
+        let len = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+        let b = &b[..len.clamp(128, b.len())];
+        let sl = (b[18] as usize).min(w::SSID_MAX);
+        let cap = u16::from_le_bytes([b[16], b[17]]);
+        let rssi = i16::from_le_bytes([b[78], b[79]]) as i32;
+        let (security, wpa1) = security(b, cap);
+        if sl > 0 && !b[19..19 + sl].iter().all(|&c| c == 0) {
+            let mut n = WifiNetwork {
+                ssid_len: sl as u8,
+                channel: b[72],
+                security,
+                _pad: wpa1 as u8,
+                rssi,
+                ..WifiNetwork::default()
+            };
+            n.ssid[..sl].copy_from_slice(&b[19..19 + sl]);
+            n.bssid.copy_from_slice(&b[8..14]);
+            let full = out.len() >= 64;
+            match out
+                .iter_mut()
+                .find(|o| o.ssid == n.ssid && o.ssid_len == n.ssid_len && o.security == security)
+            {
+                Some(o) if o.rssi < rssi => *o = n,
+                Some(_) => {}
+                None if !full => out.push(n),
+                None => {}
+            }
+        }
+        if len == 0 {
+            break;
+        }
+        off += len;
+    }
+}
+
+/// The network's security from its information elements (RSN, WPA), else the privacy bit.
+/// Returns (`SECURITY_*`, WPA1 only).
+fn security(b: &[u8], cap: u16) -> (u8, bool) {
+    let ie_off = u16::from_le_bytes([b[116], b[117]]) as usize;
+    let ie_len = u32::from_le_bytes([b[120], b[121], b[122], b[123]]) as usize;
+    let ies = b.get(ie_off..ie_off.saturating_add(ie_len)).unwrap_or(&[]);
+    let (mut psk, mut sae, mut eap, mut wpa) = (false, false, false, false);
+    let mut i = 0;
+    while i + 2 <= ies.len() {
+        let (id, l) = (ies[i], ies[i + 1] as usize);
+        let Some(e) = ies.get(i + 2..i + 2 + l) else {
+            break;
+        };
+        if id == 48 && e.len() >= 8 {
+            // version, group cipher, pairwise count + suites, AKM count + suites
+            let pc = u16::from_le_bytes([e[6], e[7]]) as usize;
+            let a = 8 + pc * 4;
+            if let Some(c) = e.get(a..a + 2) {
+                let ac = u16::from_le_bytes([c[0], c[1]]) as usize;
+                for k in 0..ac {
+                    if let Some(s) = e.get(a + 2 + k * 4..a + 6 + k * 4)
+                        && s[..3] == [0x00, 0x0f, 0xac]
+                    {
+                        match s[3] {
+                            2 | 6 => psk = true,
+                            8 => sae = true,
+                            1 | 5 => eap = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if id == 221 && e.len() >= 4 && e[..4] == [0x00, 0x50, 0xf2, 0x01] {
+            wpa = true;
+        }
+        i += 2 + l;
+    }
+    if psk {
+        (w::SECURITY_WPA2, false)
+    } else if sae {
+        (w::SECURITY_WPA3, false)
+    } else if eap {
+        (w::SECURITY_ENTERPRISE, false)
+    } else if wpa {
+        (w::SECURITY_WPA2, true)
+    } else if cap & 0x10 != 0 {
+        (w::SECURITY_WEP, false)
+    } else {
+        (w::SECURITY_OPEN, false)
+    }
+}

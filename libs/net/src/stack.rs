@@ -525,6 +525,22 @@ impl Stack {
         true
     }
 
+    /// Moves the stack to another Ethernet interface (a machine with several, where the one in
+    /// use lost its link and another has one): the address goes (connections bound to it fail
+    /// with `NetDown`), the ARP cache and DHCP lease with it, and the link reads down until
+    /// [`set_link`](Self::set_link). Configure the address again afterwards, as for
+    /// [`attach_interface`](Self::attach_interface). Without an interface, attaches one.
+    pub fn replace_interface(&mut self, mac: MacAddr, mtu: usize) {
+        self.set_addr(None);
+        self.gateway = None;
+        self.dns = [None; dhcp::MAX_DNS];
+        self.arp.clear();
+        self.cfg.mac = Some(mac);
+        self.cfg.mtu = mtu;
+        self.link_up = false;
+        self.dhcp = Some(dhcp::Client::new(mac));
+    }
+
     /// Link state from the device (carrier).
     pub fn set_link(&mut self, up: bool, now: u64) {
         if self.cfg.mac.is_none() || up == self.link_up {

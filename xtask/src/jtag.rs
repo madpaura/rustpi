@@ -348,6 +348,10 @@ struct Layout {
     initrd_end: Option<(u64, usize)>,
     /// Address and length (NUL included) of the `bootargs` value, to patch for `--cmdline`.
     bootargs: Option<(u64, usize)>,
+    /// How far the initrd may end: the end of the RAM region holding it, short of any
+    /// reservation, the device tree and the kernel above its start (a system.img a little
+    /// larger than the card's then still loads over JTAG).
+    initrd_limit: Option<u64>,
 }
 
 fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<Layout, String> {
@@ -409,10 +413,25 @@ fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<Layout, Stri
             let off = v.as_ptr() as usize - blob.as_ptr() as usize;
             (dtb_addr + off as u64, v.len())
         });
+    let initrd_limit = fdt.initrd().and_then(|(s, _)| {
+        let (b, l) = fdt.memory_regions().find(|&(b, l)| s >= b && s < b + l)?;
+        let mut limit = b + l;
+        let above = fdt
+            .mem_reservations()
+            .chain(fdt.reserved_memory())
+            .chain([(dtb_addr, total as u64), (k.start, k.end - k.start)]);
+        for (rs, _) in above {
+            if rs >= s {
+                limit = limit.min(rs);
+            }
+        }
+        Some(limit)
+    });
     Ok(Layout {
         initrd: fdt.initrd(),
         initrd_end,
         bootargs,
+        initrd_limit,
     })
 }
 
@@ -445,13 +464,22 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
         let (Some((start, end)), Some((at, cells))) = (layout.initrd, layout.initrd_end) else {
             return Err("--system: the firmware's device tree has no initrd to replace".into());
         };
-        if len > end - start {
+        // A little larger than the card's system.img: it extends into the free RAM above the
+        // area (at most 8 MiB more), and the device tree's initrd end says so.
+        let room = layout.initrd_limit.map_or(end, |l| l.min(end + (8 << 20))) - start;
+        if len > room {
             return Err(format!(
-                "--system: {} ({len} bytes) does not fit the card's {}-byte initrd area; \
-                 put it on the card",
+                "--system: {} ({len} bytes) does not fit the card's {}-byte initrd area \
+                 (nor the free RAM above it); put it on the card",
                 sys.display(),
                 end - start
             ));
+        }
+        if len > end - start {
+            eprintln!(
+                "xtask: system.img is {} KiB larger than the card's: it extends above the area",
+                (len - (end - start)).div_ceil(1024)
+            );
         }
         let new_end = start + len;
         let bytes: Vec<u8> = if cells == 2 {

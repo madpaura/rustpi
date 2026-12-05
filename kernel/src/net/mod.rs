@@ -101,8 +101,9 @@ struct Inner {
 
 pub struct Net {
     inner: Mutex<Inner>,
-    /// The interface: set at boot, or later by [`device_added`] (a USB adapter).
-    dev: Once<&'static dyn NetDevice>,
+    /// The interface: set at boot, or later by [`device_added`] (a USB adapter); moved to
+    /// another device by [`Net::select`] when that one has a link and this one has none.
+    dev: SpinLock<Option<&'static dyn NetDevice>>,
     disabled: bool,
     /// Socket objects by stack id, with their creating process.
     sockets: SpinLock<BTreeMap<u32, (Weak<Socket>, u64)>>,
@@ -218,7 +219,7 @@ pub fn init() {
             shown_link: true,
             shape,
         }),
-        dev: Once::new(),
+        dev: SpinLock::new(dev),
         disabled,
         sockets: SpinLock::new(BTreeMap::new()),
         closing: SpinLock::new(Vec::new()),
@@ -227,9 +228,6 @@ pub fn init() {
         watches: SpinLock::new(Vec::new()),
         generation: AtomicU32::new(0),
     };
-    if let Some(d) = dev {
-        let _ = net.dev.set(d);
-    }
     if NET.set(net).is_err() {
         return;
     }
@@ -284,8 +282,18 @@ pub fn device_added(d: &'static dyn NetDevice) {
     let Some(net) = NET.get() else {
         return; // `init` has not run: it takes the first device itself
     };
-    if net.disabled || net.dev.set(d).is_err() {
+    if net.disabled || !crate::drivers::net::allowed(d) {
         return;
+    }
+    {
+        let mut cur = net.dev.lock();
+        if cur.is_some() {
+            // Not the first device: the worker decides whether it takes over (link).
+            drop(cur);
+            kick();
+            return;
+        }
+        *cur = Some(d);
     }
     let how = with(|stack, now| {
         if !stack.attach_interface(vibe_net::MacAddr(d.mac()), d.mtu()) {
@@ -426,7 +434,33 @@ impl Net {
     }
 
     pub fn device(&self) -> Option<&'static dyn NetDevice> {
-        self.dev.get().copied()
+        *self.dev.lock()
+    }
+
+    /// Moves the interface to the preferred device (`drivers::net::preferred`: the first
+    /// registered one with a link) when that is not the current one. Stack lock held.
+    fn select(&self, stack: &mut Stack, now: u64) {
+        let Some(cur) = self.device() else { return };
+        if self.disabled {
+            return;
+        }
+        let Some(best) = crate::drivers::net::preferred() else {
+            return;
+        };
+        if core::ptr::addr_eq(cur, best) {
+            return;
+        }
+        stack.replace_interface(vibe_net::MacAddr(best.mac()), best.mtu());
+        *self.dev.lock() = Some(best);
+        stack.set_link(best.link_up(), now);
+        let how = configure_address(stack, now);
+        info!(
+            "net: {} has no link, {} has: switched to it, configured by {}",
+            cur.name(),
+            best.name(),
+            how
+        );
+        self.changed();
     }
 
     pub fn disabled(&self) -> bool {
@@ -518,6 +552,7 @@ fn worker() {
             let mut g = net.inner.lock();
             let now = time::now_ns();
             net.close_dropped(&mut g.stack, now);
+            net.select(&mut g.stack, now);
             if let Some(d) = net.device() {
                 g.stack.set_link(net.link_up(), now);
                 let stack = &mut g.stack;

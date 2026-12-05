@@ -43,9 +43,25 @@ pub fn register(dev: &'static dyn NetDevice) {
     crate::net::device_added(dev);
 }
 
-/// The first network device, if any.
+/// Whether `d` may be the interface: any device, unless the `netdev=NAME` boot argument names
+/// one (then only that one: e.g. WiFi while an Ethernet cable is plugged in).
+pub fn allowed(d: &dyn NetDevice) -> bool {
+    crate::bootargs::value("netdev").is_none_or(|n| n == d.name())
+}
+
+/// The first network device allowed, if any.
 pub fn first() -> Option<&'static dyn NetDevice> {
-    DEVICES.lock().first().copied()
+    DEVICES.lock().iter().copied().find(|d| allowed(*d))
+}
+
+/// The device the interface should be on: the first registered (allowed) one with a link;
+/// `None` when no device has a link (the current one stays).
+pub fn preferred() -> Option<&'static dyn NetDevice> {
+    DEVICES
+        .lock()
+        .iter()
+        .copied()
+        .find(|d| allowed(*d) && d.link_up())
 }
 
 /// Called by drivers (IRQ context) when there is work for the network thread.

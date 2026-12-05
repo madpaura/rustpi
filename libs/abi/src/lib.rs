@@ -439,6 +439,22 @@ pub mod sys {
     /// `NET_INFO` is called with it. `NetInfo::generation` counts those changes. Waiting on a
     /// watch costs nothing while the network is quiet. Errors: `LIMIT`, `NO_MEMORY`.
     pub const NET_WATCH: u64 = 154;
+    /// `wifi(resource, op, buf, len) -> n`. The WiFi radio (`wifi::OP_*`):
+    /// - `OP_SCAN`: `buf` receives up to `len` `WifiNetwork` records (strongest first; one per
+    ///   network name and security); returns how many. Takes a few seconds. No rights needed
+    ///   (`resource` is ignored).
+    /// - `OP_JOIN`: `buf` is a `WifiJoin` (`len` its size): joins that network (WPA2-PSK with a
+    ///   passphrase, or open), blocking until connected or failed (at most 30 s). The network
+    ///   interface moves to WiFi when it has the link and the wired one has none (or with the
+    ///   `netdev=wlan0` boot argument). Errors: `NOT_FOUND` (no such network), `ACCESS`
+    ///   (rights, or authentication failed: wrong passphrase), `TIMED_OUT`, `UNSUPPORTED`
+    ///   (a WPA3-only network), `INVALID`.
+    /// - `OP_LEAVE`: disconnects (and forgets the passphrase).
+    /// - `OP_STATUS`: `buf` receives a `WifiStatus`. No rights needed.
+    ///
+    /// `OP_JOIN`/`OP_LEAVE` need a resource with `MANAGE` or `NET_ADMIN`. Without a radio:
+    /// `NET_DOWN` (status: `STATE_ABSENT`).
+    pub const WIFI: u64 = 155;
     /// First and last numbers of the network range (`NOSYS` for unassigned ones).
     pub const NET_FIRST: u64 = 140;
     pub const NET_LAST: u64 = 159;
@@ -1160,6 +1176,92 @@ pub struct NetSocket {
     pub age_ns: u64,
     pub timer_ns: u64,
 }
+
+/// `WIFI` operations, states and values.
+pub mod wifi {
+    pub const OP_SCAN: u32 = 1;
+    pub const OP_JOIN: u32 = 2;
+    pub const OP_LEAVE: u32 = 3;
+    pub const OP_STATUS: u32 = 4;
+
+    /// No WiFi hardware (or its firmware did not start).
+    pub const STATE_ABSENT: u32 = 0;
+    pub const STATE_IDLE: u32 = 1;
+    pub const STATE_JOINING: u32 = 2;
+    pub const STATE_CONNECTED: u32 = 3;
+    /// The last join failed or the connection was lost (`WifiStatus::reason`).
+    pub const STATE_FAILED: u32 = 4;
+
+    pub const REASON_NONE: u32 = 0;
+    pub const REASON_NOT_FOUND: u32 = 1;
+    /// The handshake failed: usually a wrong passphrase.
+    pub const REASON_AUTH: u32 = 2;
+    pub const REASON_TIMEOUT: u32 = 3;
+    /// The access point dropped us or went out of range.
+    pub const REASON_LOST: u32 = 4;
+
+    pub const SECURITY_OPEN: u8 = 0;
+    pub const SECURITY_WEP: u8 = 1;
+    /// WPA/WPA2 personal (a passphrase).
+    pub const SECURITY_WPA2: u8 = 2;
+    /// WPA3 (SAE) only: not supported.
+    pub const SECURITY_WPA3: u8 = 3;
+    /// Enterprise (802.1X): not supported.
+    pub const SECURITY_ENTERPRISE: u8 = 4;
+
+    pub const SSID_MAX: usize = 32;
+    /// A passphrase is 8..=63 characters; 64 hex digits are a raw key.
+    pub const PSK_MAX: usize = 64;
+}
+
+/// One network found by `OP_SCAN` (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WifiNetwork {
+    pub ssid: [u8; wifi::SSID_MAX],
+    pub ssid_len: u8,
+    pub channel: u8,
+    /// `wifi::SECURITY_*`.
+    pub security: u8,
+    pub _pad: u8,
+    /// Signal, dBm.
+    pub rssi: i32,
+    pub bssid: [u8; 6],
+    pub _pad2: [u8; 2],
+}
+
+/// `OP_JOIN` request (104 bytes). `psk_len` 0: an open network.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WifiJoin {
+    pub ssid_len: u32,
+    pub psk_len: u32,
+    pub ssid: [u8; wifi::SSID_MAX],
+    pub psk: [u8; wifi::PSK_MAX],
+}
+
+/// `OP_STATUS` answer (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WifiStatus {
+    /// `wifi::STATE_*`.
+    pub state: u32,
+    /// `wifi::REASON_*` (`STATE_FAILED`).
+    pub reason: u32,
+    /// Signal of the joined network, dBm (0: unknown).
+    pub rssi: i32,
+    pub channel: u32,
+    pub ssid_len: u32,
+    pub ssid: [u8; wifi::SSID_MAX],
+    pub mac: [u8; 6],
+    pub _pad: [u8; 6],
+}
+
+const _: () = assert!(
+    core::mem::size_of::<WifiNetwork>() == 48
+        && core::mem::size_of::<WifiJoin>() == 104
+        && core::mem::size_of::<WifiStatus>() == 64
+);
 
 /// `NET_CONFIGURE` request (168 bytes).
 #[repr(C)]

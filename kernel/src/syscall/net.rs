@@ -37,6 +37,12 @@ unsafe impl Pod for NetInfo {}
 unsafe impl Pod for NetConfig {}
 // SAFETY: as above.
 unsafe impl Pod for NetSocket {}
+// SAFETY: as above.
+unsafe impl Pod for vibe_abi::WifiNetwork {}
+// SAFETY: as above.
+unsafe impl Pod for vibe_abi::WifiJoin {}
+// SAFETY: as above.
+unsafe impl Pod for vibe_abi::WifiStatus {}
 
 const SOCKET_RIGHTS: u32 = rights::BASIC | rights::READ | rights::WRITE;
 /// Bytes moved per stack call by send/recv (the TCP buffer size: more cannot fit anyway).
@@ -59,6 +65,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::NET_CONFIGURE => net_configure(hv(a[0])?, a[1], a[2]),
         sys::NET_SOCKETS => net_sockets(a[0], a[1]),
         sys::NET_WATCH => net_watch(),
+        sys::WIFI => wifi(a[0], a[1], a[2], a[3]),
         _ => Err(Error::NOSYS),
     }
 }
@@ -598,6 +605,62 @@ fn require_net_admin(res: u32) -> KResult<()> {
         return Err(Error::ACCESS);
     }
     Ok(())
+}
+
+/// `WIFI`: the radio's operations (`vibe_abi::sys::WIFI`).
+fn wifi(res: u64, op: u64, buf: u64, len: u64) -> SysResult {
+    use vibe_abi::{WifiJoin, WifiNetwork, WifiStatus, wifi as w};
+    let op = u32::try_from(op).map_err(|_| Error::INVALID)?;
+    let dev = crate::drivers::wifi::get();
+    match op {
+        w::OP_STATUS => {
+            if (len as usize) < core::mem::size_of::<WifiStatus>() {
+                return Err(Error::INVALID);
+            }
+            let st = dev.map(|d| d.status()).unwrap_or_default();
+            write_user(buf as usize, &st)?;
+            Ok(0)
+        }
+        w::OP_SCAN => {
+            let dev = dev.ok_or(Error::NET_DOWN)?;
+            let cap = len as usize;
+            check_range(
+                buf as usize,
+                cap.saturating_mul(core::mem::size_of::<WifiNetwork>()),
+            )?;
+            let v = dev.scan()?;
+            let n = v.len().min(cap);
+            for (i, net) in v.iter().take(n).enumerate() {
+                write_user(buf as usize + i * core::mem::size_of::<WifiNetwork>(), net)?;
+            }
+            Ok(n as u64)
+        }
+        w::OP_JOIN => {
+            require_net_admin(hv(res)?)?;
+            let dev = dev.ok_or(Error::NET_DOWN)?;
+            if (len as usize) < core::mem::size_of::<WifiJoin>() {
+                return Err(Error::INVALID);
+            }
+            let mut j: WifiJoin = read_user(buf as usize)?;
+            let (sl, pl) = (j.ssid_len as usize, j.psk_len as usize);
+            let r = if sl == 0 || sl > w::SSID_MAX || pl > w::PSK_MAX {
+                Err(Error::INVALID)
+            } else {
+                dev.join(&j.ssid[..sl], &j.psk[..pl])
+            };
+            for b in j.psk.iter_mut() {
+                // SAFETY: a valid byte of `j`; volatile so the erasure stays.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+            r.map(|()| 0)
+        }
+        w::OP_LEAVE => {
+            require_net_admin(hv(res)?)?;
+            dev.ok_or(Error::NET_DOWN)?.leave();
+            Ok(0)
+        }
+        _ => Err(Error::INVALID),
+    }
 }
 
 fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {

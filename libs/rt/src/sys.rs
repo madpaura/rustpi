@@ -674,6 +674,19 @@ pub fn net_watch() -> Result<u32> {
     ret(raw(sys::NET_WATCH, 0, 0, 0, 0, 0, 0)).map(|v| v as u32)
 }
 
+/// `WIFI` (see `vibe_abi::sys::WIFI`).
+pub fn wifi(resource: u32, op: u32, buf: *mut u8, len: usize) -> Result<u64> {
+    ret(raw(
+        sys::WIFI,
+        resource as u64,
+        op as u64,
+        buf as u64,
+        len as u64,
+        0,
+        0,
+    ))
+}
+
 pub fn net_configure(resource: u32, cfg: &vibe_abi::NetConfig) -> Result<u64> {
     ret(raw(
         sys::NET_CONFIGURE,
