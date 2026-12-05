@@ -108,7 +108,7 @@ fn log_edid() {
     }
     let mut name = alloc::string::String::new();
     let mut preferred = None;
-    for d in edid[54..126].chunks_exact(18) {
+    for d in edid[54..126].as_chunks::<18>().0 {
         let clock = u16::from_le_bytes([d[0], d[1]]) as u32;
         if clock != 0 && preferred.is_none() {
             let w = d[2] as u32 | ((d[4] as u32 & 0xf0) << 4);
