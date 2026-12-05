@@ -438,39 +438,48 @@ fn log_symbol(o: &Opts) -> Result<(PathBuf, u64), String> {
 const LOG_HEADER: usize = 16;
 const LOG_SIZE: u64 = 64 * 1024;
 
-fn read_log(o: &Opts, va: u64, from: u64) -> Result<(u64, Vec<u8>), String> {
-    // Virtual addresses through the halted core's own translation and caches: a physical read
-    // would miss what is still in the data cache.
-    let out = openocd(
-        o,
-        &[
-            "targets bcm2837.cpu0".into(),
-            "halt".into(),
-            format!("echo HEAD=[read_memory {va:#x} 32 4]"),
-            "resume".into(),
-        ],
-        Duration::from_secs(20),
-    )?;
-    let head = u64s(&field(&out, "HEAD").map(words).unwrap_or_default());
-    if head.len() != 2 || head[0] != u64::from_le_bytes(*b"VIBELOG1") {
+/// Reads `len` bytes of *kernel* memory at virtual `va` while the kernel runs: through the first
+/// core found halted at EL1 (a core in a user program cannot reach kernel addresses; idle cores
+/// sit in the kernel's idle loop), with its own translation and caches (a physical read would
+/// miss what is still in the data cache). Every core touched is resumed.
+fn read_kernel(o: &Opts, va: u64, len: usize) -> Result<Vec<u8>, String> {
+    let dir = crate::root().join("target").join("vibeos").join("jtag");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("kread-{}.bin", std::process::id()));
+    let _ = std::fs::write(&file, b"");
+    let script = format!(
+        "set got 0; foreach t {{bcm2837.cpu0 bcm2837.cpu1 bcm2837.cpu2 bcm2837.cpu3}} {{ \
+           if {{$got}} break; targets $t; if {{[catch halt]}} continue; \
+           if {{([lindex [reg cpsr] 2] & 0xc) == 4 && ![catch {{dump_image {} {va:#x} {len:#x}}}]}} {{ set got 1; echo \"KREAD $t\" }}; \
+           catch resume }}",
+        file.display()
+    );
+    let out = openocd(o, &[script], Duration::from_secs(30 + (len / 4096) as u64))?;
+    let v = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    if !out.contains("KREAD ") || v.len() != len {
         return Err(format!(
-            "no kernel log at {va:#x} (is the kernel running? is core 0 at EL0?):\n{}",
-            tail(&out, 8)
+            "no core at EL1 could read {va:#x} ({} of {len} bytes):\n{}",
+            v.len(),
+            tail(&out, 6)
         ));
     }
-    let written = head[1];
+    Ok(v)
+}
+
+fn read_log(o: &Opts, va: u64, from: u64) -> Result<(u64, Vec<u8>), String> {
+    let head = read_kernel(o, va, LOG_HEADER)?;
+    let magic = u64::from_le_bytes(head[..8].try_into().unwrap());
+    let written = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    if magic != u64::from_le_bytes(*b"VIBELOG1") {
+        return Err(format!("no kernel log at {va:#x} (is the kernel running?)"));
+    }
     let start = from.max(written.saturating_sub(LOG_SIZE));
     let mut data = Vec::new();
     let mut pos = start;
     while pos < written {
         let off = pos % LOG_SIZE;
         let n = (written - pos).min(LOG_SIZE - off).min(16 * 1024);
-        data.extend(read_block(
-            o,
-            va + LOG_HEADER as u64 + off,
-            n as usize,
-            true,
-        )?);
+        data.extend(read_kernel(o, va + LOG_HEADER as u64 + off, n as usize)?);
         pos += n;
     }
     Ok((written, data))
