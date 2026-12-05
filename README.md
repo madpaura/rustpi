@@ -1,3 +1,72 @@
+# RustPi
+
+**vibeOS on the Raspberry Pi 3** — an OS for Raspberry Pi, written in Rust.
+
+![The RustPi desktop on a Raspberry Pi 3 Model B](docs/media/rustpi-desktop.png)
+
+RustPi is a port of [vibeOS](https://github.com/DimitriFourny/vibeOS) (upstream, MIT) to real
+hardware: a Raspberry Pi 3 Model B (BCM2837, four Cortex-A53 cores, 1 GiB). It boots straight
+from its SD card, next to an untouched Raspberry Pi OS, to a full desktop: like vibeOS, it uses
+no third-party code at all. The port was written by **Claude Opus 5.5** in Claude Code, directed
+and tested on the bench Pi by Vishwa.
+
+<p align="center">
+  <img src="docs/media/rustpi-boot.gif" alt="The RustPi boot animation: the cog, the raspberry, the wordmark" width="480">
+</p>
+
+## On the Pi
+
+Measured on the bench Pi 3B booted from its card (kernel entry = 0):
+
+| | |
+|---|---|
+| All four CPUs online | 0.09 s |
+| Kernel ready, first program running | 0.98 s |
+| USB stick mounted as `/data` | 1.8 s |
+| WiFi joined (saved network), address by DHCP | 5.3 s, 6.5 s |
+| Desktop on screen (after the 5.4 s boot animation) | 6.7 s |
+
+What runs on the board, every driver written for this port:
+
+| | |
+|---|---|
+| CPU | 4 × Cortex-A53 at 1.2 GHz (firmware mailbox clock), spin-table SMP, BCM2836 interrupt controllers, watchdog reset/power-off |
+| Display | firmware framebuffer, 1920×1080 over HDMI, EDID read (monitor name, preferred mode), shadow-buffered presents |
+| USB | DWC2 host controller (split transactions through the LAN9514 hub): keyboard and mouse (HID), USB sticks (mass storage) as the persistent `/data` volume |
+| Wired network | the on-board LAN9514 Ethernet |
+| WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join (the chip's own supplicant), saved network rejoined at boot (password kept in the kernel's part of the secret store), interrupt driven; Settings → Network picks Automatic / Wired / WiFi |
+| Storage | SD card (SDHOST) read-only, plus vibeOS data partitions |
+| Clock | NTP (no RTC on the Pi), timezone from Settings |
+| Identity | the RustPi wallpaper, boot animation and About window (`vibe-brand`), the board's own hardware report (`hwinfo`, About: revision, serial, SoC temperature, throttling, clocks, memory split, devices) |
+| Tools | `dmesg`, `htop`, `hwinfo`, `wifi`, plus everything vibeOS has (shell, TLS 1.3 `curl`/`wget`, editor, files, system monitor, SSH server, ...) |
+
+![A tour: System Monitor, htop, a download, Files and the theme switch](docs/media/rustpi-desktop-tour.gif)
+
+## Running it
+
+Build the card files on a Linux PC (Rust toolchain from `rust-toolchain.toml`; the WiFi chip's
+firmware comes from the PC's `/lib/firmware/brcm`, never committed):
+
+```sh
+cargo xtask rpi3-sd ~/rustpi-card --alongside --release
+# card in the PC, boot partition mounted at /media/$USER/bootfs:
+~/rustpi-card/vibeos-card.sh /media/$USER/bootfs install
+~/rustpi-card/vibeos-card.sh /media/$USER/bootfs vibeos     # next boot: RustPi
+~/rustpi-card/vibeos-card.sh /media/$USER/bootfs rpios      # next boot: Raspberry Pi OS again
+```
+
+Development runs over JTAG (an FT232H on the Pi's GPIO): `cargo xtask rpi3-jtag boot --release
+--system` loads and starts a fresh build in about a minute without touching the card, and
+`cargo xtask rpi3-jtag log` reads the kernel log of a running (or crashed) board. With
+`--screencast`, `cargo xtask capture --pi IP --png|--video` takes screenshots and videos of the
+Pi's screen. The port's notes, decisions and measurements: [docs/rpi3-port.md](docs/rpi3-port.md).
+
+Releases: `rustpi-0.1.0` (the Pi over JTAG), `rustpi-0.2.0` (standalone boot from the card).
+
+---
+
+*Below: the upstream vibeOS README.*
+
 # vibeOS
 
 An operating system for arm64, written from scratch in Rust — by language models.

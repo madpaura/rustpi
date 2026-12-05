@@ -78,3 +78,20 @@ fn wallpaper_and_boot() {
         }
     }
 }
+
+/// With `BRAND_FRAMES=DIR`: the boot animation at 30 frames per second as PNGs (for the README's
+/// GIF: `ffmpeg -i DIR/f%03d.png ...`). Off by default (a few seconds of rendering).
+#[test]
+fn boot_frames() {
+    let Ok(dir) = std::env::var("BRAND_FRAMES") else { return };
+    let (sans, mono) = fonts();
+    let mut cache = GlyphCache::new(1 << 20);
+    let mut r = Rasterizer::new();
+    let mut f = Fonts { sans, mono, cache: &mut cache };
+    let frames = (BOOT_LOOP * 0.9 * 30.0) as usize;
+    for i in 0..frames {
+        let mut s = Surface::new(960, 540);
+        draw_boot_frame(&mut s.canvas(), &mut r, &mut f, i as f32 / 30.0, true);
+        png::write_surface(std::path::Path::new(&dir).join(format!("f{i:03}.png")), &s).unwrap();
+    }
+}
