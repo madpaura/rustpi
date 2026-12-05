@@ -186,6 +186,52 @@ enable_uart=1
 dtoverlay=disable-bt
 ";
 
+/// Where the firmware loads `jtagstub.img` (`kernel_address`), and the stub's layout there.
+pub const STUB_ADDR: u64 = 0x80000;
+/// The stub stores the device tree address the firmware gave it (`x0`) here.
+pub const STUB_DTB_SLOT: u64 = STUB_ADDR + 0x18;
+/// `VIBESTUB`, so the JTAG side knows the parked core is in our stub.
+pub const STUB_MAGIC_ADDR: u64 = STUB_ADDR + 0x20;
+pub const STUB_MAGIC: &[u8; 8] = b"VIBESTUB";
+/// The stub's wait loop (`wfe; b .-4`): a halted core 0 is parked when its PC is in here.
+pub const STUB_LOOP: core::ops::Range<u64> = STUB_ADDR + 0xc..STUB_ADDR + 0x14;
+
+/// The JTAG parking stub: the firmware enters it on core 0 (EL2, MMU off, `x0` = device tree);
+/// it records `x0` and waits in `wfe` for the debugger to load a kernel and point the PC at
+/// it. Cores 1-3 stay in the firmware's spin table, where the kernel releases them as usual.
+/// Hand-encoded (verified with llvm-objdump): a dozen bytes do not justify an assembler step.
+pub fn jtag_stub() -> Vec<u8> {
+    let words: [u32; 6] = [
+        0x1000_00c1, // adr x1, slot (+0x18)
+        0xf900_0020, // str x0, [x1]
+        0xd503_3f9f, // dsb sy
+        0xd503_205f, // 1: wfe
+        0x17ff_ffff, // b 1b
+        0xd503_201f, // nop
+    ];
+    let mut v: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    v.extend_from_slice(&[0; 8]); // slot: the device tree address
+    v.extend_from_slice(STUB_MAGIC);
+    v
+}
+
+/// `config.txt` of the JTAG boot card: the firmware enables the JTAG pins, loads the device
+/// tree and `system.img`, and parks core 0 in the stub; `cargo xtask rpi3-jtag boot` does the
+/// rest. The system image follows the stub at ~0x81000, so kernels load at [`JTAG_KERNEL_ADDR`].
+pub const CONFIG_TXT_JTAG: &str = "\
+arm_64bit=1
+enable_jtag_gpio=1
+kernel=jtagstub.img
+kernel_address=0x80000
+initramfs system.img followkernel
+enable_uart=1
+dtoverlay=disable-bt
+";
+
+/// Where `rpi3-jtag boot` loads the kernel: 2 MiB aligned (the kernel needs it), past the
+/// system image the firmware put after the stub.
+pub const JTAG_KERNEL_ADDR: u64 = 0x0200_0000;
+
 /// Firmware files copied from `--firmware` (relative paths).
 pub const FIRMWARE: [&str; 5] = [
     "bootcode.bin",
@@ -202,6 +248,7 @@ pub fn write_sd(
     system: &Path,
     cmdline: &str,
     firmware: Option<&Path>,
+    jtag: bool,
 ) -> Result<(), String> {
     if let Some(fw) = firmware {
         let missing: Vec<&str> = FIRMWARE
@@ -223,11 +270,17 @@ pub fn write_sd(
             .map_err(|e| format!("{} -> {}: {e}", from.display(), to.display()))
     };
     std::fs::create_dir_all(out.join("overlays")).map_err(|e| format!("{}: {e}", out.display()))?;
-    cp(kernel, &out.join("kernel8.img"))?;
     cp(system, &out.join("system.img"))?;
     let w =
         |name: &str, s: &str| std::fs::write(out.join(name), s).map_err(|e| format!("{name}: {e}"));
-    w("config.txt", CONFIG_TXT)?;
+    if jtag {
+        std::fs::write(out.join("jtagstub.img"), jtag_stub())
+            .map_err(|e| format!("jtagstub.img: {e}"))?;
+        w("config.txt", CONFIG_TXT_JTAG)?;
+    } else {
+        cp(kernel, &out.join("kernel8.img"))?;
+        w("config.txt", CONFIG_TXT)?;
+    }
     w("cmdline.txt", &format!("{cmdline}\n"))?;
     if let Some(fw) = firmware {
         for f in FIRMWARE {
@@ -241,6 +294,19 @@ pub fn write_sd(
 mod tests {
     use super::*;
     use vibe_fdt::Fdt;
+
+    #[test]
+    fn jtag_stub_layout() {
+        let s = jtag_stub();
+        assert_eq!(s.len(), 0x28);
+        // adr x1, +0x18 lands on the slot; the magic follows it.
+        assert_eq!(&s[..4], &0x1000_00c1u32.to_le_bytes());
+        assert_eq!(STUB_DTB_SLOT - STUB_ADDR, 0x18);
+        assert_eq!(&s[(STUB_MAGIC_ADDR - STUB_ADDR) as usize..], STUB_MAGIC);
+        assert_eq!(&s[0x0c..0x10], &0xd503_205fu32.to_le_bytes()); // wfe at the loop start
+        assert!(JTAG_KERNEL_ADDR.is_multiple_of(2 << 20));
+        assert!(CONFIG_TXT_JTAG.contains("enable_jtag_gpio=1"));
+    }
 
     #[test]
     fn dtb_round_trips() {
@@ -312,7 +378,7 @@ mod tests {
         let fw = base.join("fw");
         std::fs::create_dir_all(fw.join("overlays")).unwrap();
         let out = base.join("out");
-        let err = write_sd(&out, &k, &s, "net=off", Some(&fw)).unwrap_err();
+        let err = write_sd(&out, &k, &s, "net=off", Some(&fw), false).unwrap_err();
         assert!(
             err.contains("start.elf") && err.contains("disable-bt.dtbo"),
             "{err}"
@@ -320,7 +386,7 @@ mod tests {
         for f in FIRMWARE {
             std::fs::write(fw.join(f), b"x").unwrap();
         }
-        write_sd(&out, &k, &s, "net=off", Some(&fw)).unwrap();
+        write_sd(&out, &k, &s, "net=off", Some(&fw), false).unwrap();
         assert_eq!(std::fs::read(out.join("kernel8.img")).unwrap(), b"kernel");
         assert_eq!(
             std::fs::read_to_string(out.join("cmdline.txt")).unwrap(),

@@ -23,6 +23,7 @@ mod fat;
 mod fstest;
 mod gpt;
 mod image;
+mod jtag;
 mod netserve;
 mod qemu;
 mod qmp;
@@ -83,10 +84,13 @@ commands:
   relay                 the agent's relay to the model providers on 127.0.0.1:8787 (plain HTTP
                         from the guest, HTTPS upstream through the host's curl; keys from
                         ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `--port N`, `--upstream URL`)
+  rpi3-jtag CMD         a Raspberry Pi 3 over JTAG (FT232H + OpenOCD): probe, reset, boot (load and
+                        start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
   rpi3-sd OUTDIR        build and write a Raspberry Pi 3 FAT boot partition directory: kernel8.img,
                         system.img, config.txt, cmdline.txt; `--firmware FWDIR` also copies bootcode.bin,
                         start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo from FWDIR
-                        (nothing is downloaded); `--release` for the release profile
+                        (nothing is downloaded); `--release` for the release profile; `--jtag` writes
+                        the JTAG boot card instead (jtagstub.img parks core 0 for `rpi3-jtag boot`)
   disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`
                         tool: ls, cat, put, get, fsck, mkfs, ...; `cargo xtask disk help`)
 
@@ -652,7 +656,13 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
     let out = args.first().filter(|a| !a.starts_with("--")).ok_or(
         "rpi3-sd needs an output directory: cargo xtask rpi3-sd OUTDIR [--firmware FWDIR]",
     )?;
-    let o = parse(&args[1..])?;
+    let jtag = args.iter().any(|a| a == "--jtag");
+    let rest: Vec<String> = args[1..]
+        .iter()
+        .filter(|a| *a != "--jtag")
+        .cloned()
+        .collect();
+    let o = parse(&rest)?;
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
     let cmd = cmdline(&o, "net=off");
@@ -663,8 +673,15 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
         &system,
         &cmd,
         o.firmware.as_deref().map(Path::new),
+        jtag,
     )?;
     eprintln!("xtask: boot partition files written to {}", out.display());
+    if jtag {
+        eprintln!("xtask: JTAG card: the firmware parks core 0 in jtagstub.img; after each boot,");
+        eprintln!(
+            "xtask: `cargo xtask rpi3-jtag boot` loads and starts the current kernel over JTAG."
+        );
+    }
     eprintln!("xtask: next: copy everything in that directory to the root of a FAT32 partition on");
     eprintln!("xtask: the SD card, put it in the Pi 3, connect a 3.3 V USB-serial adapter to");
     eprintln!("xtask: GPIO14 (TXD) / GPIO15 (RXD) / GND and open it at 115200 8N1.");
@@ -1099,6 +1116,7 @@ fn main() -> ExitCode {
         "image" => Some(image_cmd(&args[1..])),
         "relay" => Some(relay::main(&args[1..])),
         "rpi3-sd" => Some(rpi3_sd(&args[1..])),
+        "rpi3-jtag" => Some(jtag::main(&args[1..])),
         _ => None,
     };
     if let Some(r) = own {

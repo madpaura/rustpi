@@ -148,6 +148,55 @@ static RAW_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Transmit ring size.
 pub const TX_RING: usize = 16 * 1024;
+
+/// Size of [`VIBEOS_LOG`].
+pub const LOG_HISTORY: usize = 64 * 1024;
+
+/// The last [`LOG_HISTORY`] bytes of console output, for a debugger: xtask `rpi3-jtag` finds
+/// it by symbol and reads it over JTAG, so a board without a serial cable still shows its log
+/// (and a hung or crashed one shows how far it got). Byte `i` of the output (counting from
+/// boot) is at `buf[i % LOG_HISTORY]` while `i >= written - LOG_HISTORY`. Writers: the
+/// console's `commit` under the console lock, and the panic path once every other CPU is
+/// stopped; `written` is stored last, so a reader sees the bytes it counts.
+#[repr(C)]
+pub struct LogHistory {
+    /// `VIBELOG1`, so a reader can tell it found the right thing.
+    magic: u64,
+    written: AtomicU64,
+    buf: core::cell::UnsafeCell<[u8; LOG_HISTORY]>,
+}
+
+// SAFETY: see the writer rules above; there is never more than one writer at a time, and the
+// only other reader is a debugger.
+unsafe impl Sync for LogHistory {}
+
+#[unsafe(no_mangle)]
+pub static VIBEOS_LOG: LogHistory = LogHistory {
+    magic: u64::from_le_bytes(*b"VIBELOG1"),
+    written: AtomicU64::new(0),
+    buf: core::cell::UnsafeCell::new([0; LOG_HISTORY]),
+};
+
+impl LogHistory {
+    fn record(&self, b: &[u8]) {
+        if b.is_empty() {
+            return;
+        }
+        let w = self.written.load(Ordering::Relaxed);
+        let total = b.len() as u64;
+        // Only the last LOG_HISTORY bytes of a longer write can be kept; `written` still
+        // counts all of them, so positions stay `i % LOG_HISTORY`.
+        let keep = &b[b.len().saturating_sub(LOG_HISTORY)..];
+        let start = w + total - keep.len() as u64;
+        let at = (start % LOG_HISTORY as u64) as usize;
+        let first = keep.len().min(LOG_HISTORY - at);
+        // SAFETY: the single writer (rules above) owns the buffer while it writes.
+        let buf = unsafe { &mut *self.buf.get() };
+        buf[at..at + first].copy_from_slice(&keep[..first]);
+        buf[..keep.len() - first].copy_from_slice(&keep[first..]);
+        self.written.store(w + total, Ordering::Release);
+    }
+}
 /// Userspace output may fill the ring up to here; the rest is kept for kernel log lines.
 pub const USER_LIMIT: usize = TX_RING - 4096;
 /// The drain thread runs (output is asynchronous).
@@ -268,6 +317,10 @@ impl Console {
 
     /// Queues the `n` bytes [`put`](Self::put) at the tail.
     fn commit(&mut self, n: usize) {
+        let at = (self.head + self.len) % TX_RING;
+        let first = n.min(TX_RING - at);
+        VIBEOS_LOG.record(&self.ring[at..at + first]);
+        VIBEOS_LOG.record(&self.ring[..n - first]);
         self.len += n;
         self.stats.queued += n as u64;
         QUEUED.store(self.len, Ordering::Release);
@@ -1453,13 +1506,22 @@ pub fn panic_write(args: fmt::Arguments) {
         PANICKING.store(true, Ordering::Release);
         flush_inner(true);
     }
-    let base = RAW_BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return;
+    /// Panic output goes to the UART directly and to the history, which may be the only way
+    /// to see it (no serial cable: read over JTAG).
+    struct PanicOut(Option<Pl011>);
+    impl Write for PanicOut {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            VIBEOS_LOG.record(s.as_bytes());
+            match &mut self.0 {
+                Some(u) => u.write_str(s),
+                None => Ok(()),
+            }
+        }
     }
+    let base = RAW_BASE.load(Ordering::Acquire);
     // SAFETY: RAW_BASE always holds the currently installed (mapped) UART window.
-    let mut uart = Pl011::new(unsafe { MmioRegion::from_raw(base, 0x1000) });
-    let _ = uart.write_fmt(args);
+    let uart = (base != 0).then(|| Pl011::new(unsafe { MmioRegion::from_raw(base, 0x1000) }));
+    let _ = PanicOut(uart).write_fmt(args);
 }
 
 #[macro_export]

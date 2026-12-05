@@ -1,0 +1,567 @@
+//! `cargo xtask rpi3-jtag CMD`: a Raspberry Pi 3 on the bench, through JTAG (OpenOCD driving an
+//! FT232H, `xtask/jtag/rpi3-ft232h.cfg`, wiring documented there).
+//!
+//! The board boots a JTAG card (`cargo xtask rpi3-sd OUT --jtag`): the firmware enables the JTAG
+//! pins, loads the device tree and `system.img`, and parks core 0 in `jtagstub.img` (see
+//! [`rpi3::jtag_stub`]). `boot` then resets the board (PM watchdog, written over JTAG), waits
+//! for the parked core, loads the freshly built kernel into RAM, enters it with `x0` = the
+//! firmware's device tree, and prints the kernel log — read over JTAG from the kernel's
+//! `VIBEOS_LOG` history, so no serial cable is needed. No SD card write per iteration.
+//!
+//! Every step is one short OpenOCD run (`init`, commands, `shutdown`); a core halted by one run
+//! stays halted for the next.
+
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::rpi3;
+
+const HELP: &str = "\
+usage: cargo xtask rpi3-jtag CMD [options]
+
+  probe            scan the JTAG chain and show each core's state (halts nothing)
+  reset            reset the board through the PM watchdog (the firmware boots the SD card again)
+  boot             build, reset, wait for core 0 in the JTAG stub, load and start the kernel,
+                   then print its log (needs the JTAG card: cargo xtask rpi3-sd OUT --jtag)
+  log              print the kernel log history (core 0 is halted for the read, then resumed)
+  gdb [ARGS..]     OpenOCD's GDB server + gdb-multiarch with the kernel's symbols; ARGS are
+                   passed to gdb (e.g. -batch -ex bt -ex 'info registers')
+
+options:
+  --release        the release kernel
+  --no-reset       boot: the board is already parked in the stub
+  --follow SECS    boot/log: keep printing new log lines for SECS seconds (default: boot 30, log 0)
+  --speed KHZ      JTAG clock (default 4000)
+  --cfg FILE       OpenOCD config (default xtask/jtag/rpi3-ft232h.cfg)
+
+The kernel command line is the card's cmdline.txt (the firmware puts it in the device tree).
+";
+
+/// PM watchdog registers (CPU physical; bus 0x7e100000).
+const PM_RSTC: u64 = 0x3f10_001c;
+const PM_WDOG: u64 = 0x3f10_0024;
+const PM_PASSWORD: u32 = 0x5a00_0000;
+
+struct Opts {
+    release: bool,
+    no_reset: bool,
+    follow: Option<u64>,
+    speed: u32,
+    cfg: PathBuf,
+}
+
+pub fn main(args: &[String]) -> Result<ExitCode, String> {
+    let Some(cmd) = args.first() else {
+        print!("{HELP}");
+        return Ok(ExitCode::FAILURE);
+    };
+    let mut o = Opts {
+        release: false,
+        no_reset: false,
+        follow: None,
+        speed: 4000,
+        cfg: crate::root().join("xtask/jtag/rpi3-ft232h.cfg"),
+    };
+    let mut rest = Vec::new();
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match a.as_str() {
+            "--release" => o.release = true,
+            "--no-reset" => o.no_reset = true,
+            "--follow" => o.follow = Some(val("--follow")?.parse().map_err(|_| "bad --follow")?),
+            "--speed" => o.speed = val("--speed")?.parse().map_err(|_| "bad --speed")?,
+            "--cfg" => o.cfg = PathBuf::from(val("--cfg")?),
+            "--help" | "-h" => {
+                print!("{HELP}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    match cmd.as_str() {
+        "probe" => probe(&o),
+        "reset" => reset(&o).map(|_| ExitCode::SUCCESS),
+        "boot" => boot(&o),
+        "log" => log(&o),
+        "gdb" => gdb(&o, &rest),
+        _ => {
+            print!("{HELP}");
+            Err(format!("unknown rpi3-jtag command {cmd}"))
+        }
+    }
+}
+
+/// Runs OpenOCD with `cmds` between `init` and `shutdown`; returns everything it printed.
+fn openocd(o: &Opts, cmds: &[String], timeout: Duration) -> Result<String, String> {
+    let mut c = Command::new("openocd");
+    c.arg("-f")
+        .arg(&o.cfg)
+        .arg("-c")
+        .arg(format!("adapter speed {}", o.speed))
+        .args([
+            "-c",
+            "gdb_port disabled",
+            "-c",
+            "tcl_port disabled",
+            "-c",
+            "telnet_port disabled",
+        ])
+        .args(["-c", "init"]);
+    for cmd in cmds {
+        c.arg("-c").arg(cmd);
+    }
+    c.args(["-c", "shutdown"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("openocd: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok(s)
+}
+
+/// The value after `KEY=` on a line OpenOCD echoed.
+fn field<'a>(out: &'a str, key: &str) -> Option<&'a str> {
+    let k = format!("{key}=");
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix(k.as_str()))
+        .map(str::trim)
+}
+
+fn hex(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// The TCL list `read_memory` returns, as numbers.
+fn words(s: &str) -> Vec<u64> {
+    s.split_whitespace().filter_map(hex).collect()
+}
+
+fn probe(o: &Opts) -> Result<ExitCode, String> {
+    let out = openocd(
+        o,
+        &[
+            "scan_chain".into(),
+            "foreach t {bcm2837.cpu0 bcm2837.cpu1 bcm2837.cpu2 bcm2837.cpu3} { targets $t; poll; echo \"STATE $t=[$t curstate]\" }".into(),
+        ],
+        Duration::from_secs(20),
+    )?;
+    let found = out.contains("tap/device found");
+    for l in out.lines() {
+        if l.contains("tap/device found") || l.starts_with("STATE ") || l.contains("Error") {
+            println!("{}", l.trim_start_matches("STATE "));
+        }
+    }
+    if !found {
+        return Err(
+            "no JTAG device answered: check the wiring, power, and enable_jtag_gpio=1".into(),
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn reset(o: &Opts) -> Result<(), String> {
+    // Halted, so nothing on the board races the write; `phys`: whatever runs may have its MMU on.
+    let out = openocd(
+        o,
+        &[
+            "targets bcm2837.cpu0".into(),
+            "halt".into(),
+            format!("set rstc [lindex [read_memory {PM_RSTC:#x} 32 1 phys] 0]"),
+            format!("write_memory {PM_WDOG:#x} 32 [expr {{{PM_PASSWORD:#x} | 10}}] phys"),
+            format!(
+                "write_memory {PM_RSTC:#x} 32 [expr {{{PM_PASSWORD:#x} | ($rstc & 0xffffffcf) | 0x20}}] phys"
+            ),
+            "echo RESET=sent".into(),
+            "resume".into(),
+        ],
+        Duration::from_secs(20),
+    )?;
+    if field(&out, "RESET") != Some("sent") {
+        return Err(format!("reset failed:\n{}", tail(&out, 15)));
+    }
+    eprintln!("xtask: board reset through the watchdog");
+    Ok(())
+}
+
+/// Halts core 0 and returns (pc, device tree address) if it is parked in the JTAG stub.
+fn parked(o: &Opts) -> Result<Option<(u64, u64)>, String> {
+    let out = openocd(
+        o,
+        &[
+            "targets bcm2837.cpu0".into(),
+            "halt".into(),
+            "echo PC=[lindex [reg pc] 2]".into(),
+            format!(
+                "echo MAGIC=[read_memory {:#x} 8 8 phys]",
+                rpi3::STUB_MAGIC_ADDR
+            ),
+            format!(
+                "echo SLOT=[read_memory {:#x} 64 1 phys]",
+                rpi3::STUB_DTB_SLOT
+            ),
+        ],
+        Duration::from_secs(15),
+    )?;
+    let Some(pc) = field(&out, "PC").and_then(hex) else {
+        return Ok(None); // JTAG not up yet (firmware still booting)
+    };
+    let magic: Vec<u8> = field(&out, "MAGIC")
+        .map(words)
+        .unwrap_or_default()
+        .iter()
+        .map(|&b| b as u8)
+        .collect();
+    let dtb = field(&out, "SLOT")
+        .map(words)
+        .and_then(|w| w.first().copied());
+    if magic != rpi3::STUB_MAGIC || !rpi3::STUB_LOOP.contains(&pc) {
+        return Err(format!(
+            "core 0 is not parked in the JTAG stub (pc {pc:#x}): is the JTAG card in? \
+             (cargo xtask rpi3-sd OUT --jtag); the core is left halted, `rpi3-jtag reset` restarts the board"
+        ));
+    }
+    Ok(dtb.map(|d| (pc, d)))
+}
+
+fn wait_parked(o: &Opts) -> Result<u64, String> {
+    let t0 = Instant::now();
+    loop {
+        match parked(o)? {
+            Some((_, dtb)) => {
+                eprintln!(
+                    "xtask: core 0 parked in the stub after {:.1} s, device tree at {dtb:#x}",
+                    t0.elapsed().as_secs_f64()
+                );
+                return Ok(dtb);
+            }
+            None if t0.elapsed() > Duration::from_secs(40) => {
+                return Err("core 0 never reached the JTAG stub (40 s)".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
+/// Reads `len` bytes at virtual/physical `addr` through core 0 (halted by the caller's script).
+fn read_cmd(addr: u64, len: usize, phys: bool) -> String {
+    format!(
+        "echo DATA=[read_memory {addr:#x} 32 {} {}]",
+        len.div_ceil(4),
+        if phys { "phys" } else { "" }
+    )
+}
+
+fn to_bytes(w: &[u64], len: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = w.iter().flat_map(|x| (*x as u32).to_le_bytes()).collect();
+    v.truncate(len);
+    v
+}
+
+/// Checks that the kernel at [`rpi3::JTAG_KERNEL_ADDR`] overlaps nothing the firmware placed.
+fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<(), String> {
+    let out = openocd(
+        o,
+        &[
+            "targets bcm2837.cpu0".into(),
+            "halt".into(),
+            read_cmd(dtb_addr, 40, true),
+        ],
+        Duration::from_secs(15),
+    )?;
+    let head = to_bytes(&field(&out, "DATA").map(words).unwrap_or_default(), 40);
+    if head.len() < 8 || head[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
+        return Err(format!("no device tree at {dtb_addr:#x}"));
+    }
+    let total = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    let out = openocd(
+        o,
+        &[
+            "targets bcm2837.cpu0".into(),
+            "halt".into(),
+            read_cmd(dtb_addr, total, true),
+        ],
+        Duration::from_secs(60),
+    )?;
+    let blob = to_bytes(&field(&out, "DATA").map(words).unwrap_or_default(), total);
+    let fdt = vibe_fdt::Fdt::new(&blob).map_err(|e| format!("firmware device tree: {e:?}"))?;
+    let k = rpi3::JTAG_KERNEL_ADDR..rpi3::JTAG_KERNEL_ADDR + kernel_len;
+    let overlaps = |s: u64, e: u64| s < k.end && k.start < e;
+    if overlaps(dtb_addr, dtb_addr + total as u64) {
+        return Err(format!(
+            "the device tree at {dtb_addr:#x} overlaps the kernel at {:#x}",
+            k.start
+        ));
+    }
+    if let Some((s, e)) = fdt.initrd()
+        && overlaps(s, e)
+    {
+        return Err(format!(
+            "system.img at {s:#x}..{e:#x} overlaps the kernel at {:#x}",
+            k.start
+        ));
+    }
+    for (s, l) in fdt.mem_reservations() {
+        if overlaps(s, s + l) {
+            return Err(format!("reserved memory {s:#x}+{l:#x} overlaps the kernel"));
+        }
+    }
+    let model = fdt.root().and_then(|r| r.prop_str("model")).unwrap_or("?");
+    eprintln!(
+        "xtask: firmware device tree: \"{model}\", {total} bytes, initrd {:x?}, bootargs \"{}\"",
+        fdt.initrd(),
+        fdt.bootargs()
+    );
+    Ok(())
+}
+
+fn boot(o: &Opts) -> Result<ExitCode, String> {
+    let mut flags = vec!["--board".to_string(), "rpi3".to_string()];
+    if o.release {
+        flags.push("--release".into());
+    }
+    let kernel = crate::build(&crate::parse(&flags)?)?;
+    let image = std::fs::read(&kernel).map_err(|e| format!("{}: {e}", kernel.display()))?;
+    // Linux arm64 Image header: image_size (`.bss` included) at offset 16.
+    let size = image
+        .get(16..24)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .filter(|&s| s >= image.len() as u64)
+        .ok_or("kernel.bin has no arm64 Image header")?;
+    if !o.no_reset {
+        reset(o)?;
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let dtb = wait_parked(o)?;
+    check_layout(o, dtb, size)?;
+    let t0 = Instant::now();
+    let out = openocd(
+        o,
+        &[
+            "targets bcm2837.cpu0".into(),
+            "halt".into(),
+            format!(
+                "load_image {} {:#x} bin",
+                kernel.display(),
+                rpi3::JTAG_KERNEL_ADDR
+            ),
+            format!("reg x0 {dtb:#x}"),
+            "reg x1 0".into(),
+            "reg x2 0".into(),
+            "reg x3 0".into(),
+            format!("reg pc {:#x}", rpi3::JTAG_KERNEL_ADDR),
+            "echo STARTED=yes".into(),
+            "resume".into(),
+        ],
+        Duration::from_secs(300),
+    )?;
+    if field(&out, "STARTED") != Some("yes") {
+        return Err(format!("loading the kernel failed:\n{}", tail(&out, 20)));
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "xtask: kernel loaded at {:#x} and started ({} KiB in {:.1} s, {:.0} KiB/s)",
+        rpi3::JTAG_KERNEL_ADDR,
+        image.len() / 1024,
+        secs,
+        image.len() as f64 / 1024.0 / secs
+    );
+    follow_log(o, o.follow.unwrap_or(30))
+}
+
+/// The kernel ELF matching `o.release`, and (VA of `VIBEOS_LOG`).
+fn log_symbol(o: &Opts) -> Result<(PathBuf, u64), String> {
+    let elf = crate::root()
+        .join("target")
+        .join(crate::KERNEL_TARGET)
+        .join(if o.release { "release" } else { "debug" })
+        .join("vibe-kernel");
+    let bytes = std::fs::read(&elf).map_err(|e| format!("{}: {e}", elf.display()))?;
+    let va = elf_symbol(&bytes, "VIBEOS_LOG").ok_or("no VIBEOS_LOG symbol in the kernel")?;
+    Ok((elf, va))
+}
+
+/// Header of `VIBEOS_LOG`: magic, bytes written so far.
+const LOG_HEADER: usize = 16;
+const LOG_SIZE: u64 = 64 * 1024;
+
+fn read_log(o: &Opts, va: u64, from: u64) -> Result<(u64, Vec<u8>), String> {
+    // Virtual addresses through the halted core's own translation and caches: a physical read
+    // would miss what is still in the data cache.
+    let out = openocd(
+        o,
+        &[
+            "targets bcm2837.cpu0".into(),
+            "halt".into(),
+            format!("echo HEAD=[read_memory {va:#x} 64 2]"),
+            "resume".into(),
+        ],
+        Duration::from_secs(20),
+    )?;
+    let head = field(&out, "HEAD").map(words).unwrap_or_default();
+    if head.len() != 2 || head[0] != u64::from_le_bytes(*b"VIBELOG1") {
+        return Err(format!(
+            "no kernel log at {va:#x} (is the kernel running? is core 0 at EL0?):\n{}",
+            tail(&out, 8)
+        ));
+    }
+    let written = head[1];
+    let start = from.max(written.saturating_sub(LOG_SIZE));
+    let mut data = Vec::new();
+    let mut pos = start;
+    while pos < written {
+        let off = pos % LOG_SIZE;
+        let n = (written - pos).min(LOG_SIZE - off).min(16 * 1024);
+        let out = openocd(
+            o,
+            &[
+                "targets bcm2837.cpu0".into(),
+                "halt".into(),
+                read_cmd(va + LOG_HEADER as u64 + off, n as usize, false),
+                "resume".into(),
+            ],
+            Duration::from_secs(120),
+        )?;
+        data.extend(to_bytes(
+            &field(&out, "DATA").map(words).unwrap_or_default(),
+            n as usize,
+        ));
+        pos += n;
+    }
+    Ok((written, data))
+}
+
+fn follow_log(o: &Opts, secs: u64) -> Result<ExitCode, String> {
+    let (_, va) = log_symbol(o)?;
+    let end = Instant::now() + Duration::from_secs(secs);
+    let mut seen = 0;
+    loop {
+        match read_log(o, va, seen) {
+            Ok((written, data)) => {
+                print!("{}", String::from_utf8_lossy(&data));
+                seen = written;
+            }
+            Err(e) if seen == 0 => eprintln!("xtask: {}", e.lines().next().unwrap_or("")),
+            Err(e) => return Err(e),
+        }
+        if Instant::now() >= end {
+            return Ok(ExitCode::SUCCESS);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn log(o: &Opts) -> Result<ExitCode, String> {
+    follow_log(o, o.follow.unwrap_or(0))
+}
+
+fn gdb(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
+    let (elf, _) = log_symbol(o)?;
+    let mut server = Command::new("openocd")
+        .arg("-f")
+        .arg(&o.cfg)
+        .arg("-c")
+        .arg(format!("adapter speed {}", o.speed))
+        .args(["-c", "init", "-c", "targets bcm2837.cpu0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("openocd: {e}"))?;
+    std::thread::sleep(Duration::from_secs(2));
+    let st = Command::new("gdb-multiarch")
+        .arg("-q")
+        .arg(&elf)
+        .args([
+            "-ex",
+            "set pagination off",
+            "-ex",
+            "target extended-remote :3333",
+        ])
+        .args(args)
+        .status();
+    let _ = server.kill();
+    let _ = server.wait();
+    match st {
+        Ok(s) if s.success() => Ok(ExitCode::SUCCESS),
+        Ok(_) => Ok(ExitCode::FAILURE),
+        Err(e) => Err(format!("gdb-multiarch: {e}")),
+    }
+}
+
+fn tail(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Value of symbol `name` in an ELF64 little-endian file (`.symtab`), if present.
+pub fn elf_symbol(elf: &[u8], name: &str) -> Option<u64> {
+    let u16_at = |o: usize| elf.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| {
+        elf.get(o..o + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u64_at = |o: usize| {
+        elf.get(o..o + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    if elf.get(..5)? != b"\x7fELF\x02" {
+        return None;
+    }
+    let shoff = u64_at(0x28)? as usize;
+    let shentsize = u16_at(0x3a)? as usize;
+    let shnum = u16_at(0x3c)? as usize;
+    let section = |i: usize| shoff.checked_add(i.checked_mul(shentsize)?);
+    for i in 0..shnum {
+        let sh = section(i)?;
+        if u32_at(sh + 4)? != 2 {
+            continue; // not SHT_SYMTAB
+        }
+        let (off, size) = (u64_at(sh + 0x18)? as usize, u64_at(sh + 0x20)? as usize);
+        let strtab = section(u32_at(sh + 0x28)? as usize)?;
+        let str_off = u64_at(strtab + 0x18)? as usize;
+        for s in (off..off.checked_add(size)?).step_by(24) {
+            let n = str_off.checked_add(u32_at(s)? as usize)?;
+            let rest = elf.get(n..)?;
+            let end = rest.iter().position(|&b| b == 0)?;
+            if &rest[..end] == name.as_bytes() {
+                return u64_at(s + 8);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(field("x\nPC=0x80010\n", "PC"), Some("0x80010"));
+        assert_eq!(words("0x56 0x49 zz 0x10"), [0x56, 0x49, 0x10]);
+        assert_eq!(to_bytes(&[0x4c45_4256, 0x0031_474f], 6), b"VBELOG".to_vec());
+        assert_eq!(elf_symbol(b"not an elf", "x"), None);
+    }
+
+    #[test]
+    fn finds_kernel_log_symbol_in_own_binary() {
+        // Any ELF with a symtab will do: the test binary itself has `main`.
+        let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert!(elf_symbol(&me, "main").is_some());
+        assert_eq!(elf_symbol(&me, "no-such-symbol-anywhere"), None);
+    }
+}
