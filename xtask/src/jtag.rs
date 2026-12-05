@@ -34,6 +34,8 @@ usage: cargo xtask rpi3-jtag CMD [options]
 options:
   --release        the release kernel
   --no-reset       boot: the board is already parked in the stub
+  --system         boot: also load this build's system.img over JTAG in place of the card's
+                   (into the firmware's initrd area, which it must fit; ~45 s for 11 MiB)
   --follow SECS    boot/log: keep printing new log lines for SECS seconds (default: boot 30, log 0)
   --speed KHZ      JTAG clock (default 4000)
   --cfg FILE       OpenOCD config (default xtask/jtag/rpi3-ft232h.cfg)
@@ -49,6 +51,8 @@ const PM_PASSWORD: u32 = 0x5a00_0000;
 struct Opts {
     release: bool,
     no_reset: bool,
+    /// boot: also load this build's system.img in place of the card's.
+    system: bool,
     follow: Option<u64>,
     speed: u32,
     cfg: PathBuf,
@@ -62,6 +66,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
     let mut o = Opts {
         release: false,
         no_reset: false,
+        system: false,
         follow: None,
         speed: 4000,
         cfg: crate::root().join("xtask/jtag/rpi3-ft232h.cfg"),
@@ -73,6 +78,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         match a.as_str() {
             "--release" => o.release = true,
             "--no-reset" => o.no_reset = true,
+            "--system" => o.system = true,
             "--follow" => o.follow = Some(val("--follow")?.parse().map_err(|_| "bad --follow")?),
             "--speed" => o.speed = val("--speed")?.parse().map_err(|_| "bad --speed")?,
             "--cfg" => o.cfg = PathBuf::from(val("--cfg")?),
@@ -322,7 +328,15 @@ fn u64s(w: &[u64]) -> Vec<u64> {
 }
 
 /// Checks that the kernel at [`rpi3::JTAG_KERNEL_ADDR`] overlaps nothing the firmware placed.
-fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<(), String> {
+/// What `boot` needs from the firmware's device tree.
+struct Layout {
+    /// The firmware's initrd (`system.img`) area.
+    initrd: Option<(u64, u64)>,
+    /// Address and cell count of the `linux,initrd-end` value, to patch for a new system.img.
+    initrd_end: Option<(u64, usize)>,
+}
+
+fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<Layout, String> {
     let head = read_block(o, dtb_addr, 40, false)?;
     if head[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
         return Err(format!("no device tree at {dtb_addr:#x}"));
@@ -365,7 +379,18 @@ fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<(), String> 
         fdt.initrd(),
         fdt.bootargs()
     );
-    Ok(())
+    let initrd_end = fdt
+        .chosen()
+        .and_then(|c| c.prop("linux,initrd-end"))
+        .filter(|v| v.len() == 4 || v.len() == 8)
+        .map(|v| {
+            let off = v.as_ptr() as usize - blob.as_ptr() as usize;
+            (dtb_addr + off as u64, v.len() / 4)
+        });
+    Ok(Layout {
+        initrd: fdt.initrd(),
+        initrd_end,
+    })
 }
 
 fn boot(o: &Opts) -> Result<ExitCode, String> {
@@ -386,27 +411,63 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
         std::thread::sleep(Duration::from_secs(2));
     }
     let dtb = wait_parked(o)?;
-    check_layout(o, dtb, size)?;
+    let layout = check_layout(o, dtb, size)?;
+    let mut cmds: Vec<String> = vec!["targets bcm2837.cpu0".into(), "halt".into()];
+    let mut loaded = image.len();
+    if o.system {
+        let sys = crate::userland::image_path(&crate::root(), o.release);
+        let len = std::fs::metadata(&sys)
+            .map_err(|e| format!("{}: {e}", sys.display()))?
+            .len();
+        let (Some((start, end)), Some((at, cells))) = (layout.initrd, layout.initrd_end) else {
+            return Err("--system: the firmware's device tree has no initrd to replace".into());
+        };
+        if len > end - start {
+            return Err(format!(
+                "--system: {} ({len} bytes) does not fit the card's {}-byte initrd area; \
+                 put it on the card",
+                sys.display(),
+                end - start
+            ));
+        }
+        let new_end = start + len;
+        let bytes: Vec<u8> = if cells == 2 {
+            new_end.to_be_bytes().to_vec()
+        } else {
+            (new_end as u32).to_be_bytes().to_vec()
+        };
+        let list: Vec<String> = bytes.iter().map(|b| format!("{b:#x}")).collect();
+        cmds.push(format!("load_image {} {start:#x} bin", sys.display()));
+        cmds.push(format!("write_memory {at:#x} 8 {{{}}}", list.join(" ")));
+        eprintln!(
+            "xtask: loading {} ({} KiB) at {start:#x}, initrd end -> {new_end:#x}",
+            sys.display(),
+            len / 1024
+        );
+        loaded += len as usize;
+    }
     let t0 = Instant::now();
     let out = openocd(
         o,
         &[
-            "targets bcm2837.cpu0".into(),
-            "halt".into(),
-            format!(
-                "load_image {} {:#x} bin",
-                kernel.display(),
-                rpi3::JTAG_KERNEL_ADDR
-            ),
-            format!("reg x0 {dtb:#x}"),
-            "reg x1 0".into(),
-            "reg x2 0".into(),
-            "reg x3 0".into(),
-            format!("reg pc {:#x}", rpi3::JTAG_KERNEL_ADDR),
-            "echo STARTED=yes".into(),
-            "resume".into(),
-        ],
-        Duration::from_secs(300),
+            cmds,
+            vec![
+                format!(
+                    "load_image {} {:#x} bin",
+                    kernel.display(),
+                    rpi3::JTAG_KERNEL_ADDR
+                ),
+                format!("reg x0 {dtb:#x}"),
+                "reg x1 0".into(),
+                "reg x2 0".into(),
+                "reg x3 0".into(),
+                format!("reg pc {:#x}", rpi3::JTAG_KERNEL_ADDR),
+                "echo STARTED=yes".into(),
+                "resume".into(),
+            ],
+        ]
+        .concat(),
+        Duration::from_secs(600),
     )?;
     if field(&out, "STARTED") != Some("yes") {
         return Err(format!("loading the kernel failed:\n{}", tail(&out, 20)));
@@ -415,9 +476,9 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
     eprintln!(
         "xtask: kernel loaded at {:#x} and started ({} KiB in {:.1} s, {:.0} KiB/s)",
         rpi3::JTAG_KERNEL_ADDR,
-        image.len() / 1024,
+        loaded / 1024,
         secs,
-        image.len() as f64 / 1024.0 / secs
+        loaded as f64 / 1024.0 / secs
     );
     follow_log(o, o.follow.unwrap_or(30))
 }
