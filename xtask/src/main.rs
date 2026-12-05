@@ -670,18 +670,37 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
         "rpi3-sd needs an output directory: cargo xtask rpi3-sd OUTDIR [--firmware FWDIR]",
     )?;
     let jtag = args.iter().any(|a| a == "--jtag");
+    let alongside = args.iter().any(|a| a == "--alongside");
     let rest: Vec<String> = args[1..]
         .iter()
-        .filter(|a| *a != "--jtag")
+        .filter(|a| *a != "--jtag" && *a != "--alongside")
         .cloned()
         .collect();
-    let o = parse(&rest)?;
+    let mut o = parse(&rest)?;
+    // A card is for the Pi whatever the options say (WiFi firmware in the image, ...).
+    o.board = Board::Rpi3;
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
     // The board has wired Ethernet now (LAN9514); the Pi's desktop defaults to the dark theme
     // (a default only: the user's choice in Settings, saved on /data, wins).
-    let cmd = cmdline(&o, rpi3::DEFAULT_CMDLINE);
+    let mut cmd = cmdline(&o, rpi3::DEFAULT_CMDLINE);
     let out = Path::new(out);
+    if alongside {
+        // This PC's timezone as the desktop's default, as `rpi3-jtag boot` does.
+        if let Some(m) = host_utc_offset() {
+            cmd = format!("hosttz={m} {cmd}");
+        }
+        rpi3::write_alongside(out, &kernel, &system, &cmd)?;
+        eprintln!(
+            "xtask: shared-card files written to {} (command line \"{cmd}\")",
+            out.display()
+        );
+        eprintln!(
+            "xtask: next: with the card's boot partition mounted at BOOT, run\n  {0}/vibeos-card.sh BOOT install && {0}/vibeos-card.sh BOOT vibeos",
+            out.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     rpi3::write_sd(
         out,
         &kernel,

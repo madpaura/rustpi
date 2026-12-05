@@ -218,6 +218,92 @@ enable_uart=1
 dtoverlay=disable-bt
 ";
 
+/// `config.txt` for a card shared with Raspberry Pi OS (`rpi3-sd --alongside`): vibeOS's files
+/// carry a `vibeos-` prefix (nothing of Raspberry Pi OS is replaced) and its command line is a
+/// file of its own (`cmdline=`). JTAG stays enabled (`rpi3-jtag log` reads a running card boot).
+pub const CONFIG_TXT_ALONGSIDE: &str = "\
+arm_64bit=1
+enable_jtag_gpio=1
+kernel=vibeos-kernel8.img
+kernel_address=0x200000
+initramfs vibeos-system.img followkernel
+cmdline=cmdline-vibeos.txt
+enable_uart=1
+dtoverlay=disable-bt
+";
+
+/// Switches a shared card's boot partition between vibeOS, the JTAG stub and Raspberry Pi OS,
+/// from any computer the card is mounted on.
+pub const CARD_SCRIPT: &str = r#"#!/bin/sh
+# Raspberry Pi 3 card shared by Raspberry Pi OS and vibeOS (RustPi): picks what the next boot
+# starts by copying one saved config.txt over config.txt on the card's boot partition.
+#
+#   ./vibeos-card.sh BOOTDIR install   copy the vibeOS files (vibeos-*, config-vibeos.txt,
+#                                      cmdline-vibeos.txt) next to this script onto the card;
+#                                      backs up config.txt as config-rpios.txt if not yet done
+#   ./vibeos-card.sh BOOTDIR vibeos    next boot: vibeOS from the card
+#   ./vibeos-card.sh BOOTDIR jtag      next boot: the JTAG stub (cargo xtask rpi3-jtag boot)
+#   ./vibeos-card.sh BOOTDIR rpios     next boot: Raspberry Pi OS
+#   ./vibeos-card.sh BOOTDIR status
+#
+# BOOTDIR is where the card's FAT boot partition is mounted (e.g. /media/$USER/bootfs).
+# Nothing is ever deleted.
+set -eu
+B=${1:?boot partition directory}
+D=$(cd "$(dirname "$0")" && pwd)
+[ -f "$B/start.elf" ] || { echo "$B does not look like a Pi boot partition (no start.elf)" >&2; exit 1; }
+use() {
+    [ -f "$B/$1" ] || { echo "missing $B/$1" >&2; exit 1; }
+    cp "$B/$1" "$B/config.txt"
+    sync
+    echo "next boot: $2"
+}
+case "${2:-}" in
+install)
+    [ -e "$B/config-rpios.txt" ] || cp -p "$B/config.txt" "$B/config-rpios.txt"
+    [ -e "$B/cmdline-rpios.txt" ] || cp -p "$B/cmdline.txt" "$B/cmdline-rpios.txt"
+    cp "$D/vibeos-kernel8.img" "$D/vibeos-system.img" "$D/config-vibeos.txt" "$D/cmdline-vibeos.txt" "$B/"
+    sync
+    echo "installed (boot unchanged)"
+    ;;
+vibeos) use config-vibeos.txt "vibeOS (RustPi) from the card" ;;
+jtag) use config-vibeos-jtag.txt "the vibeOS JTAG stub" ;;
+rpios)
+    cp "$B/cmdline-rpios.txt" "$B/cmdline.txt"
+    use config-rpios.txt "Raspberry Pi OS"
+    ;;
+status)
+    for f in config-vibeos.txt config-vibeos-jtag.txt config-rpios.txt; do
+        cmp -s "$B/config.txt" "$B/$f" 2>/dev/null && echo "next boot: $f"
+    done
+    ls -l "$B"/vibeos-* "$B"/config*.txt "$B"/cmdline*.txt 2>/dev/null || true
+    ;;
+*) sed -n '2,16p' "$0"; exit 1 ;;
+esac
+"#;
+
+/// The files of a shared card (`rpi3-sd --alongside`): vibeOS next to Raspberry Pi OS.
+pub fn write_alongside(out: &Path, kernel: &Path, system: &Path, cmdline: &str) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let cp = |from: &Path, name: &str| {
+        std::fs::copy(from, out.join(name))
+            .map(|_| ())
+            .map_err(|e| format!("{} -> {name}: {e}", from.display()))
+    };
+    let w = |name: &str, s: &str| std::fs::write(out.join(name), s).map_err(|e| format!("{name}: {e}"));
+    cp(kernel, "vibeos-kernel8.img")?;
+    cp(system, "vibeos-system.img")?;
+    w("config-vibeos.txt", CONFIG_TXT_ALONGSIDE)?;
+    w("cmdline-vibeos.txt", &format!("{cmdline}\n"))?;
+    w("vibeos-card.sh", CARD_SCRIPT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out.join("vibeos-card.sh"), std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
 /// Where the firmware loads `jtagstub.img` (`kernel_address`), and the stub's layout there.
 pub const STUB_ADDR: u64 = 0x80000;
 /// The stub stores the device tree address the firmware gave it (`x0`) here.
