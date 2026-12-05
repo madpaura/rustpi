@@ -18,8 +18,8 @@
 //! a corrupt file can never stop the desktop. Rewriting ([`Prefs::set`] + [`Prefs::to_text`])
 //! keeps comments, blank lines and unknown keys in place and drops only unreadable lines.
 //!
-//! **Precedence** ([`resolve`]): built-in defaults < `hosttz=` on the command line (the host's
-//! zone, a default only) < the file < explicit command-line options (`theme=`, `kbd=`, `tz=`,
+//! **Precedence** ([`resolve`]): built-in defaults < `hosttz=` and `deftheme=` on the command
+//! line (the host's zone, a board's default theme: defaults only) < the file < explicit command-line options (`theme=`, `kbd=`, `tz=`,
 //! `reducemotion`, `clock=`, `scale=`, `res=`). Command-line values apply to that boot only: the host persists
 //! only settings the user changes ([`crate::HostAction::SettingChanged`] → [`store`]).
 
@@ -368,6 +368,8 @@ pub struct Overrides {
     pub tz_minutes: Option<i32>,
     /// `hosttz=<minutes>`: the host's zone, used only when the file sets none.
     pub host_tz_minutes: Option<i32>,
+    /// `deftheme=light|dark`: the theme when the file sets none (a board's default).
+    pub default_dark: Option<bool>,
     /// `reducemotion` (or `reducemotion=on|off`).
     pub reduce_motion: Option<bool>,
     /// `clock=24|12`.
@@ -399,6 +401,11 @@ impl Overrides {
                 Some(("theme", v)) => match v {
                     "dark" => o.dark = Some(true),
                     "light" => o.dark = Some(false),
+                    _ => warnings.push(format!("unknown theme '{}'", v)),
+                },
+                Some(("deftheme", v)) => match v {
+                    "dark" => o.default_dark = Some(true),
+                    "light" => o.default_dark = Some(false),
                     _ => warnings.push(format!("unknown theme '{}'", v)),
                 },
                 Some(("tz", v)) => o.tz_minutes = tz(v, warnings, "tz").or(o.tz_minutes),
@@ -447,6 +454,9 @@ pub fn resolve(file: Option<&[u8]>, o: &Overrides) -> Resolved {
     let mut s = Settings::default();
     if let Some(m) = o.host_tz_minutes {
         s.tz_minutes = m;
+    }
+    if let Some(d) = o.default_dark {
+        s.dark = d;
     }
     let mut warnings = Vec::new();
     let prefs = file
@@ -701,4 +711,17 @@ mod tests {
         assert_eq!(r.file_warnings.len(), 1);
         assert_eq!(r.settings, Settings::default());
     }
+
+    #[test]
+    fn default_theme_below_the_file() {
+        let mut w = Vec::new();
+        let o = Overrides::parse(["deftheme=dark"].into_iter(), &mut w);
+        assert!(w.is_empty());
+        assert!(resolve(None, &o).settings.dark, "no file: the board's default");
+        let file = b"theme = light\n";
+        assert!(!resolve(Some(file), &o).settings.dark, "the file wins");
+        let both = Overrides::parse(["deftheme=dark", "theme=light"].into_iter(), &mut w);
+        assert!(!resolve(None, &both).settings.dark, "theme= wins over everything");
+    }
+
 }

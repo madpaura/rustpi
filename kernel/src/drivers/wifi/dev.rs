@@ -69,6 +69,8 @@ struct State {
     reconnect_at: Option<Instant>,
     scanning: bool,
     results: Vec<WifiNetwork>,
+    /// The saved network's name (its record in the kernel's part of the secret store).
+    saved: Option<Vec<u8>>,
     rssi: i32,
     channel: u32,
 }
@@ -130,6 +132,7 @@ impl Wlan {
                 reconnect_at: None,
                 scanning: false,
                 results: Vec::new(),
+                saved: None,
                 rssi: 0,
                 channel: 0,
             }),
@@ -501,7 +504,18 @@ impl Wlan {
             s.channel = net_seen.channel as u32;
         }
         info!("wifi: joining {}", Ssid(ssid));
-        if let Err(e) = self.start_join(ssid, psk, wpa1) {
+        // The firmware drops commands for a moment after a scan (see below): let it settle.
+        sched::sleep(Duration::from_millis(300));
+        let mut r = self.start_join(ssid, psk, wpa1);
+        if matches!(r, Err(BusError::Timeout)) {
+            // Seen on the bench Pi: right after a scan, the first join's second command (set
+            // the encryption mode) is received by the firmware and never answered; sent again
+            // half a second later, the sequence goes through.
+            info!("wifi: the firmware did not answer; trying the join again");
+            sched::sleep(Duration::from_millis(500));
+            r = self.start_join(ssid, psk, wpa1);
+        }
+        if let Err(e) = r {
             warn!("wifi: join refused by the firmware: {:?}", e);
             let mut s = self.state.lock();
             self.fail(&mut s, w::REASON_AUTH);
@@ -515,6 +529,75 @@ impl Wlan {
             (_, w::REASON_NOT_FOUND) => Err(Error::NOT_FOUND),
             (_, w::REASON_AUTH) => Err(Error::ACCESS),
             _ => Err(Error::TIMED_OUT),
+        }
+    }
+
+    /// Joins and, once connected, saves the network: true when saved.
+    pub fn join_and_save(&self, ssid: &[u8], psk: &[u8]) -> Result<bool, Error> {
+        self.join(ssid, psk)?;
+        let wpa1 = self.state.lock().wpa1;
+        match save(ssid, psk, wpa1) {
+            Ok(()) => {
+                info!("wifi: {} saved: joined again at every start", Ssid(ssid));
+                self.state.lock().saved = Some(ssid.to_vec());
+                Ok(true)
+            }
+            Err(e) => {
+                info!("wifi: {} not saved ({:?})", Ssid(ssid), e);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Disconnects and deletes the saved network.
+    pub fn forget(&self) {
+        self.leave();
+        if let Some(vol) = crate::fs::secret_volume() {
+            match crate::fs::secrets::remove(&*vol, RECORD) {
+                Ok(()) | Err(Error::NOT_FOUND) => info!("wifi: saved network forgotten"),
+                Err(e) => warn!("wifi: cannot forget the saved network: {:?}", e),
+            }
+        }
+        self.state.lock().saved = None;
+    }
+
+    /// Boot: once `/data` is mounted, joins the saved network if there is one (a few tries:
+    /// the access point may still be starting too).
+    pub fn autoconnect(&self) {
+        let mut vol = None;
+        for _ in 0..60 {
+            vol = crate::fs::secret_volume();
+            if vol.is_some() {
+                break;
+            }
+            sched::sleep(Duration::from_millis(500));
+        }
+        let Some(vol) = vol else { return };
+        let Ok(rec) = crate::fs::secrets::read(&*vol, RECORD) else {
+            return;
+        };
+        let Some((ssid, psk, _wpa1)) = decode(rec.as_slice()) else {
+            warn!("wifi: the saved network's record is damaged");
+            return;
+        };
+        self.state.lock().saved = Some(ssid.to_vec());
+        for attempt in 0..3 {
+            if matches!(self.state.lock().phase, Phase::Joining | Phase::Connected) {
+                return; // someone joined meanwhile
+            }
+            info!("wifi: joining the saved network {}", Ssid(ssid));
+            match self.join(ssid, psk) {
+                Ok(()) => return,
+                Err(Error::ACCESS) => {
+                    warn!("wifi: the saved network refused its password");
+                    return;
+                }
+                Err(e) if attempt < 2 => {
+                    warn!("wifi: saved network: {:?}, trying again in 10 s", e);
+                    sched::sleep(Duration::from_secs(10));
+                }
+                Err(e) => warn!("wifi: saved network: {:?}", e),
+            }
         }
     }
 
@@ -554,6 +637,11 @@ impl Wlan {
             ..WifiStatus::default()
         };
         st.ssid[..s.ssid.len()].copy_from_slice(&s.ssid);
+        if let Some(v) = &s.saved {
+            st.flags |= w::STATUS_SAVED;
+            st.saved_ssid_len = v.len() as u8;
+            st.saved_ssid[..v.len()].copy_from_slice(v);
+        }
         st
     }
 }
@@ -736,4 +824,38 @@ fn security(b: &[u8], cap: u16) -> (u8, bool) {
     } else {
         (w::SECURITY_OPEN, false)
     }
+}
+
+/// The saved network's record (kernel-only: the `SECRET_*` syscalls refuse `sys-` names).
+const RECORD: &str = "sys-wifi";
+const RECORD_VERSION: u8 = 1;
+
+/// Record: version, name length, name, key length, key, flags (bit 0: WPA1-only).
+fn save(ssid: &[u8], psk: &[u8], wpa1: bool) -> Result<(), Error> {
+    let vol = crate::fs::secret_volume().ok_or(Error::NOT_FOUND)?;
+    let mut rec = crate::fs::secrets::SecretBuf::zeroed(4 + ssid.len() + psk.len());
+    {
+        let b = rec.as_mut_slice();
+        b[0] = RECORD_VERSION;
+        b[1] = ssid.len() as u8;
+        b[2..2 + ssid.len()].copy_from_slice(ssid);
+        let k = 2 + ssid.len();
+        b[k] = psk.len() as u8;
+        b[k + 1..k + 1 + psk.len()].copy_from_slice(psk);
+        b[k + 1 + psk.len()] = wpa1 as u8;
+    }
+    crate::fs::secrets::write(&*vol, RECORD, rec.as_slice())
+}
+
+/// (name, key, WPA1-only) of a record.
+fn decode(b: &[u8]) -> Option<(&[u8], &[u8], bool)> {
+    if *b.first()? != RECORD_VERSION {
+        return None;
+    }
+    let sl = *b.get(1)? as usize;
+    let ssid = b.get(2..2 + sl)?;
+    let pl = *b.get(2 + sl)? as usize;
+    let psk = b.get(3 + sl..3 + sl + pl)?;
+    let flags = *b.get(3 + sl + pl)?;
+    (sl > 0 && sl <= w::SSID_MAX && pl <= w::PSK_MAX).then_some((ssid, psk, flags & 1 != 0))
 }

@@ -90,7 +90,9 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             "--release" => o.release = true,
             "--no-reset" => o.no_reset = true,
             "--system" => o.system = true,
-            "--screencast" => crate::userland::SCREENCAST.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--screencast" => {
+                crate::userland::SCREENCAST.store(true, std::sync::atomic::Ordering::Relaxed)
+            }
             "--cmdline" => o.cmdline = Some(val("--cmdline")?),
             "--card-cmdline" => o.card_cmdline = true,
             "--follow" => o.follow = Some(val("--follow")?.parse().map_err(|_| "bad --follow")?),
@@ -504,8 +506,9 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
     // used (unless `--card-cmdline`).
     let cmdline = (!o.card_cmdline).then(|| {
         let mut c = crate::host_utc_offset()
-            .map(|m| format!("hosttz={m}"))
+            .map(|m| format!("hosttz={m} "))
             .unwrap_or_default();
+        c.push_str(crate::rpi3::DEFAULT_CMDLINE);
         if let Some(extra) = o.cmdline.as_deref().filter(|s| !s.is_empty()) {
             if !c.is_empty() {
                 c.push(' ');

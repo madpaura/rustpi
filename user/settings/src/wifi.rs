@@ -8,7 +8,8 @@
 //! * Joining needs the resource the launcher gives Settings (`network`: `NET_ADMIN`); without
 //!   it the buttons are disabled and say why.
 //! * The password is moved into the worker, erased there once the kernel has it, and wiped from
-//!   the field (text, undo history). It is not saved: after a restart, join again.
+//!   the field (text, undo history). The kernel saves the joined network in its own part of the
+//!   secret store (no program can read it back) and joins it at every start; Forget deletes it.
 
 use alloc::format;
 use alloc::string::String;
@@ -35,6 +36,7 @@ pub enum WifiMsg {
     Join,
     Cancel,
     Disconnect,
+    Forget,
     /// A worker finished.
     Done,
 }
@@ -50,6 +52,7 @@ pub struct WifiIds {
     detail: WidgetId,
     scan: WidgetId,
     disconnect: WidgetId,
+    forget: WidgetId,
     list: WidgetId,
     rows: [WidgetId; ROWS],
     names: [WidgetId; ROWS],
@@ -75,6 +78,10 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut WifiIds) {
                     b.heading("WiFi").bind(&mut ids.status);
                     b.caption("").wrap().bind(&mut ids.detail);
                 });
+                b.button("Forget")
+                    .visible(false)
+                    .on_click(m(WifiMsg::Forget))
+                    .bind(&mut ids.forget);
                 b.button("Disconnect")
                     .visible(false)
                     .on_click(m(WifiMsg::Disconnect))
@@ -143,6 +150,7 @@ enum Job {
     Scan,
     Join(Vec<u8>),
     Leave,
+    Forget,
 }
 
 pub struct WifiCard {
@@ -306,6 +314,7 @@ impl WifiCard {
                 self.picked = None;
             }
             WifiMsg::Disconnect => self.start(ui, Job::Leave),
+            WifiMsg::Forget => self.start(ui, Job::Forget),
             WifiMsg::Done => self.finish(ui),
         }
     }
@@ -348,6 +357,7 @@ impl WifiCard {
                 Job::Join(p),
             ),
             Job::Leave => (String::from("Disconnecting\u{2026}"), Job::Leave),
+            Job::Forget => (String::from("Forgetting the network\u{2026}"), Job::Forget),
         };
         // The worker gets the password (moved), the page keeps only what the job was.
         let (kind, payload) = match work {
@@ -358,6 +368,7 @@ impl WifiCard {
             Job::Scan => 0,
             Job::Join(_) => 1,
             Job::Leave => 2,
+            Job::Forget => 3,
         };
         let spawned = thread::spawn(move || {
             let mut out = Vec::new();
@@ -377,6 +388,11 @@ impl WifiCard {
                         .as_ref()
                         .map_or(Err(Error::ACCESS), |r| wifi::join(r, &ssid, &psk));
                     erase(&mut psk);
+                    out.extend_from_slice(&status_bytes(r.map(|_| ())));
+                    out.push(matches!(r, Ok(true)) as u8);
+                }
+                3 => {
+                    let r = res.as_ref().map_or(Err(Error::ACCESS), wifi::forget);
                     out.extend_from_slice(&status_bytes(r));
                 }
                 _ => {
@@ -390,7 +406,10 @@ impl WifiCard {
             self.show_result(ui, "Could not start the WiFi operation.", true);
             return;
         };
-        println!("settings: wifi {}", ["scan", "join", "leave"][what]);
+        println!(
+            "settings: wifi {}",
+            ["scan", "join", "leave", "forget"][what]
+        );
         self.busy = Some((kind, mine, t));
         ui.set_text(self.ids.detail, &label);
         self.controls(ui);
@@ -433,15 +452,20 @@ impl WifiCard {
                     .unwrap_or_default();
                 match err {
                     None => {
-                        println!("settings: wifi joined");
-                        self.show_result(
-                            ui,
-                            &format!(
-                                "Connected to \u{201c}{name}\u{201d}. The password is not saved: \
+                        let saved = buf.get(8) == Some(&1);
+                        println!("settings: wifi joined (saved: {saved})");
+                        let text = if saved {
+                            format!(
+                                "Connected to \u{201c}{name}\u{201d}, and saved: it connects \
+                                 again at every start."
+                            )
+                        } else {
+                            format!(
+                                "Connected to \u{201c}{name}\u{201d}. Not saved (no /data disk): \
                                  connect again after a restart."
-                            ),
-                            false,
-                        );
+                            )
+                        };
+                        self.show_result(ui, &text, false);
                     }
                     Some(e) => {
                         println!("settings: wifi join failed: {:?}", e);
@@ -457,7 +481,13 @@ impl WifiCard {
                 }
                 self.picked = None;
             }
-            Job::Leave => self.show_result(ui, "", false),
+            Job::Leave => self.show_result(
+                ui,
+                "Disconnected. The saved network is joined again at the next start (Forget \
+                 removes it).",
+                false,
+            ),
+            Job::Forget => self.show_result(ui, "Forgotten: the password is deleted.", false),
         }
         self.refresh(ui);
     }
@@ -513,6 +543,13 @@ impl WifiCard {
                     format!("\u{201c}{name}\u{201d}: {why}"),
                 )
             }
+            _ if st.flags & w::STATUS_SAVED != 0 => (
+                String::from("WiFi: not connected"),
+                format!(
+                    "Saved: \u{201c}{}\u{201d}, joined at every start.",
+                    ssid_text(&st.saved_ssid[..st.saved_ssid_len as usize])
+                ),
+            ),
             _ => (
                 String::from("WiFi: not connected"),
                 String::from("Pick a network below."),
@@ -523,6 +560,7 @@ impl WifiCard {
             ui.set_text(self.ids.detail, &detail);
         }
         ui.set_visible(self.ids.disconnect, st.state == w::STATE_CONNECTED);
+        ui.set_visible(self.ids.forget, st.flags & w::STATUS_SAVED != 0);
         let joined = (st.state == w::STATE_CONNECTED).then_some(st.ssid);
         for k in 0..ROWS {
             let n = self.nets.get(k);
@@ -570,6 +608,7 @@ impl WifiCard {
         let may = idle && self.resource.is_some();
         ui.set_enabled(self.ids.scan, idle);
         ui.set_enabled(self.ids.disconnect, may);
+        ui.set_enabled(self.ids.forget, may);
         ui.set_enabled(self.ids.join, may);
         let st = wifi::status().unwrap_or_default();
         for k in 0..ROWS {

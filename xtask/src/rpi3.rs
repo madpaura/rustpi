@@ -4,6 +4,9 @@
 //! The device tree is laid out like the firmware's `bcm2710-rpi-3-b.dtb` (same node names,
 //! compatibles, interrupt wiring), so the kernel takes the same code paths as on the board.
 
+/// Kernel command line every Pi boot gets (before the user's): the dark theme as the
+/// desktop's default (`deftheme=`, below the saved preferences).
+pub const DEFAULT_CMDLINE: &str = "deftheme=dark";
 use std::path::{Path, PathBuf};
 
 use vibe_fdt::tree::{Tree, TreeNode, cells, reg};

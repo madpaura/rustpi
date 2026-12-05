@@ -232,6 +232,10 @@ fn records_and_rights() {
         check_eq!(k.read(bad).map(|_| ()), Err(Error::INVALID), "{:?}", bad);
         check_eq!(k.remove(bad), Err(Error::INVALID), "{:?}", bad);
     }
+    // The kernel's own records (the saved WiFi network): no program reaches them.
+    check_eq!(k.read("sys-wifi").map(|_| ()), Err(Error::ACCESS));
+    check_eq!(k.write("sys-wifi", b"x"), Err(Error::ACCESS));
+    check_eq!(k.remove("sys-wifi"), Err(Error::ACCESS));
     // Bad pointers are faults, not crashes.
     check_eq!(
         vibe_rt::sys::syscall(

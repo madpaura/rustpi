@@ -678,8 +678,9 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
     let o = parse(&rest)?;
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
-    // The board has wired Ethernet now (LAN9514); no command line needed by default.
-    let cmd = cmdline(&o, "");
+    // The board has wired Ethernet now (LAN9514); the Pi's desktop defaults to the dark theme
+    // (a default only: the user's choice in Settings, saved on /data, wins).
+    let cmd = cmdline(&o, rpi3::DEFAULT_CMDLINE);
     let out = Path::new(out);
     rpi3::write_sd(
         out,

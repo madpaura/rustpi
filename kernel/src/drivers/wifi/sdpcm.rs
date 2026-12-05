@@ -91,6 +91,11 @@ pub struct Bus {
     ioctl_id: u16,
     pending: VecDeque<Rx>,
     pub stats: Stats,
+    /// The last frame read stopped at the per-pass cap: frames are still waiting, whatever the
+    /// interrupt status says (the firmware announces them once).
+    more: bool,
+    /// The interrupt status seen last (diagnosis).
+    last_st: u32,
 }
 
 /// Counters for diagnosis (logged by the driver while traffic flows).
@@ -131,6 +136,8 @@ impl Bus {
             tx_max: 4,
             ioctl_id: 0,
             pending: VecDeque::new(),
+            more: false,
+            last_st: 0,
             stats: Stats::default(),
         }
     }
@@ -300,10 +307,14 @@ impl Bus {
             let _ = self.chip.read32(&self.h, SDIO_TOHOSTMAILBOXDATA)?;
             self.chip.write32(&self.h, SDIO_TOSBMAILBOX, SMB_INT_ACK)?;
         }
-        if st & (I_HMB_FRAME_IND | I_HMB_FC_CHANGE) == 0 {
+        if st != 0 {
+            self.last_st = st;
+        }
+        if st & (I_HMB_FRAME_IND | I_HMB_FC_CHANGE) == 0 && !self.more {
             return Ok(answers);
         }
         let mut frames = Vec::new();
+        self.more = true;
         for _ in 0..64 {
             let r = match self.read_frame() {
                 Ok(Some((cb, p))) if cb & 0x0f == CHAN_GLOM => {
@@ -318,12 +329,16 @@ impl Bus {
                     frames.push(f);
                     Ok(())
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    self.more = false;
+                    break;
+                }
                 Err(e) => Err(e),
             };
             if r.is_err() {
                 // Keep what was read; resynchronise the FIFO for the next one.
                 self.rxfail();
+                self.more = false;
                 break;
             }
         }
@@ -370,10 +385,15 @@ impl Bus {
         msg[BCDC_HEADER..].copy_from_slice(data);
         self.send(CHAN_CONTROL, &msg)?;
         let start = Instant::now();
+        let mut others: Vec<u16> = Vec::new();
         loop {
             for a in self.service()? {
                 if a.len() < BCDC_HEADER || (le32(&a, 8) >> 16) as u16 != id {
-                    continue; // a late answer to an ioctl that timed out
+                    // A late answer to an ioctl that timed out.
+                    if a.len() >= BCDC_HEADER && others.len() < 8 {
+                        others.push((le32(&a, 8) >> 16) as u16);
+                    }
+                    continue;
                 }
                 if le32(&a, 8) & BCDC_FLAG_ERROR != 0 {
                     return Err(BusError::Firmware(le32(&a, 12) as i32));
@@ -384,6 +404,16 @@ impl Bus {
                 return Ok(());
             }
             if start.elapsed() > IOCTL_TIMEOUT {
+                crate::warn!(
+                    "wifi: ioctl {} (id {}) unanswered in {} ms; other answers {:?}; last status {:#x}; tx {}/{}",
+                    cmd,
+                    id,
+                    IOCTL_TIMEOUT.as_millis(),
+                    others,
+                    self.last_st,
+                    self.tx_seq,
+                    self.tx_max
+                );
                 return Err(BusError::Timeout);
             }
             sched::sleep(Duration::from_millis(1));

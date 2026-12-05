@@ -158,6 +158,13 @@ fn thread(pa: usize, irq: Option<dtb::IrqSpec>) {
         warn!("wifi: cannot use the controller's interrupt: polling");
     }
     super::net::register(wlan);
+    // The saved network, once /data is mounted (in its own thread: this one drives the
+    // device).
+    let _ = sched::spawn("wifi-auto", || {
+        if let Some(w) = get() {
+            w.autoconnect();
+        }
+    });
     if crate::bootargs::has("wifiscan") {
         // Test aid: one scan at boot (firmware events, hence card interrupts, without a UI).
         let _ = sched::spawn("wifi-scan", || {

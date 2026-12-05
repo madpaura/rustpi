@@ -175,7 +175,9 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         }
         if SCREENCAST.load(std::sync::atomic::Ordering::Relaxed) {
             cmd.args(["--features", "compositor/screencast"]);
-            eprintln!("xtask: debug screencast server in the compositor (port 7070, no authentication)");
+            eprintln!(
+                "xtask: debug screencast server in the compositor (port 7070, no authentication)"
+            );
         }
         if release {
             cmd.arg("--release");

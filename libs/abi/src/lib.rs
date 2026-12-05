@@ -450,10 +450,14 @@ pub mod sys {
     ///   `netdev=wlan0` boot argument). Errors: `NOT_FOUND` (no such network), `ACCESS`
     ///   (rights, or authentication failed: wrong passphrase), `TIMED_OUT`, `UNSUPPORTED`
     ///   (a WPA3-only network), `INVALID`.
-    /// - `OP_LEAVE`: disconnects (and forgets the passphrase).
+    ///   Returns `wifi::JOINED_SAVED` when the network (with its passphrase) was saved in the
+    ///   kernel's part of the secret store (`/data`), to be joined again at every start; 0 when
+    ///   it could not be (no `/data` volume).
+    /// - `OP_LEAVE`: disconnects (the saved network stays: joined again at the next start).
+    /// - `OP_FORGET`: disconnects and deletes the saved network.
     /// - `OP_STATUS`: `buf` receives a `WifiStatus`. No rights needed.
     ///
-    /// `OP_JOIN`/`OP_LEAVE` need a resource with `MANAGE` or `NET_ADMIN`. Without a radio:
+    /// `OP_JOIN`/`OP_LEAVE`/`OP_FORGET` need a resource with `MANAGE` or `NET_ADMIN`. Without a radio:
     /// `NET_DOWN` (status: `STATE_ABSENT`).
     pub const WIFI: u64 = 155;
     /// First and last numbers of the network range (`NOSYS` for unassigned ones).
@@ -680,6 +684,10 @@ pub mod fs {
 
     /// A valid record name of the secret store: 1..=`limits::SECRET_NAME_MAX` bytes of
     /// `[a-z0-9_-]`.
+    /// Names starting with this are the kernel's own records (the saved WiFi network): the
+    /// `SECRET_*` syscalls refuse them (`ACCESS`), so no program can read them back.
+    pub const KERNEL_SECRET_PREFIX: &[u8] = b"sys-";
+
     pub fn valid_secret_name(name: &[u8]) -> bool {
         !name.is_empty()
             && name.len() <= super::limits::SECRET_NAME_MAX
@@ -1198,6 +1206,11 @@ pub mod wifi {
     pub const OP_JOIN: u32 = 2;
     pub const OP_LEAVE: u32 = 3;
     pub const OP_STATUS: u32 = 4;
+    pub const OP_FORGET: u32 = 5;
+    /// `OP_JOIN` result: the network was saved.
+    pub const JOINED_SAVED: u64 = 1;
+    /// `WifiStatus::flags`: a network is saved (`WifiStatus::saved_ssid`).
+    pub const STATUS_SAVED: u8 = 1 << 0;
 
     /// No WiFi hardware (or its firmware did not start).
     pub const STATE_ABSENT: u32 = 0;
@@ -1255,7 +1268,7 @@ pub struct WifiJoin {
     pub psk: [u8; wifi::PSK_MAX],
 }
 
-/// `OP_STATUS` answer (64 bytes).
+/// `OP_STATUS` answer (96 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WifiStatus {
@@ -1269,13 +1282,18 @@ pub struct WifiStatus {
     pub ssid_len: u32,
     pub ssid: [u8; wifi::SSID_MAX],
     pub mac: [u8; 6],
-    pub _pad: [u8; 6],
+    /// `wifi::STATUS_*`.
+    pub flags: u8,
+    pub saved_ssid_len: u8,
+    pub _pad: [u8; 4],
+    /// The saved network's name (`STATUS_SAVED`).
+    pub saved_ssid: [u8; wifi::SSID_MAX],
 }
 
 const _: () = assert!(
     core::mem::size_of::<WifiNetwork>() == 48
         && core::mem::size_of::<WifiJoin>() == 104
-        && core::mem::size_of::<WifiStatus>() == 64
+        && core::mem::size_of::<WifiStatus>() == 96
 );
 
 /// `NET_CONFIGURE` request (168 bytes).

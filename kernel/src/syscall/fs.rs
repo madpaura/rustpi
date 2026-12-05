@@ -11,8 +11,10 @@ use vibe_abi::{Stat, StatFs, fs as vfs, limits, rights, sys};
 use super::SysResult;
 use crate::fs::{self, File, ops, secrets};
 use crate::object::{Error, KResult, Resource};
-use crate::proc::usercopy::{Pod, check_range, copy_from_user, copy_to_user, copy_vec_from_user, write_user};
 use crate::proc;
+use crate::proc::usercopy::{
+    Pod, check_range, copy_from_user, copy_to_user, copy_vec_from_user, write_user,
+};
 
 // SAFETY: repr(C) structs of integers and byte arrays without padding (sizes asserted in
 // vibe-abi), so every byte is initialised and any bit pattern is valid.
@@ -131,7 +133,10 @@ fn write_at(h: u64, buf: u64, len: u64, off: u64) -> SysResult {
     let (buf, len) = (buf as usize, len as usize);
     check_range(buf, len)?;
     let f = file(h, rights::WRITE)?;
-    if off.checked_add(len as u64).is_none_or(|e| e > i64::MAX as u64) {
+    if off
+        .checked_add(len as u64)
+        .is_none_or(|e| e > i64::MAX as u64)
+    {
         return Err(Error::OUT_OF_RANGE);
     }
     let mut tmp = vec![0u8; len.min(IO_CHUNK)];
@@ -168,6 +173,9 @@ fn secret_target(
     let v = copy_vec_from_user(name as usize, len, limits::SECRET_NAME_MAX)?;
     if !vfs::valid_secret_name(&v) {
         return Err(Error::INVALID);
+    }
+    if v.starts_with(vfs::KERNEL_SECRET_PREFIX) {
+        return Err(Error::ACCESS); // the kernel's own records
     }
     let name = String::from_utf8(v).map_err(|_| Error::INVALID)?;
     let vol = fs::secret_volume().ok_or(Error::NOT_FOUND)?;

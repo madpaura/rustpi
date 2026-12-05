@@ -28,8 +28,10 @@ pub fn status() -> Result<WifiStatus> {
 }
 
 /// Joins `ssid` with passphrase `psk` (empty: an open network); blocks until connected or
-/// failed. The request buffer holding the passphrase is erased afterwards.
-pub fn join(res: &Handle, ssid: &[u8], psk: &[u8]) -> Result<()> {
+/// failed. The request buffer holding the passphrase is erased afterwards. `Ok(true)`: the
+/// network was saved (joined again at every start); `Ok(false)`: connected, not saved (no
+/// `/data`).
+pub fn join(res: &Handle, ssid: &[u8], psk: &[u8]) -> Result<bool> {
     if ssid.is_empty() || ssid.len() > wifi::SSID_MAX || psk.len() > wifi::PSK_MAX {
         return Err(Error::INVALID);
     }
@@ -51,11 +53,17 @@ pub fn join(res: &Handle, ssid: &[u8], psk: &[u8]) -> Result<()> {
         // SAFETY: a valid, aligned byte of `j`; volatile so the erasure is not optimised away.
         unsafe { core::ptr::write_volatile(b, 0) };
     }
-    r.map(|_| ())
+    r.map(|v| v & wifi::JOINED_SAVED != 0)
 }
 
+/// Disconnects; the saved network stays (joined again at the next start).
 pub fn leave(res: &Handle) -> Result<()> {
     sys::wifi(res.raw(), wifi::OP_LEAVE, core::ptr::null_mut(), 0).map(|_| ())
+}
+
+/// Disconnects and deletes the saved network.
+pub fn forget(res: &Handle) -> Result<()> {
+    sys::wifi(res.raw(), wifi::OP_FORGET, core::ptr::null_mut(), 0).map(|_| ())
 }
 
 /// Rights of the launcher's `network` capability: a resource reduced to network

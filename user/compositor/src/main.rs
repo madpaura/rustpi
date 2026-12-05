@@ -386,8 +386,10 @@ impl Compositor {
             let local = vibe_rt::time::wall_clock_ns()
                 .ok()
                 .map(|ns| (ns / 1_000_000) as i64 + self.eng.timezone() as i64 * 60_000);
+            // No wall clock yet (NTP still on its way, e.g. while WiFi joins): look again soon.
+            let again = if local.is_some() { 60_000 } else { 2_000 };
             self.eng.set_wall_clock(now, local);
-            self.next_clock_sync = now + 60_000;
+            self.next_clock_sync = now + again;
         }
         if now >= self.next_status && self.eng.panel_visible() {
             if let Some(mut s) = self.sampler.sample() {
@@ -518,8 +520,7 @@ impl Compositor {
         // Last, so the clients' indices stay 4.. .
         #[cfg(feature = "screencast")]
         if let Some(c) = &self.cast {
-            self.items
-                .push(wait_item(c.channel(), screencast::SIGNALS));
+            self.items.push(wait_item(c.channel(), screencast::SIGNALS));
         }
         wait_many(&mut self.items, None)
     }
@@ -528,7 +529,10 @@ impl Compositor {
     fn dispatch(&mut self) {
         #[cfg(feature = "screencast")]
         if let Some(c) = &mut self.cast
-            && self.items.last().is_some_and(|i| i.observed & screencast::SIGNALS != 0)
+            && self
+                .items
+                .last()
+                .is_some_and(|i| i.observed & screencast::SIGNALS != 0)
             && self.items.len() == 5 + self.clients.len()
         {
             let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());

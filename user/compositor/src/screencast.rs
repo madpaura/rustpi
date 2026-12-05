@@ -40,6 +40,9 @@ struct Screen {
     any: bool,
     /// A viewer is connected: the compositor copies.
     active: bool,
+    /// Full copies made so far: a new viewer waits for the next one before its first frame
+    /// (damage presented before the compositor saw the poke is only part of the screen).
+    full_seq: u64,
 }
 
 impl Screen {
@@ -88,6 +91,7 @@ impl Cast {
                 dirty: Vec::new(),
                 any: false,
                 active: false,
+                full_seq: 0,
             }),
             Condvar::new(),
         ));
@@ -169,6 +173,9 @@ impl Cast {
             }
             s.mark(x, y, rw, rh);
         }
+        if full {
+            s.full_seq += 1;
+        }
         cv.notify_one();
     }
 }
@@ -187,9 +194,16 @@ fn serve(listener: TcpListener, shared: Shared, poke: Channel) {
         {
             let mut s = shared.0.lock();
             s.active = true;
+            s.any = false;
+            s.dirty.iter_mut().for_each(|d| *d = false);
         }
+        let want = shared.0.lock().full_seq + 1;
         let _ = poke.write(&[1], &mut Vec::new());
-        let r = stream_to(&mut stream, &shared, fps, once);
+        let r = if wait_full(&shared, want) {
+            stream_to(&mut stream, &shared, fps, once)
+        } else {
+            Err(vibe_rt::Error::TIMED_OUT)
+        };
         shared.0.lock().active = false;
         println!("compositor: screencast viewer left ({:?})", r.err());
     }
@@ -217,6 +231,20 @@ fn request(stream: &mut TcpStream) -> Option<(u32, bool)> {
     let head = b"HTTP/1.0 200 OK\r\nContent-Type: application/x-vibeos-screencast\r\n\r\nVSC1";
     stream.write_all(head).ok()?;
     Some((fps, once))
+}
+
+/// Waits (2 s at most) for the compositor's full copy number `want`.
+fn wait_full(shared: &Shared, want: u64) -> bool {
+    let (lock, cv) = &**shared;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut s = lock.lock();
+    while s.full_seq < want {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        s = cv.wait_deadline(s, Some(deadline)).0;
+    }
+    true
 }
 
 fn stream_to(stream: &mut TcpStream, shared: &Shared, fps: u32, once: bool) -> vibe_rt::Result<()> {

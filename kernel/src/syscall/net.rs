@@ -653,13 +653,18 @@ fn wifi(res: u64, op: u64, buf: u64, len: u64) -> SysResult {
             let r = if sl == 0 || sl > w::SSID_MAX || pl > w::PSK_MAX {
                 Err(Error::INVALID)
             } else {
-                dev.join(&j.ssid[..sl], &j.psk[..pl])
+                dev.join_and_save(&j.ssid[..sl], &j.psk[..pl])
             };
             for b in j.psk.iter_mut() {
                 // SAFETY: a valid byte of `j`; volatile so the erasure stays.
                 unsafe { core::ptr::write_volatile(b, 0) };
             }
-            r.map(|()| 0)
+            r.map(|saved| if saved { w::JOINED_SAVED } else { 0 })
+        }
+        w::OP_FORGET => {
+            require_net_admin(hv(res)?)?;
+            dev.ok_or(Error::NET_DOWN)?.forget();
+            Ok(0)
         }
         w::OP_LEAVE => {
             require_net_admin(hv(res)?)?;

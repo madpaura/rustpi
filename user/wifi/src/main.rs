@@ -3,12 +3,13 @@
 //! `wifi` alone is interactive (the launcher's "WiFi" entry): it scans, lists the networks and
 //! joins the one picked, asking for its password with typing hidden. Commands: `wifi status`,
 //! `wifi scan`, `wifi join NAME` (asks for the password; `--open` for a network without one),
-//! `wifi leave`.
+//! `wifi leave` (the saved network stays), `wifi forget` (and deletes it).
 //!
 //! Joining and leaving need the launcher's `network` capability (a resource reduced to
 //! `NET_ADMIN`, which the terminal moves into the program it starts); a shell's programs do not
 //! have it. The password goes to the kernel (and the WiFi chip's firmware, which runs the
-//! WPA2 handshake) and is erased here once sent; it is not stored.
+//! WPA2 handshake) and is erased here once sent. The kernel saves the joined network in its own
+//! part of the secret store (`/data`; no program can read it back) and joins it at every start.
 
 #![no_std]
 #![no_main]
@@ -248,8 +249,16 @@ impl App {
         let r = wifi::join(&res, ssid, &psk);
         erase(&mut psk);
         match r {
-            Ok(()) => {
-                let _ = writeln!(self.io.out, " connected.");
+            Ok(saved) => {
+                let _ = writeln!(
+                    self.io.out,
+                    " connected{}",
+                    if saved {
+                        " (saved: joined again at every start)."
+                    } else {
+                        " (not saved: no /data disk)."
+                    }
+                );
                 self.wait_address();
                 0
             }
@@ -366,6 +375,17 @@ fn main() -> i32 {
         }
         ["join", name] => app.join(name.as_bytes(), false),
         ["join", "--open", name] | ["join", name, "--open"] => app.join(name.as_bytes(), true),
+        ["forget"] => match app.res.as_ref().map(wifi::forget) {
+            Some(Ok(())) => 0,
+            Some(Err(e)) => {
+                let _ = writeln!(app.io.err(), "wifi: {}", wifi::error_text(e));
+                1
+            }
+            None => {
+                let _ = writeln!(app.io.err(), "wifi: not permitted here");
+                1
+            }
+        },
         ["leave"] => match app.res.as_ref().map(wifi::leave) {
             Some(Ok(())) => 0,
             Some(Err(e)) => {
@@ -380,7 +400,7 @@ fn main() -> i32 {
         ["--help"] | ["-h"] => {
             let _ = writeln!(
                 app.io.out,
-                "usage: wifi [status | scan | join NAME [--open] | leave]\n\
+                "usage: wifi [status | scan | join NAME [--open] | leave | forget]\n\
                  without arguments: pick a network from a list"
             );
             0
@@ -388,7 +408,7 @@ fn main() -> i32 {
         _ => {
             let _ = writeln!(
                 app.io.err(),
-                "usage: wifi [status | scan | join NAME [--open] | leave]"
+                "usage: wifi [status | scan | join NAME [--open] | leave | forget]"
             );
             2
         }
