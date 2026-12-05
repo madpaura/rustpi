@@ -483,7 +483,7 @@ impl WifiCard {
         }
         let name = ssid_text(&st.ssid[..st.ssid_len as usize]);
         let iface = vibe_rt::net::interface().ok();
-        let on_wifi = iface.as_ref().is_some_and(|i| i.mac == st.mac);
+        let on_wifi = iface.as_ref().is_some_and(|i| i.wireless);
         let (title, detail) = match st.state {
             w::STATE_CONNECTED => {
                 let mut d = format!(
@@ -492,7 +492,7 @@ impl WifiCard {
                     signal_text(st.rssi).to_ascii_lowercase()
                 );
                 if !on_wifi {
-                    d.push_str(" \u{b7} not in use: the wired connection has the network");
+                    d.push_str(" \u{b7} not in use: the wired connection carries the network");
                 }
                 (format!("Connected to \u{201c}{name}\u{201d}"), d)
             }
@@ -558,7 +558,7 @@ impl WifiCard {
             if self.resource.is_none() {
                 "Connecting needs permission: open Settings from the launcher."
             } else {
-                "The wired connection is used whenever its cable is plugged in; WiFi otherwise."
+                "\u{201c}Connect with\u{201d} above chooses between WiFi and the cable."
             },
         );
         self.controls(ui);

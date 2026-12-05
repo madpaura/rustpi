@@ -282,15 +282,16 @@ pub fn device_added(d: &'static dyn NetDevice) {
     let Some(net) = NET.get() else {
         return; // `init` has not run: it takes the first device itself
     };
-    if net.disabled || !crate::drivers::net::allowed(d) {
+    if net.disabled {
         return;
     }
     {
         let mut cur = net.dev.lock();
-        if cur.is_some() {
-            // Not the first device: the worker decides whether it takes over (link).
+        if cur.is_some() || !crate::drivers::net::allowed(d) {
+            // Not the first device (or not the preferred kind): whether it takes over is the
+            // selection's call; the watches learn that there is now a choice.
             drop(cur);
-            kick();
+            preference_changed();
             return;
         }
         *cur = Some(d);
@@ -309,6 +310,18 @@ pub fn device_added(d: &'static dyn NetDevice) {
         how
     );
     net.changed();
+    kick();
+}
+
+/// The wired/WiFi preference changed (`CONFIG_PREFER`): move the interface now if needed and
+/// tell the net watches.
+pub fn preference_changed() {
+    let Some(net) = NET.get() else { return };
+    let mut g = net.inner.lock();
+    let now = time::now_ns();
+    net.select(&mut g.stack, now);
+    net.changed();
+    drop(g);
     kick();
 }
 
@@ -437,27 +450,37 @@ impl Net {
         *self.dev.lock()
     }
 
-    /// Moves the interface to the preferred device (`drivers::net::preferred`: the first
-    /// registered one with a link) when that is not the current one. Stack lock held.
+    /// Moves the interface to the preferred device (`drivers::net::preferred`: an allowed one
+    /// with a link, wired first) when that is not the current one; to any allowed device when
+    /// the current one is no longer allowed (the preference changed). Stack lock held.
     fn select(&self, stack: &mut Stack, now: u64) {
         let Some(cur) = self.device() else { return };
         if self.disabled {
             return;
         }
-        let Some(best) = crate::drivers::net::preferred() else {
-            return;
+        let allowed = crate::drivers::net::allowed(cur);
+        let best = match crate::drivers::net::preferred() {
+            Some(b) => b,
+            None if !allowed => match crate::drivers::net::first() {
+                Some(b) => b,
+                None => return,
+            },
+            None => return,
         };
         if core::ptr::addr_eq(cur, best) {
             return;
         }
+        // Automatic keeps a working WiFi connection only until the cable has a link: wired
+        // devices come first in `preferred`.
         stack.replace_interface(vibe_net::MacAddr(best.mac()), best.mtu());
         *self.dev.lock() = Some(best);
         stack.set_link(best.link_up(), now);
         let how = configure_address(stack, now);
         info!(
-            "net: {} has no link, {} has: switched to it, configured by {}",
+            "net: {} -> {} ({}), configured by {}",
             cur.name(),
             best.name(),
+            if !allowed { "preference" } else { "link" },
             how
         );
         self.changed();

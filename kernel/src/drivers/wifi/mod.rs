@@ -49,12 +49,13 @@ pub fn init() {
     if !bcm2835_mbox::available() {
         return;
     }
-    if sched::spawn("wifi", move || thread(pa as usize)).is_err() {
+    let irq = dtb::irq_spec(fdt, &node, 0);
+    if sched::spawn("wifi", move || thread(pa as usize, irq)).is_err() {
         warn!("wifi: cannot start the wifi thread");
     }
 }
 
-fn thread(pa: usize) {
+fn thread(pa: usize, irq: Option<dtb::IrqSpec>) {
     let Ok(regs) = mm::ioremap(pa, 0x100) else {
         warn!("wifi: cannot map {:#x}", pa);
         return;
@@ -142,12 +143,35 @@ fn thread(pa: usize) {
             return;
         }
     };
-    let Ok(wlan) = WLAN.set(Wlan::new(bus, mac)) else {
+    // The chip's interrupt: functions 1 and 2 and the master enable (CCCR), then the
+    // controller's line.
+    let irq = irq.filter(|_| bus.h.cmd52_write(0, CCCR_INT_ENABLE, 0x07).is_ok());
+    let Ok(wlan) = WLAN.set(Wlan::new(bus, mac, irq.is_some())) else {
         return; // only this thread sets it
     };
+    let irq_ok = irq.is_some_and(|spec| {
+        crate::irq::register_spec(spec, on_irq, wlan as *const Wlan as usize).is_ok()
+    });
+    if irq_ok {
+        wlan.irq_installed();
+    } else if irq.is_some() {
+        warn!("wifi: cannot use the controller's interrupt: polling");
+    }
     super::net::register(wlan);
-    info!("wifi: wlan0 ready");
+    info!(
+        "wifi: wlan0 ready ({})",
+        if irq_ok { "interrupt driven" } else { "polled" }
+    );
     wlan.run();
+}
+
+/// CCCR interrupt enable: bit 0 master, bit n function n.
+const CCCR_INT_ENABLE: u32 = 0x04;
+
+fn on_irq(_intid: u32, ctx: usize) {
+    // SAFETY: `ctx` is the `&'static Wlan` registered with this handler.
+    let w = unsafe { &*(ctx as *const Wlan) };
+    w.on_irq();
 }
 
 static WLAN: crate::sync::Once<Wlan> = crate::sync::Once::new();
@@ -197,6 +221,10 @@ fn configure(bus: &mut sdpcm::Bus) -> Result<[u8; 6], sdpcm::BusError> {
     ]);
     bus.set_var("event_msgs", &mask)?;
     bus.set_u32(WLC_UP, 0)?;
+    // No power saving: the default lets the radio doze between beacons (~100 ms), and every
+    // exchange waits for its next wake-up (a download crawls at a few hundred bytes/s). The
+    // Pi runs on mains power.
+    bus.set_u32(WLC_SET_PM, 0)?;
     Ok(mac)
 }
 

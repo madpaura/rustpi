@@ -515,6 +515,13 @@ pub fn info() -> NetInfo {
     if i.present && i.link_up {
         ni.flags |= nabi::FLAG_LINK_UP;
     }
+    if n.device().is_some_and(|d| d.wireless()) {
+        ni.flags |= nabi::FLAG_WIRELESS;
+    }
+    if crate::drivers::net::has_choice() {
+        ni.flags |= nabi::FLAG_CHOICE;
+    }
+    ni.flags |= crate::drivers::net::prefer() << nabi::PREFER_SHIFT;
     if let Some((a, p)) = i.addr {
         ni.flags |= nabi::FLAG_CONFIGURED;
         ni.addr = SockAddr::v4(a.0, 0);
@@ -670,6 +677,15 @@ fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {
     }
     let c: NetConfig = read_user(cfg as usize)?;
     let n = net::get().ok_or(Error::NET_DOWN)?;
+    if c.op == nabi::CONFIG_PREFER {
+        // Also before any device: init applies the saved choice early in the boot.
+        if c.prefix > nabi::PREFER_WIFI {
+            return Err(Error::INVALID);
+        }
+        crate::drivers::net::set_prefer(c.prefix);
+        net::preference_changed();
+        return Ok(0);
+    }
     if n.device().is_none() {
         return Err(Error::NET_DOWN);
     }

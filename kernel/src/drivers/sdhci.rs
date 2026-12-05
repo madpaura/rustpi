@@ -50,6 +50,8 @@ const INT_CMD_DONE: u32 = 1 << 0;
 const INT_DATA_DONE: u32 = 1 << 1;
 const INT_WRITE_RDY: u32 = 1 << 4;
 const INT_READ_RDY: u32 = 1 << 5;
+/// The card's own interrupt (SDIO: DAT1 low). Level: follows the card, not cleared by writing.
+const INT_CARD: u32 = 1 << 8;
 const INT_ERROR: u32 = 1 << 15;
 const INT_CMD_TIMEOUT: u32 = 1 << 16;
 const INT_ALL: u32 = 0xffff_ffff;
@@ -146,6 +148,16 @@ impl Sdhci {
     fn wr(&self, off: usize, v: u32) {
         self.regs.write32(off, v);
         pause(self.gap);
+    }
+
+    /// The registers, for an interrupt handler ([`mask_card_irq`]).
+    pub fn regs(&self) -> MmioRegion {
+        self.regs
+    }
+
+    /// Lets the card's interrupt reach the interrupt line (or not).
+    pub fn set_card_irq(&self, on: bool) {
+        self.wr(IRPT_EN, if on { INT_CARD } else { 0 });
     }
 
     pub fn version(&self) -> u32 {
@@ -380,4 +392,10 @@ impl Sdhci {
         }
         Ok(())
     }
+}
+
+/// From the interrupt handler: stops the card's interrupt reaching the line until the driver
+/// has serviced the card and calls [`Sdhci::set_card_irq`] again (the line is level).
+pub fn mask_card_irq(regs: &MmioRegion) {
+    regs.write32(IRPT_EN, 0);
 }

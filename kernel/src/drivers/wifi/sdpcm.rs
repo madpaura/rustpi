@@ -47,6 +47,7 @@ pub const WLC_UP: u32 = 2;
 pub const WLC_SET_INFRA: u32 = 20;
 pub const WLC_SET_AUTH: u32 = 22;
 pub const WLC_SET_SSID: u32 = 26;
+pub const WLC_SET_PM: u32 = 86;
 pub const WLC_DISASSOC: u32 = 52;
 pub const WLC_GET_VAR: u32 = 262;
 pub const WLC_SET_VAR: u32 = 263;

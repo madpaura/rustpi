@@ -33,6 +33,10 @@ pub trait NetDevice: Send + Sync {
     fn tx_flush(&self);
     /// Frames dropped by the driver itself (ring overflow, oversized).
     fn rx_dropped(&self) -> u64;
+    /// A WiFi device (for the wired/WiFi preference).
+    fn wireless(&self) -> bool {
+        false
+    }
 }
 
 static DEVICES: SpinLock<Vec<&'static dyn NetDevice>> = SpinLock::new(Vec::new());
@@ -43,10 +47,39 @@ pub fn register(dev: &'static dyn NetDevice) {
     crate::net::device_added(dev);
 }
 
-/// Whether `d` may be the interface: any device, unless the `netdev=NAME` boot argument names
-/// one (then only that one: e.g. WiFi while an Ethernet cable is plugged in).
+use vibe_abi::net as nabi;
+
+/// `nabi::PREFER_*`; `u8::MAX` until first read (then from the `netdev=` boot argument).
+static PREFER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// Which device carries the network (`nabi::PREFER_*`). The boot argument `netdev=` sets the
+/// starting value: `wlan0` or `wifi` WiFi, `eth0` or `wired` wired; `CONFIG_PREFER` changes it.
+pub fn prefer() -> u32 {
+    use core::sync::atomic::Ordering;
+    let p = PREFER.load(Ordering::Acquire);
+    if p != u8::MAX {
+        return p as u32;
+    }
+    let v = match crate::bootargs::value("netdev") {
+        Some("wlan0" | "wifi") => nabi::PREFER_WIFI,
+        Some("eth0" | "wired") => nabi::PREFER_WIRED,
+        _ => nabi::PREFER_AUTO,
+    };
+    let _ = PREFER.compare_exchange(u8::MAX, v as u8, Ordering::AcqRel, Ordering::Acquire);
+    PREFER.load(Ordering::Acquire) as u32
+}
+
+pub fn set_prefer(p: u32) {
+    PREFER.store(p as u8, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether `d` may be the interface under the preference.
 pub fn allowed(d: &dyn NetDevice) -> bool {
-    crate::bootargs::value("netdev").is_none_or(|n| n == d.name())
+    match prefer() {
+        nabi::PREFER_WIRED => !d.wireless(),
+        nabi::PREFER_WIFI => d.wireless(),
+        _ => true,
+    }
 }
 
 /// The first network device allowed, if any.
@@ -54,14 +87,22 @@ pub fn first() -> Option<&'static dyn NetDevice> {
     DEVICES.lock().iter().copied().find(|d| allowed(*d))
 }
 
-/// The device the interface should be on: the first registered (allowed) one with a link;
-/// `None` when no device has a link (the current one stays).
+/// The device the interface should be on: the first allowed one with a link, wired before
+/// WiFi; `None` when no allowed device has a link.
 pub fn preferred() -> Option<&'static dyn NetDevice> {
-    DEVICES
-        .lock()
-        .iter()
-        .copied()
-        .find(|d| allowed(*d) && d.link_up())
+    let devs = DEVICES.lock();
+    let up = |wireless: bool| {
+        devs.iter()
+            .copied()
+            .find(|d| d.wireless() == wireless && allowed(*d) && d.link_up())
+    };
+    up(false).or_else(|| up(true))
+}
+
+/// The machine has wired and wireless devices (the preference means something).
+pub fn has_choice() -> bool {
+    let devs = DEVICES.lock();
+    devs.iter().any(|d| d.wireless()) && devs.iter().any(|d| !d.wireless())
 }
 
 /// Called by drivers (IRQ context) when there is work for the network thread.

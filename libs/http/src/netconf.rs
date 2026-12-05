@@ -8,7 +8,11 @@
 //! | `address` | `A.B.C.D/PREFIX` (required for `static`) |
 //! | `gateway` | `A.B.C.D` (optional) |
 //! | `dns` | up to three `A.B.C.D`, separated by commas (optional) |
+//! | `interface` | `auto`, `wired` or `wifi`: which device carries the network (optional) |
 //!
+//! `interface` is read on its own ([`parse_prefer`]): it applies whatever the address
+//! configuration, and a value this version does not know means `auto` rather than rejecting the
+//! file.
 //! Unlike the desktop preferences, which fall back key by key, this file is all or nothing: a
 //! half-understood network configuration is worse than none, so any problem (not UTF-8,
 //! larger than [`MAX_FILE`], a line without `=`, a bad value, a static mode without an
@@ -311,4 +315,74 @@ pub fn to_text(c: &NetConf) -> String {
         }
     }
     s
+}
+
+/// Which device carries the network (`interface = ...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Prefer {
+    /// Wired when its cable has a link, else WiFi.
+    #[default]
+    Auto,
+    Wired,
+    Wifi,
+}
+
+impl Prefer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Prefer::Auto => "auto",
+            Prefer::Wired => "wired",
+            Prefer::Wifi => "wifi",
+        }
+    }
+}
+
+/// The `interface` value of a file (`Auto` when absent, unknown or the file is unreadable).
+pub fn parse_prefer(bytes: &[u8]) -> Prefer {
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return Prefer::Auto;
+    };
+    let mut p = Prefer::Auto;
+    for line in text.lines() {
+        let t = trim(line);
+        if t.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        if trim(k) != "interface" {
+            continue;
+        }
+        let v = trim(v);
+        let v = trim(v.split(" #").next().unwrap_or(v));
+        p = match v {
+            "wired" => Prefer::Wired,
+            "wifi" => Prefer::Wifi,
+            _ => Prefer::Auto,
+        };
+    }
+    p
+}
+
+/// `text` (a whole file) with its `interface` line set to `p`: other lines kept, earlier
+/// `interface` lines dropped, `auto` written as no line at all.
+pub fn with_prefer(text: &str, p: Prefer) -> String {
+    let mut out = String::with_capacity(text.len() + 24);
+    for line in text.lines() {
+        let t = trim(line);
+        let is_iface = !t.starts_with('#')
+            && t.split_once('=')
+                .is_some_and(|(k, _)| trim(k) == "interface");
+        if !is_iface {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if p != Prefer::Auto {
+        out.push_str("interface = ");
+        out.push_str(p.name());
+        out.push('\n');
+    }
+    out
 }

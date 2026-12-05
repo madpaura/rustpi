@@ -35,6 +35,8 @@ pub enum NetMsg {
     Apply,
     Glyph(CanvasEvent),
     Wifi(crate::wifi::WifiMsg),
+    /// Automatic / Wired / WiFi.
+    Prefer(usize),
 }
 
 const FIELDS: usize = 4;
@@ -65,7 +67,16 @@ pub struct NetIds {
     apply: WidgetId,
     note: WidgetId,
     wifi: crate::wifi::WifiIds,
+    prefer_row: WidgetId,
+    prefer: WidgetId,
+    prefer_hint: WidgetId,
 }
+
+const PREFER_HINTS: [&str; 3] = [
+    "The wired connection whenever its cable is plugged in, WiFi otherwise.",
+    "Only the wired connection, even when WiFi is connected.",
+    "Only WiFi, even when a cable is plugged in.",
+];
 
 const DETAIL_ROWS: [&str; 4] = ["IP address", "Gateway", "DNS servers", "MAC address"];
 
@@ -137,6 +148,21 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut NetIds) -> WidgetId {
                         });
                         b.label("").dim().bind(&mut ids.method);
                     });
+                // Machines with wired and WiFi devices only.
+                ids.prefer_row = b.column().spacing(6).visible(false).children(|b| {
+                    b.row()
+                        .spacing(16)
+                        .align_items(Align::Center)
+                        .children(|b| {
+                            b.label("Connect with").dim().width(120);
+                            b.segmented(&["Automatic", "Wired", "WiFi"], 0)
+                                .on_select(|i| Msg::Net(NetMsg::Prefer(i)))
+                                .bind(&mut ids.prefer);
+                        });
+                    b.row().insets(Insets::new(136, 0, 0, 0)).children(|b| {
+                        b.caption("").wrap().fill().bind(&mut ids.prefer_hint);
+                    });
+                });
                 ids.details = b.column().spacing(0).children(|b| {
                     b.separator();
                     for (k, name) in DETAIL_ROWS.iter().enumerate() {
@@ -215,8 +241,6 @@ pub struct NetPage {
     /// The last status logged (one line per change, for automated checks).
     logged: String,
     wifi: crate::wifi::WifiCard,
-    /// The radio's MAC (the interface is WiFi when it has this one).
-    wifi_mac: Option<[u8; 6]>,
 }
 
 fn ip(a: Ipv4Addr) -> String {
@@ -250,10 +274,6 @@ impl NetPage {
             .as_ref()
             .and_then(|r| r.duplicate(vibe_rt::wifi::ADMIN_RIGHTS).ok());
         let wifi = crate::wifi::WifiCard::new(core::mem::take(&mut ids.wifi), cx, wifi_res);
-        let wifi_mac = vibe_rt::wifi::status()
-            .ok()
-            .filter(|s| s.state != vibe_rt::abi::wifi::STATE_ABSENT)
-            .map(|s| s.mac);
         NetPage {
             ids,
             cx: cx.clone(),
@@ -265,7 +285,6 @@ impl NetPage {
             tick: None,
             logged: String::new(),
             wifi,
-            wifi_mac,
         }
     }
 
@@ -282,6 +301,7 @@ impl NetPage {
                 self.wifi.refresh(ui);
             }
             NetMsg::Wifi(m) => self.wifi.update(ui, m),
+            NetMsg::Prefer(k) => self.set_prefer(ui, k),
             NetMsg::Tick => {
                 if let Ok(i) = net::interface() {
                     self.traffic(ui, &i);
@@ -365,8 +385,7 @@ impl NetPage {
         };
         let Ok(i) = i else { return };
         let ids = &self.ids;
-        let on_wifi = self.wifi_mac == Some(i.mac);
-        let (title, caption) = status_text(&i, on_wifi);
+        let (title, caption) = status_text(&i, i.wireless);
         ui.set_text(ids.title, title);
         ui.set_text(ids.caption, &caption);
         ui.set_text(
@@ -378,6 +397,15 @@ impl NetPage {
                 (true, false) => "",
             },
         );
+        let k = match i.prefer {
+            conf::Prefer::Auto => 0,
+            conf::Prefer::Wired => 1,
+            conf::Prefer::Wifi => 2,
+        };
+        ui.set_visible(ids.prefer_row, i.choice);
+        ui.set_selected(ids.prefer, Some(k));
+        ui.set_text(ids.prefer_hint, PREFER_HINTS[k]);
+        ui.set_enabled(ids.prefer, self.resource.is_some());
         // Nothing to configure without an adapter: the status card says why.
         ui.set_visible(ids.details, i.present && !i.disabled);
         ui.set_visible(ids.config, i.present && !i.disabled);
@@ -418,6 +446,30 @@ impl NetPage {
         let shown = self.shown;
         self.set_shown(ui, shown);
         self.draw_glyph(ui);
+    }
+
+    /// Automatic / Wired / WiFi: applied at once, saved for the next start.
+    fn set_prefer(&mut self, ui: &mut Ui<Msg>, k: usize) {
+        let p = [conf::Prefer::Auto, conf::Prefer::Wired, conf::Prefer::Wifi][k.min(2)];
+        ui.set_text(self.ids.prefer_hint, PREFER_HINTS[k.min(2)]);
+        let Some(res) = &self.resource else { return };
+        match net::set_prefer(res, p) {
+            Ok(()) => {
+                let saved = net::save_prefer(p);
+                println!(
+                    "settings: network interface {} ({})",
+                    p.name(),
+                    if saved.is_ok() { "saved" } else { "not saved" }
+                );
+            }
+            Err(e) => {
+                println!("settings: network interface {} failed: {:?}", p.name(), e);
+                ui.set_text(
+                    self.ids.prefer_hint,
+                    &format!("Could not change it: {}.", net::error_text(e)),
+                );
+            }
+        }
     }
 
     fn note(&self) -> &'static str {

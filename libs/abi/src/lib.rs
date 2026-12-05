@@ -424,7 +424,8 @@ pub mod sys {
     /// with `MANAGE` (the root resource) or `NET_ADMIN` (the reduced handle the launcher gives
     /// apps flagged `network` in `apps.conf`). `cfg.op`: `net::CONFIG_DHCP` (start DHCP),
     /// `CONFIG_STATIC` (address/prefix, gateway, DNS from `cfg`; stops DHCP),
-    /// `CONFIG_LINK_DOWN` / `CONFIG_LINK_UP` (administratively). Errors: `ACCESS`,
+    /// `CONFIG_LINK_DOWN` / `CONFIG_LINK_UP` (administratively), `CONFIG_PREFER` (wired,
+    /// WiFi or automatic: `cfg.prefix` = `net::PREFER_*`). Errors: `ACCESS`,
     /// `NET_DOWN` (no interface), `INVALID`.
     pub const NET_CONFIGURE: u64 = 152;
     /// `net_sockets(out: *mut NetSocket, cap) -> total`. Every socket the stack holds —
@@ -1019,6 +1020,18 @@ pub mod net {
     pub const FLAG_CONFIGURED: u32 = 1 << 3;
     /// Networking disabled on the command line (`net=off`).
     pub const FLAG_DISABLED: u32 = 1 << 4;
+    /// The interface in use is wireless (WiFi).
+    pub const FLAG_WIRELESS: u32 = 1 << 5;
+    /// The machine has both wired and wireless devices: `PREFER_*` chooses between them.
+    pub const FLAG_CHOICE: u32 = 1 << 6;
+    /// `NetInfo::flags & PREFER_MASK`, `>> PREFER_SHIFT`: which device carries the network
+    /// (`CONFIG_PREFER`).
+    pub const PREFER_SHIFT: u32 = 8;
+    pub const PREFER_MASK: u32 = 3 << PREFER_SHIFT;
+    /// Wired when its cable has a link, else WiFi.
+    pub const PREFER_AUTO: u32 = 0;
+    pub const PREFER_WIRED: u32 = 1;
+    pub const PREFER_WIFI: u32 = 2;
     /// `NetInfo::dhcp_state`.
     pub const DHCP_OFF: u32 = 0;
     pub const DHCP_SELECTING: u32 = 1;
@@ -1032,6 +1045,8 @@ pub mod net {
     pub const CONFIG_STATIC: u32 = 2;
     pub const CONFIG_LINK_DOWN: u32 = 3;
     pub const CONFIG_LINK_UP: u32 = 4;
+    /// `NetConfig::prefix` = `PREFER_*`: which device carries the network.
+    pub const CONFIG_PREFER: u32 = 5;
     /// `NetSocket::flags`: no handle refers to it any more (closing in the background).
     pub const SOCK_ORPHAN: u32 = 1 << 0;
     /// `NetSocket::flags`: established by a listener, not accepted yet.

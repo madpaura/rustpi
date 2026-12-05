@@ -277,7 +277,7 @@ impl App {
         }
         let _ = writeln!(
             self.io.out,
-            " none yet (the wired interface may still be in use: unplug its cable)"
+            " none yet (the wired connection may be in use: Settings, Network, Connect with)"
         );
     }
 

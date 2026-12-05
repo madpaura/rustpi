@@ -160,3 +160,35 @@ fn errors_say_where() {
     assert_eq!(e.to_string(), "line 3: bad address");
     assert_eq!(parse(b"\xff").unwrap_err().to_string(), "not UTF-8");
 }
+
+#[test]
+fn interface_preference() {
+    assert_eq!(parse_prefer(b"mode = dhcp\n"), Prefer::Auto);
+    assert_eq!(
+        parse_prefer(b"mode = dhcp\ninterface = wifi\n"),
+        Prefer::Wifi
+    );
+    assert_eq!(parse_prefer(b"interface = wired # cable\n"), Prefer::Wired);
+    assert_eq!(
+        parse_prefer(b"interface = bluetooth\n"),
+        Prefer::Auto,
+        "unknown: auto"
+    );
+    assert_eq!(
+        parse_prefer(b"# interface = wifi\n"),
+        Prefer::Auto,
+        "a comment"
+    );
+    assert_eq!(parse_prefer(&[0xff, 0xfe]), Prefer::Auto);
+    // The address configuration does not mind the key.
+    let text = with_prefer(&to_text(&NetConf::Dhcp), Prefer::Wifi);
+    assert_eq!(parse(text.as_bytes()), Ok(NetConf::Dhcp));
+    assert_eq!(parse_prefer(text.as_bytes()), Prefer::Wifi);
+    // Replaced, not duplicated; auto removes the line.
+    let again = with_prefer(&text, Prefer::Wired);
+    assert_eq!(again.matches("interface").count(), 1);
+    assert_eq!(parse_prefer(again.as_bytes()), Prefer::Wired);
+    let auto = with_prefer(&again, Prefer::Auto);
+    assert!(!auto.contains("interface ="));
+    assert_eq!(auto, to_text(&NetConf::Dhcp));
+}

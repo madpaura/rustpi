@@ -6,8 +6,10 @@
 //! then wait on the state for the outcome. The firmware runs the WPA2 handshake itself (its
 //! supplicant): the host hands it the passphrase.
 //!
-//! Waiting: until the SDIO interrupt is wired, the thread polls the firmware every few
-//! milliseconds when idle (one 4-byte register read).
+//! Waiting: the chip signals the SDIO card interrupt when it has frames or events; the
+//! handler masks it and wakes the driver thread, which services the chip and unmasks it (the
+//! line is level, so nothing is lost). A 1 s fallback wake-up covers a missed interrupt (and
+//! counts it); without an interrupt line the thread polls every few milliseconds.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -29,6 +31,7 @@ const MAX_FRAME: usize = 1514;
 const RX_QUEUE: usize = 256;
 const TX_QUEUE: usize = 64;
 const IDLE_POLL: Duration = Duration::from_millis(4);
+const IRQ_FALLBACK: Duration = Duration::from_secs(1);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_AFTER: Duration = Duration::from_secs(5);
@@ -83,6 +86,12 @@ pub struct Wlan {
     tx_buf: UnsafeCell<[u8; MAX_FRAME]>,
     tx_blocked: AtomicBool,
     wake: Event,
+    /// The controller's registers when its interrupt line is used ([`Wlan::on_irq`]).
+    irq_regs: Option<crate::mm::mmio::MmioRegion>,
+    /// Fallback wake-ups that found work (an interrupt that did not arrive).
+    missed: AtomicU64,
+    /// The interrupt handler is installed ([`Wlan::irq_installed`]); else the thread polls.
+    irq_live: AtomicBool,
 }
 
 // SAFETY: `tx_buf` is only touched between `tx_slot` and `tx_commit`, which the network stack
@@ -100,7 +109,8 @@ fn erase(v: &mut Vec<u8>) {
 }
 
 impl Wlan {
-    pub fn new(bus: Bus, mac: [u8; 6]) -> Wlan {
+    pub fn new(bus: Bus, mac: [u8; 6], irq: bool) -> Wlan {
+        let irq_regs = irq.then(|| bus.h.regs());
         Wlan {
             mac,
             link: AtomicBool::new(false),
@@ -129,12 +139,31 @@ impl Wlan {
             tx_buf: UnsafeCell::new([0; MAX_FRAME]),
             tx_blocked: AtomicBool::new(false),
             wake: Event::new(),
+            irq_regs,
+            missed: AtomicU64::new(0),
+            irq_live: AtomicBool::new(false),
         }
+    }
+
+    /// The interrupt handler is in place: the driver thread waits for it (call before `run`).
+    pub fn irq_installed(&self) {
+        self.irq_live
+            .store(self.irq_regs.is_some(), Ordering::Release);
+    }
+
+    /// The SDIO controller's interrupt (IRQ context): the card has something for us.
+    pub fn on_irq(&self) {
+        if let Some(r) = &self.irq_regs {
+            super::super::sdhci::mask_card_irq(r);
+        }
+        self.wake.set();
     }
 
     /// The driver thread: frames both ways, events, reconnection. Never returns.
     pub fn run(&'static self) -> ! {
         let mut errors = 0u32;
+        let irq = self.irq_live.load(Ordering::Acquire);
+        let mut woken = true;
         loop {
             let mut busy = false;
             let mut got = 0;
@@ -176,13 +205,28 @@ impl Wlan {
                     }
                     busy = true;
                 }
+                if !woken && busy {
+                    let n = self.missed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        warn!(
+                            "wifi: {} interrupt(s) missed (found by the fallback wake-up)",
+                            n
+                        );
+                    }
+                }
+                if irq && !busy {
+                    // Serviced: let the next interrupt through.
+                    bus.h.set_card_irq(true);
+                }
             }
             if got > 0 || self.tx_blocked.swap(false, Ordering::AcqRel) {
                 net::wake();
             }
             self.housekeeping();
+            woken = true;
             if !busy {
-                self.wake.wait_timeout(IDLE_POLL);
+                let t = if irq { IRQ_FALLBACK } else { IDLE_POLL };
+                woken = self.wake.wait_timeout(t);
             }
             self.wake.reset();
         }
@@ -525,6 +569,9 @@ impl NetDevice for Wlan {
     }
     fn rx_dropped(&self) -> u64 {
         self.rx_dropped.load(Ordering::Relaxed)
+    }
+    fn wireless(&self) -> bool {
+        true
     }
 }
 

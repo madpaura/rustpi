@@ -579,6 +579,11 @@ pub struct Interface {
     pub dhcp: Option<&'static str>,
     pub lease_secs: u32,
     pub lease_remaining: Duration,
+    /// The interface is WiFi.
+    pub wireless: bool,
+    /// The machine has wired and WiFi devices: [`Interface::prefer`] picks one.
+    pub choice: bool,
+    pub prefer: conf::Prefer,
     /// Every field, counters included.
     pub raw: NetInfo,
 }
@@ -618,6 +623,13 @@ fn decode(n: NetInfo) -> Interface {
         }),
         lease_secs: n.lease_secs,
         lease_remaining: Duration::from_nanos(n.lease_remaining_ns),
+        wireless: n.flags & nabi::FLAG_WIRELESS != 0,
+        choice: n.flags & nabi::FLAG_CHOICE != 0,
+        prefer: match (n.flags & nabi::PREFER_MASK) >> nabi::PREFER_SHIFT {
+            nabi::PREFER_WIRED => conf::Prefer::Wired,
+            nabi::PREFER_WIFI => conf::Prefer::Wifi,
+            _ => conf::Prefer::Auto,
+        },
         raw: n,
     }
 }
@@ -766,12 +778,47 @@ pub fn load_conf() -> core::result::Result<Option<conf::NetConf>, ConfError> {
     }
 }
 
-/// Saves `c` (atomically and durably). `NOT_FOUND`: no `/data` volume.
+/// Saves `c` (atomically and durably), keeping the file's `interface` choice. `NOT_FOUND`:
+/// no `/data` volume.
 pub fn save_conf(c: &conf::NetConf) -> Result<()> {
     if !crate::fs::exists("/data") {
         return Err(Error::NOT_FOUND);
     }
-    crate::fs::write_atomic(conf::PATH, conf::to_text(c))
+    let p = load_prefer();
+    crate::fs::write_atomic(conf::PATH, conf::with_prefer(&conf::to_text(c), p))
+}
+
+/// The saved wired/WiFi choice (`Auto` without a file).
+pub fn load_prefer() -> conf::Prefer {
+    crate::fs::read(conf::PATH).map_or(conf::Prefer::Auto, |b| conf::parse_prefer(&b))
+}
+
+/// Saves the wired/WiFi choice, keeping the rest of the file (or DHCP when there is none, or
+/// it is invalid). `NOT_FOUND`: no `/data` volume.
+pub fn save_prefer(p: conf::Prefer) -> Result<()> {
+    if !crate::fs::exists("/data") {
+        return Err(Error::NOT_FOUND);
+    }
+    let base = match crate::fs::read(conf::PATH) {
+        Ok(b) if conf::parse(&b).is_ok() => String::from_utf8(b).unwrap_or_default(),
+        _ => conf::to_text(&conf::NetConf::Dhcp),
+    };
+    crate::fs::write_atomic(conf::PATH, conf::with_prefer(&base, p))
+}
+
+/// Makes the kernel use the wired device, WiFi, or whichever has a link (`resource`: see
+/// [`configure`]).
+pub fn set_prefer(resource: &Handle, p: conf::Prefer) -> Result<()> {
+    let c = NetConfig {
+        op: nabi::CONFIG_PREFER,
+        prefix: match p {
+            conf::Prefer::Auto => nabi::PREFER_AUTO,
+            conf::Prefer::Wired => nabi::PREFER_WIRED,
+            conf::Prefer::Wifi => nabi::PREFER_WIFI,
+        },
+        ..Default::default()
+    };
+    sys::net_configure(resource.raw(), &c).map(|_| ())
 }
 
 /// Applies `c` to the interface (`resource`: see [`configure`]).

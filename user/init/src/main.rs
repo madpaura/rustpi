@@ -146,6 +146,18 @@ fn apply_net_conf(args: &[&str], root: &Option<Handle>) {
         }
         return;
     }
+    // The wired/WiFi choice (the boot argument `netdev=` wins), whatever the address mode.
+    if value(args, "netdev").is_none()
+        && let Some(r) = root
+    {
+        let p = net::load_prefer();
+        if p != net::conf::Prefer::Auto {
+            match net::set_prefer(r, p) {
+                Ok(()) => println!("init: network interface: {}", p.name()),
+                Err(e) => println!("init: cannot set the network interface ({:?})", e),
+            }
+        }
+    }
     let t0 = Instant::now();
     let c = match net::load_conf() {
         Ok(Some(c)) => c,
