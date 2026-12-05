@@ -152,7 +152,38 @@ fn parse(b: &[u8]) -> Result<Vec<INode>, &'static str> {
     Ok(nodes)
 }
 
+/// The mounted system image, for kernel code that needs a file of it (firmware for a device).
+static SYSTEM: crate::sync::Once<Arc<InitrdFs>> = crate::sync::Once::new();
+
+/// Makes `fs` the image [`system_file`] reads (the one mounted at `/`).
+pub fn set_system(fs: Arc<InitrdFs>) {
+    let _ = SYSTEM.set(fs);
+}
+
+/// The bytes of file `path` (absolute, e.g. `/lib/firmware/x.bin`) in the system image, zero-copy;
+/// `None` until the image is mounted, or if there is no such file.
+pub fn system_file(path: &str) -> Option<&'static [u8]> {
+    SYSTEM.get()?.file(path)
+}
+
 impl InitrdFs {
+    /// The bytes of regular file `path` (absolute).
+    pub fn file(&self, path: &str) -> Option<&'static [u8]> {
+        let img = &self.img;
+        let mut cur = 0;
+        for comp in path.split('/').filter(|c| !c.is_empty()) {
+            cur = *img.nodes[cur]
+                .children
+                .iter()
+                .find(|&&c| img.nodes[c].name == comp)?;
+        }
+        let n = &img.nodes[cur];
+        if n.dir {
+            return None;
+        }
+        img.bytes.get(n.data_off..n.data_off.checked_add(n.size)?)
+    }
+
     /// Builds a filesystem over `bytes`; `phys` (page aligned) enables zero-copy VMOs.
     pub fn new(bytes: &'static [u8], phys: Option<PhysAddr>) -> Result<Arc<Self>, &'static str> {
         let nodes = parse(bytes)?;

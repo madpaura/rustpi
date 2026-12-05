@@ -361,6 +361,9 @@ fn profile(o: &Opts) -> &'static str {
 /// Builds the kernel and returns the path of the bootable image.
 fn build(o: &Opts) -> Result<PathBuf, String> {
     let root = root();
+    if o.board == Board::Rpi3 {
+        userland::WIFI_FIRMWARE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(&root)

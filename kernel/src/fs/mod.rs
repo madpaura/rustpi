@@ -654,6 +654,7 @@ pub fn dirent(name: &str, kind: u32, size: u64, mtime: u64) -> DirEntry {
 pub fn init() {
     match initrd::InitrdFs::from_boot() {
         Ok(Some(fs)) => {
+            initrd::set_system(fs.clone());
             let _ = mount("/", fs);
         }
         Ok(None) => warn!("fs: no system image (QEMU -initrd); userspace unavailable"),

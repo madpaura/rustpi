@@ -84,7 +84,9 @@ impl Ctx {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             for l in BufReader::new(out).split(b'\n').map_while(Result::ok) {
-                let s = String::from_utf8_lossy(&l).trim_end_matches('\r').to_string();
+                let s = String::from_utf8_lossy(&l)
+                    .trim_end_matches('\r')
+                    .to_string();
                 if tx.send(s).is_err() {
                     break;
                 }
@@ -146,7 +148,10 @@ impl Ctx {
         let r = self.boot(append, drives, self.timeout(120), |_| Act::Go)?;
         if r.verdict != Some(true) || !r.exited {
             r.dump();
-            return Err(format!("{what}: failed (verdict {:?}, exited {})", r.verdict, r.exited));
+            return Err(format!(
+                "{what}: failed (verdict {:?}, exited {})",
+                r.verdict, r.exited
+            ));
         }
         Ok(r)
     }
@@ -182,7 +187,11 @@ fn fsck(path: &Path) -> Result<String, String> {
         for e in &r.errors {
             eprintln!("  fsck: {e}");
         }
-        return Err(format!("{}: fsck found {} errors", path.display(), r.errors.len()));
+        return Err(format!(
+            "{}: fsck found {} errors",
+            path.display(),
+            r.errors.len()
+        ));
     }
     Ok(format!(
         "{} files, {} dirs, {} orphans, {}/{} blocks used",
@@ -192,23 +201,34 @@ fn fsck(path: &Path) -> Result<String, String> {
 
 fn file_hash(path: &Path) -> Result<u64, String> {
     let d = std::fs::read(path).map_err(|e| e.to_string())?;
-    Ok(d.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)))
+    Ok(d.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    }))
 }
 
 fn persist(c: &Ctx) -> Result<(), String> {
     eprintln!("fstest: persist");
     let img = c.img("fstest-persist.img");
     blank(&img, 128)?;
-    let r = c.boot_pass("persist write", "utest=manual::persist_write data=vda", vec![drive(&img)])?;
+    let r = c.boot_pass(
+        "persist write",
+        "utest=manual::persist_write data=vda",
+        vec![drive(&img)],
+    )?;
     if !r.has("PERSIST-WRITTEN") || !r.has("(formatted)") {
         r.dump();
         return Err("persist write: missing markers".into());
     }
-    eprintln!("  boot 1 wrote the tree and powered off; host fsck: {}", fsck(&img)?);
+    eprintln!(
+        "  boot 1 wrote the tree and powered off; host fsck: {}",
+        fsck(&img)?
+    );
     // The host library reads what the guest wrote (including the file only the power-off
     // sync committed).
     let mut fs = vibe_fs::host::open_image(&img, true)?;
-    let d = fs.read_file("/persist/at-poweroff").map_err(|e| format!("host read: {e}"))?;
+    let d = fs
+        .read_file("/persist/at-poweroff")
+        .map_err(|e| format!("host read: {e}"))?;
     if d != b"committed by the power-off sync" {
         return Err("host read: wrong contents".into());
     }
@@ -217,12 +237,19 @@ fn persist(c: &Ctx) -> Result<(), String> {
         return Err(format!("host stat: {big:?}"));
     }
     drop(fs);
-    let r = c.boot_pass("persist verify", "utest=manual::persist_verify", vec![drive(&img)])?;
+    let r = c.boot_pass(
+        "persist verify",
+        "utest=manual::persist_verify",
+        vec![drive(&img)],
+    )?;
     if !r.has("PERSIST-OK") || r.has("(formatted)") {
         r.dump();
         return Err("persist verify: missing marker or reformatted".into());
     }
-    eprintln!("  boot 2 (default disk selection) verified everything; fsck: {}", fsck(&img)?);
+    eprintln!(
+        "  boot 2 (default disk selection) verified everything; fsck: {}",
+        fsck(&img)?
+    );
     Ok(())
 }
 
@@ -230,7 +257,9 @@ fn foreign(c: &Ctx) -> Result<(), String> {
     eprintln!("fstest: foreign / damaged / no disk");
     // Foreign bytes.
     let img = c.img("fstest-foreign.img");
-    let data: Vec<u8> = (0..8u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1).collect();
+    let data: Vec<u8> = (0..8u32 << 20)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1)
+        .collect();
     std::fs::write(&img, &data).map_err(|e| e.to_string())?;
     let before = file_hash(&img)?;
     let r = c.boot_pass("foreign disk", "utest=manual::nodata", vec![drive(&img)])?;
@@ -294,28 +323,41 @@ fn powercut(c: &Ctx, iterations: u32) -> Result<(), String> {
     for i in 0..iterations {
         let delay = Duration::from_millis(lo + rng.next() % (hi - lo));
         let mut last_sync: Option<u64> = None;
-        let r = c.boot("utest=manual::powercut data=vda", vec![drive(&img)], c.timeout(60), |l| {
-            if let Some(n) = l.strip_prefix("PC-SYNCED ") {
-                last_sync = n.trim().parse().ok();
-            }
-            if l.starts_with("PC-START") {
-                Act::KillIn(delay)
-            } else {
-                Act::Go
-            }
-        })?;
+        let r = c.boot(
+            "utest=manual::powercut data=vda",
+            vec![drive(&img)],
+            c.timeout(60),
+            |l| {
+                if let Some(n) = l.strip_prefix("PC-SYNCED ") {
+                    last_sync = n.trim().parse().ok();
+                }
+                if l.starts_with("PC-START") {
+                    Act::KillIn(delay)
+                } else {
+                    Act::Go
+                }
+            },
+        )?;
         if r.verdict.is_some() || r.killed_after.is_none() {
             r.dump();
-            return Err(format!("iteration {i}: workload ended by itself ({:?})", r.verdict));
+            return Err(format!(
+                "iteration {i}: workload ended by itself ({:?})",
+                r.verdict
+            ));
         }
         let report = fsck(&img).map_err(|e| format!("iteration {i}: {e}"))?;
         let mut state: Option<u64> = None;
-        let v = c.boot("utest=manual::pcverify data=vda", vec![drive(&img)], c.timeout(60), |l| {
-            if let Some(n) = l.strip_prefix("PC-STATE ") {
-                state = n.trim().parse().ok();
-            }
-            Act::Go
-        })?;
+        let v = c.boot(
+            "utest=manual::pcverify data=vda",
+            vec![drive(&img)],
+            c.timeout(60),
+            |l| {
+                if let Some(n) = l.strip_prefix("PC-STATE ") {
+                    state = n.trim().parse().ok();
+                }
+                Act::Go
+            },
+        )?;
         if v.verdict != Some(true) || !v.exited {
             v.dump();
             return Err(format!("iteration {i}: verification failed"));
@@ -338,7 +380,9 @@ fn powercut(c: &Ctx, iterations: u32) -> Result<(), String> {
             report
         );
     }
-    eprintln!("  {iterations} power cuts, {total_rounds} rounds committed in total: all consistent");
+    eprintln!(
+        "  {iterations} power cuts, {total_rounds} rounds committed in total: all consistent"
+    );
     Ok(())
 }
 
@@ -353,7 +397,11 @@ fn bench(c: &Ctx) -> Result<(), String> {
         }
     }
     // Boot cost of mounting an existing (non-blank) volume.
-    let r = c.boot_pass("bench remount", "utest=manual::boot-only data=vda", vec![drive(&img)]);
+    let r = c.boot_pass(
+        "bench remount",
+        "utest=manual::boot-only data=vda",
+        vec![drive(&img)],
+    );
     if let Ok(r) = r {
         for l in &r.lines {
             if l.contains("fs: /data:") || l.contains("boot complete") {

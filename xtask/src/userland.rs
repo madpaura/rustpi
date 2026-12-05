@@ -191,6 +191,9 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         eprintln!("xtask: user programs: {}", sizes.join(", "));
     }
     collect_assets(&root.join("assets"), "", &mut files)?;
+    if WIFI_FIRMWARE.load(std::sync::atomic::Ordering::Relaxed) {
+        wifi_firmware(&mut files);
+    }
     let list = image_path(root, release).with_file_name(if crate::selftest() {
         "roots-selftest.txt"
     } else {
@@ -216,6 +219,62 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         img.len().div_ceil(1024)
     );
     Ok(out)
+}
+
+/// Raspberry Pi builds: install the WiFi chip's firmware (see [`wifi_firmware`]).
+pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The Pi 3's WiFi chip (BCM43430) firmware, from the build host's linux-firmware
+/// (`/lib/firmware`, or `VIBEOS_WIFI_FIRMWARE=DIR`), installed at `/lib/firmware/brcm/` in the
+/// image: the firmware, its regulatory data (CLM) and the Pi 3 Model B's radio calibration
+/// (NVRAM). Binary-only and redistributable; never committed or downloaded (`.zst` files are
+/// decompressed with the host's `zstd`). Missing files: a warning, and no WiFi.
+fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
+    let base = std::env::var_os("VIBEOS_WIFI_FIRMWARE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/lib/firmware/brcm"));
+    let wanted = [
+        ("brcmfmac43430-sdio.bin", "brcmfmac43430-sdio.bin"),
+        ("brcmfmac43430-sdio.clm_blob", "brcmfmac43430-sdio.clm_blob"),
+        (
+            "brcmfmac43430-sdio.raspberrypi,3-model-b.txt",
+            "brcmfmac43430-sdio.txt",
+        ),
+    ];
+    let mut got = Vec::new();
+    for (src, dst) in wanted {
+        let plain = base.join(src);
+        let zst = base.join(format!("{src}.zst"));
+        let data = if plain.exists() {
+            std::fs::read(&plain).ok()
+        } else if zst.exists() {
+            // zstd skips symbolic links (linux-firmware's brcm/ names point into cypress/).
+            let real = std::fs::canonicalize(&zst).unwrap_or(zst.clone());
+            Command::new("zstd")
+                .args(["-dc", "--"])
+                .arg(&real)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
+        } else {
+            None
+        };
+        match data {
+            Some(d) if !d.is_empty() => {
+                got.push(format!("{dst} {} KiB", d.len().div_ceil(1024)));
+                files.push((format!("lib/firmware/brcm/{dst}"), d));
+            }
+            _ => eprintln!(
+                "xtask: warning: no {} under {} (WiFi will not work)",
+                src,
+                base.display()
+            ),
+        }
+    }
+    if !got.is_empty() {
+        eprintln!("xtask: WiFi firmware: {}", got.join(", "));
+    }
 }
 
 /// The test suite program, installed only in the test configuration.

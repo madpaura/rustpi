@@ -17,6 +17,9 @@ use super::sdhci::Sdhci;
 use crate::dtb;
 use crate::{info, mm, sched, warn};
 
+const FIRMWARE: &str = "/lib/firmware/brcm/brcmfmac43430-sdio.bin";
+const NVRAM: &str = "/lib/firmware/brcm/brcmfmac43430-sdio.txt";
+
 /// Firmware GPIO expander line of the WiFi chip's power/reset (Pi 3 Model B).
 const EXPANDER_WL_ON: u32 = 1;
 
@@ -83,11 +86,43 @@ fn thread(pa: usize) {
         host.version() + 1,
         base / 1_000_000
     );
-    match chip::Chip::attach(&mut host) {
-        Ok(c) => info!(
-            "wifi: Broadcom chip {} rev {} (id {:#x})",
-            c.id, c.rev, c.raw_id
+    let mut c = match chip::Chip::attach(&mut host) {
+        Ok(c) => {
+            info!(
+                "wifi: Broadcom chip {} rev {} (id {:#x})",
+                c.id, c.rev, c.raw_id
+            );
+            c
+        }
+        Err(e) => {
+            warn!("wifi: chip bring-up failed: {}", e);
+            return;
+        }
+    };
+    if c.id != 43430 {
+        warn!("wifi: only the BCM43430 is supported");
+        return;
+    }
+    // The firmware files come with the system image (xtask installs them for the Pi).
+    let mut fw = None;
+    for _ in 0..100 {
+        fw = crate::fs::initrd::system_file(FIRMWARE).zip(crate::fs::initrd::system_file(NVRAM));
+        if fw.is_some() || crate::fs::initrd::system_file("/bin/init").is_some() {
+            break;
+        }
+        sched::sleep(Duration::from_millis(50)); // the image is not mounted yet
+    }
+    let Some((firmware, nvram)) = fw else {
+        warn!("wifi: no {} / {} in the system image", FIRMWARE, NVRAM);
+        return;
+    };
+    let t = crate::time::Instant::now();
+    match c.boot(&mut host, firmware, nvram) {
+        Ok(()) => info!(
+            "wifi: firmware running ({} KiB loaded in {} ms)",
+            firmware.len() / 1024,
+            t.elapsed().as_millis()
         ),
-        Err(e) => warn!("wifi: chip bring-up failed: {}", e),
+        Err(e) => warn!("wifi: firmware boot failed: {}", e),
     }
 }

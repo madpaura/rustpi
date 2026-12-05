@@ -318,13 +318,13 @@ impl Sdhci {
         fifo: bool,
     ) -> Result<(), SdioError> {
         let len = buf.len();
-        if len == 0 || len % 4 != 0 {
+        if len == 0 || !len.is_multiple_of(4) {
             return Err(SdioError::Unsupported);
         }
         // Byte mode up to 512 bytes (count field 0 = 512); block mode above.
         let (block_mode, bsize, count) = if len <= 512 {
             (false, len, 1)
-        } else if block > 0 && len % block == 0 {
+        } else if block > 0 && len.is_multiple_of(block) {
             (true, block, len / block)
         } else {
             return Err(SdioError::Unsupported);

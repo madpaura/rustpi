@@ -32,7 +32,8 @@ pub fn test_drives() -> Result<Vec<Drive>, String> {
     std::fs::write(&ro, data).map_err(|e| format!("{}: {e}", ro.display()))?;
     let fsd = dir.join("test-fs.img");
     let f = std::fs::File::create(&fsd).map_err(|e| format!("{}: {e}", fsd.display()))?;
-    f.set_len(TEST_FS_DISK_MIB << 20).map_err(|e| e.to_string())?;
+    f.set_len(TEST_FS_DISK_MIB << 20)
+        .map_err(|e| e.to_string())?;
     Ok(vec![
         Drive {
             path: rw,
@@ -78,7 +79,8 @@ pub fn default_drive() -> Result<Drive, String> {
     if !p.exists() {
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         let f = std::fs::File::create(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        f.set_len(DEFAULT_DISK_MIB << 20).map_err(|e| e.to_string())?;
+        f.set_len(DEFAULT_DISK_MIB << 20)
+            .map_err(|e| e.to_string())?;
         eprintln!(
             "xtask: created blank {DEFAULT_DISK_MIB} MiB disk {} (formatted at first boot)",
             p.display()
