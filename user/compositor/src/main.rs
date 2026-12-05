@@ -262,7 +262,19 @@ fn main() -> i32 {
         software_cursor: opts.sw_cursor,
         tz_minutes: settings.tz_minutes,
         clock_24h: settings.clock_24h,
-        apps,
+        apps: if opts.rustpi {
+            // The About entry opens "About RustPi" there.
+            apps.into_iter()
+                .map(|mut a| {
+                    if a.command == "/bin/about" {
+                        a.name = alloc::string::String::from("About RustPi");
+                    }
+                    a
+                })
+                .collect()
+        } else {
+            apps
+        },
         rustpi: opts.rustpi,
         ..Config::default()
     };

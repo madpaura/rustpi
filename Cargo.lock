@@ -252,6 +252,7 @@ name = "settings"
 version = "0.1.0"
 dependencies = [
  "vibe-app",
+ "vibe-brand",
  "vibe-crypto",
  "vibe-gfx",
  "vibe-proto",

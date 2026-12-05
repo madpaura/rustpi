@@ -231,7 +231,7 @@ impl Wlan {
                 if bus.stats != shown && shown_at.elapsed() >= Duration::from_secs(10) {
                     let s = bus.stats;
                     let irqs = self.irqs.load(Ordering::Relaxed);
-                    info!(
+                    crate::debug!(
                         "wifi: stats rx ctl {} ev {} data {} glom {} other {} rxfail {} | tx {} credit-waits {} (max {} us) | irqs {} missed {} rx-dropped {}",
                         s.rx[0] - shown.rx[0],
                         s.rx[1] - shown.rx[1],

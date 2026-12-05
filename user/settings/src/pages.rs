@@ -14,6 +14,8 @@ use crate::{Msg, SECTIONS};
 /// Widgets the app changes after building.
 #[derive(Default)]
 pub struct Ids {
+    /// The RustPi logo on the About page (a Raspberry Pi only).
+    pub about_logo: WidgetId,
     pub sidebar: WidgetId,
     pub pages: Vec<WidgetId>,
     pub tiles: [WidgetId; 2],
@@ -145,7 +147,7 @@ pub fn build(ui: &mut Ui<Msg>, s: &Settings) -> Ids {
                     ids.pages.push(p);
                     let p = storage(b, &mut ids);
                     ids.pages.push(p);
-                    let p = about(b);
+                    let p = about(b, &mut ids.about_logo);
                     ids.pages.push(p);
                 });
             });
@@ -433,10 +435,15 @@ fn storage(b: &mut Builder<'_, Msg>, ids: &mut Ids) -> WidgetId {
     )
 }
 
-fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
+fn about(b: &mut Builder<'_, Msg>, logo: &mut WidgetId) -> WidgetId {
     let si = sysinfo::system().ok();
     let cpus = si.map_or(1, |s| s.cpu_count);
     let mem = si.map_or(0, |s| s.total_ram / (1024 * 1024));
+    let hw = sysinfo::hardware().unwrap_or_default();
+    let get = |k: &str| hw.iter().find(|(hk, _)| hk == k).map(|(_, v)| v.clone());
+    let model = get("board.model").unwrap_or_default();
+    let rustpi = model.contains("Raspberry Pi");
+    let core = get("cpu.model").unwrap_or_else(|| String::from("arm64 CPU"));
     page(
         b,
         "About",
@@ -447,27 +454,36 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
                     .spacing(16)
                     .align_items(Align::Center)
                     .children(|b| {
-                        b.icon(Icon::Info, 44).tone(Tone::Accent);
+                        if rustpi {
+                            b.canvas(Color::TRANSPARENT)
+                                .width(56)
+                                .height(56)
+                                .on_event(Msg::AboutLogo)
+                                .bind(logo);
+                        } else {
+                            b.icon(Icon::Info, 44).tone(Tone::Accent);
+                        }
                         b.column().spacing(2).fill().children(|b| {
-                            b.title("vibeOS");
-                            b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
-                                env!("CARGO_PKG_VERSION")
-                            ));
+                            b.title(if rustpi { "RustPi" } else { "vibeOS" });
+                            b.caption(&if rustpi {
+                                format!(
+                                    "An OS for Raspberry Pi, written in Rust \u{b7} vibeOS {}",
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                            } else {
+                                format!("Version {} \u{b7} arm64", env!("CARGO_PKG_VERSION"))
+                            });
                         });
                     });
                 b.separator();
                 for (k, v) in [
-                    (
-                        "Processor",
-                        format!(
-                            "{} \u{d7} arm64 CPU{}",
-                            cpus,
-                            if cpus == 1 { "" } else { "s" }
-                        ),
-                    ),
+                    ("Computer", model.clone()),
+                    ("Processor", format!("{} \u{d7} {}", cpus, core)),
                     ("Memory", format!("{} MiB", mem)),
                 ] {
+                    if v.is_empty() {
+                        continue;
+                    }
                     b.row().spacing(16).min_height(28).children(|b| {
                         b.label(k).dim().width(110);
                         b.label(&v).fill();

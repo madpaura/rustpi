@@ -246,7 +246,14 @@ impl Engine {
             wall_offset: None,
             clock_face: ClockFace::Uptime(0),
             panel: Panel::new(screen, scale),
-            launcher: Launcher::new(),
+            launcher: Launcher {
+                footer: if cfg.rustpi {
+                    ("RustPi", "Raspberry Pi desktop")
+                } else {
+                    ("vibeOS", "Lagoon desktop")
+                },
+                ..Launcher::new()
+            },
             menu: Menu::new(),
             switcher: Switcher::new(),
             clipboard: String::new(),

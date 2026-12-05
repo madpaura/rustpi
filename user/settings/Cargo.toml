@@ -16,3 +16,4 @@ vibe-app = { workspace = true }
 vibe-proto = { workspace = true }
 vibe-ssh = { workspace = true }
 vibe-crypto = { workspace = true }
+vibe-brand = { workspace = true }

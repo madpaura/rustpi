@@ -73,6 +73,7 @@ pub enum Msg {
     Net(network::NetMsg),
     Remote(remote::RemoteMsg),
     Dialog(DialogMsg),
+    AboutLogo(CanvasEvent),
 }
 
 impl From<DialogMsg> for Msg {
@@ -467,6 +468,30 @@ impl App for SettingsApp {
                 }
             }
             Msg::Tile(dark, ev) => self.tile_event(ui, dark, ev),
+            Msg::AboutLogo(CanvasEvent::Resized(_)) => {
+                ui.draw_canvas(self.ids.about_logo, |d| {
+                    let s = d.size().w.min(d.size().h) as f32;
+                    d.canvas.clear(Color::TRANSPARENT);
+                    let style = vibe_brand::LogoStyle {
+                        ink: if d.theme.dark {
+                            vibe_brand::palette::BONE
+                        } else {
+                            vibe_brand::palette::FORGE
+                        },
+                        gap: d.theme.colors.surface,
+                    };
+                    vibe_brand::draw_logo(
+                        &mut d.canvas,
+                        &mut vibe_gfx::Rasterizer::new(),
+                        0.0,
+                        0.0,
+                        s,
+                        style,
+                        None,
+                    );
+                });
+            }
+            Msg::AboutLogo(_) => {}
             Msg::Motion(on) => self.set(Setting::ReduceMotion(on)),
             Msg::Layout(i) => self.set(Setting::Layout(String::from(if i == 1 {
                 "fr"
