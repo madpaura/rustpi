@@ -5,4 +5,6 @@ xtask = "run --quiet --package xtask --"
 # the file, so the kernel maps text/rodata zero-copy from the system image with W^X.
 [target.aarch64-unknown-none]
 # --fix-cortex-a53-843419: the Raspberry Pi 3's cores (see kernel/build.rs).
-rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-zseparate-loadable-segments", "-C", "link-arg=--fix-cortex-a53-843419", "-C", "force-unwind-tables=no"]
+# +crc: ARMv8's CRC32 instructions (optional in v8.0, present on every CPU vibeOS runs on:
+# Cortex-A53, Cortex-A72, Apple; the kernel warns at boot if one lacks them).
+rustflags = ["-C", "target-feature=+crc", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-zseparate-loadable-segments", "-C", "link-arg=--fix-cortex-a53-843419", "-C", "force-unwind-tables=no"]

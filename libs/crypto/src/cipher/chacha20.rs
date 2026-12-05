@@ -11,8 +11,9 @@
 //! words: no tables, no data-dependent branches, constant time by construction. Streaming:
 //! keystream bytes left over from a partial block are used by the next call. The counter
 //! never wraps: a call that would need a block past the last counter value fails with
-//! [`Error::KeystreamExhausted`] and changes nothing. (NEON could run four blocks at once in
-//! a later round.)
+//! [`Error::KeystreamExhausted`] and changes nothing. On aarch64 with NEON, runs of four or more
+//! whole blocks are computed four at a time (one 32-bit state word per lane of sixteen vectors:
+//! the same add-rotate-xor, still constant time); the result is the same keystream.
 
 use crate::error::{Error, Result};
 use crate::zeroize::Zeroize;
@@ -95,11 +96,43 @@ impl Core {
         }
     }
 
+    /// XORs keystream into whole 64-byte blocks four at a time with NEON while the counter
+    /// advances by four and stays in range (`blocks_left > 4`: the last ones keep the scalar
+    /// path's exact counter handling). Returns how many blocks it did.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    fn neon_blocks(&mut self, blocks: &mut [[u8; 64]]) -> usize {
+        let mut done = 0;
+        let mut ks4 = [0u8; 256];
+        while blocks.len() - done >= 4 && self.blocks_left > 4 {
+            // SAFETY: this build has NEON (`cfg(target_feature = "neon")`).
+            unsafe { neon::blocks4(&self.state, self.wide, &mut ks4) };
+            self.blocks_left -= 4;
+            let c = self.counter().wrapping_add(4);
+            self.set_counter(c);
+            for (b, k) in blocks[done..done + 4]
+                .iter_mut()
+                .zip(ks4.as_chunks::<64>().0)
+            {
+                for (d, k) in b.iter_mut().zip(k) {
+                    *d ^= k;
+                }
+            }
+            done += 4;
+        }
+        ks4.zeroize();
+        done
+    }
+
     fn available(&self) -> u128 {
         (64 - self.used) as u128 + self.blocks_left * 64
     }
 
-    fn apply(&mut self, mut data: &mut [u8]) -> Result<()> {
+    fn apply(&mut self, data: &mut [u8]) -> Result<()> {
+        self.apply_with(data, cfg!(all(target_arch = "aarch64", target_feature = "neon")))
+    }
+
+    /// [`Core::apply`], with or without the four-block NEON path.
+    fn apply_with(&mut self, mut data: &mut [u8], neon: bool) -> Result<()> {
         if data.len() as u128 > self.available() {
             return Err(Error::KeystreamExhausted);
         }
@@ -113,7 +146,14 @@ impl Core {
         }
         let mut ks = [0u8; 64];
         let (blocks, rest) = data.as_chunks_mut::<64>();
-        for b in blocks {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let done = if neon { self.neon_blocks(blocks) } else { 0 };
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let done = {
+            let _ = neon;
+            0
+        };
+        for b in &mut blocks[done..] {
             self.next_block(&mut ks);
             for (d, k) in b.iter_mut().zip(&ks) {
                 *d ^= k;
@@ -170,6 +210,12 @@ impl ChaCha20 {
     pub fn apply_keystream(&mut self, data: &mut [u8]) -> Result<()> {
         self.0.apply(data)
     }
+
+    /// [`ChaCha20::apply_keystream`] with the NEON path on or off (benchmarks).
+    #[doc(hidden)]
+    pub fn apply_keystream_with(&mut self, data: &mut [u8], neon: bool) -> Result<()> {
+        self.0.apply_with(data, neon)
+    }
 }
 
 /// ChaCha20 with Bernstein's original layout (64-bit counter, 64-bit nonce).
@@ -198,6 +244,127 @@ impl ChaCha20Legacy {
     pub fn apply_keystream(&mut self, data: &mut [u8]) -> Result<()> {
         self.0.apply(data)
     }
+}
+
+/// Four consecutive ChaCha20 blocks with NEON.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use core::arch::aarch64::*;
+
+    use crate::zeroize::Zeroize;
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn rotl<const L: i32, const R: i32>(x: uint32x4_t) -> uint32x4_t {
+        vsriq_n_u32::<R>(vshlq_n_u32::<L>(x), x)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn qr(x: &mut [uint32x4_t; 16], a: usize, b: usize, c: usize, d: usize) {
+        x[a] = vaddq_u32(x[a], x[b]);
+        x[d] = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(x[d], x[a]))));
+        x[c] = vaddq_u32(x[c], x[d]);
+        x[b] = rotl::<12, 20>(veorq_u32(x[b], x[c]));
+        x[a] = vaddq_u32(x[a], x[b]);
+        x[d] = rotl::<8, 24>(veorq_u32(x[d], x[a]));
+        x[c] = vaddq_u32(x[c], x[d]);
+        x[b] = rotl::<7, 25>(veorq_u32(x[b], x[c]));
+    }
+
+    /// The blocks at counters c, c+1, c+2, c+3 of `input` (word 12, carrying into word 13 for
+    /// the 64-bit counter when `wide`), as 256 keystream bytes.
+    #[target_feature(enable = "neon")]
+    pub(super) fn blocks4(input: &[u32; 16], wide: bool, out: &mut [u8; 256]) {
+        let mut x = [vdupq_n_u32(0); 16];
+        for (v, &w) in x.iter_mut().zip(input) {
+            *v = vdupq_n_u32(w);
+        }
+        let lanes: [u32; 4] = [0, 1, 2, 3];
+        // SAFETY: four u32 readable at `lanes`.
+        x[12] = vaddq_u32(x[12], unsafe { vld1q_u32(lanes.as_ptr()) });
+        if wide {
+            // Lanes whose low word wrapped carry into the high word (all-ones mask = -1).
+            let carry = vcltq_u32(x[12], vdupq_n_u32(input[12]));
+            x[13] = vsubq_u32(x[13], carry);
+        }
+        let start = x;
+        for _ in 0..10 {
+            qr(&mut x, 0, 4, 8, 12);
+            qr(&mut x, 1, 5, 9, 13);
+            qr(&mut x, 2, 6, 10, 14);
+            qr(&mut x, 3, 7, 11, 15);
+            qr(&mut x, 0, 5, 10, 15);
+            qr(&mut x, 1, 6, 11, 12);
+            qr(&mut x, 2, 7, 8, 13);
+            qr(&mut x, 3, 4, 9, 14);
+        }
+        let mut words = [[0u32; 4]; 16];
+        for (i, w) in words.iter_mut().enumerate() {
+            // SAFETY: four u32 writable at `w`.
+            unsafe { vst1q_u32(w.as_mut_ptr(), vaddq_u32(x[i], start[i])) };
+        }
+        for (j, block) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            for (i, o) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *o = words[i][j].to_le_bytes();
+            }
+        }
+        for w in words.iter_mut() {
+            w.zeroize();
+        }
+    }
+}
+
+/// Compares the NEON keystream with the scalar one for both layouts, random keys, nonces,
+/// counters (wrapping the 64-bit counter's low word too) and lengths. Test builds only (the
+/// userspace suite runs it on the target).
+#[cfg(any(test, feature = "testing"))]
+pub fn neon_check(rounds: u32) -> core::result::Result<(), &'static str> {
+    let mut seed = 0x9e37_79b9u32;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for r in 0..rounds {
+        let mut key = [0u8; 32];
+        key.iter_mut().for_each(|b| *b = rnd() as u8);
+        let len = (rnd() % 1500) as usize;
+        let mut a = [0u8; 1500];
+        a.iter_mut().for_each(|b| *b = rnd() as u8);
+        let mut b = a;
+        if r % 2 == 0 {
+            let mut nonce = [0u8; 12];
+            nonce.iter_mut().for_each(|b| *b = rnd() as u8);
+            let ctr = rnd() >> 4;
+            let mut s = ChaCha20::new(&key, &nonce, ctr);
+            let mut v = ChaCha20::new(&key, &nonce, ctr);
+            // Two calls each, so a partial block carries over.
+            let cut = len / 3;
+            s.0.apply_with(&mut a[..cut], false).map_err(|_| "scalar")?;
+            s.0.apply_with(&mut a[cut..len], false).map_err(|_| "scalar")?;
+            v.0.apply_with(&mut b[..cut], true).map_err(|_| "neon")?;
+            v.0.apply_with(&mut b[cut..len], true).map_err(|_| "neon")?;
+        } else {
+            let mut nonce = [0u8; 8];
+            nonce.iter_mut().for_each(|b| *b = rnd() as u8);
+            // Near the low word's wrap now and then: the carry into the high word.
+            let ctr = if r % 4 == 1 {
+                0x0000_0001_ffff_fffc
+            } else {
+                (rnd() as u64) << 8
+            };
+            let mut s = ChaCha20Legacy::new(&key, &nonce, ctr);
+            let mut v = ChaCha20Legacy::new(&key, &nonce, ctr);
+            s.0.apply_with(&mut a[..len], false).map_err(|_| "scalar")?;
+            v.0.apply_with(&mut b[..len], true).map_err(|_| "neon")?;
+        }
+        if a[..len] != b[..len] {
+            return Err("ChaCha20: NEON keystream differs from the scalar one");
+        }
+    }
+    Ok(())
 }
 
 /// Writes raw keystream (key, all-zero 96-bit nonce, blocks from `first_block`) into `out`,

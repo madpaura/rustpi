@@ -51,6 +51,19 @@ impl Crc32 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+        {
+            // SAFETY: this build has the CRC32 instructions (`cfg(target_feature = "crc")`).
+            self.0 = unsafe { update_hw(self.0, data) };
+            return;
+        }
+        #[allow(unreachable_code)]
+        self.update_table(data)
+    }
+
+    /// The table version (other machines; and the reference the hardware path is checked
+    /// against).
+    pub fn update_table(&mut self, data: &[u8]) {
         let t = &TABLES;
         let mut c = self.0;
         let (chunks, rest) = data.as_chunks::<8>();
@@ -76,6 +89,22 @@ impl Crc32 {
     pub fn value(&self) -> u32 {
         !self.0
     }
+}
+
+/// ARMv8's CRC32 instructions compute exactly this CRC (the reflected 0x04C11DB7 polynomial, on
+/// the running, non-inverted state): eight bytes per instruction.
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+#[target_feature(enable = "crc")]
+fn update_hw(mut c: u32, data: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32b, __crc32d};
+    let (chunks, rest) = data.as_chunks::<8>();
+    for b in chunks {
+        c = __crc32d(c, u64::from_le_bytes(*b));
+    }
+    for &b in rest {
+        c = __crc32b(c, b);
+    }
+    c
 }
 
 /// The CRC-32 of `data`.

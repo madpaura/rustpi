@@ -1,13 +1,15 @@
 [package]
-name = "gfxbench"
+name = "simdbench"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "gfxbench"
+name = "simdbench"
 test = false
 bench = false
 
 [dependencies]
 vibe-rt = { workspace = true }
 vibe-gfx = { workspace = true }
+vibe-flate = { workspace = true }
+vibe-crypto = { workspace = true }

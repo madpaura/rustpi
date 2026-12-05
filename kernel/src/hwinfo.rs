@@ -188,6 +188,11 @@ pub fn report() -> String {
     line(&mut out, "cpu.architecture", "AArch64 (ARMv8-A)");
     line(
         &mut out,
+        "cpu.features",
+        crate::arch::cpu::isa_features(crate::arch::cpu::isar0()).join(" "),
+    );
+    line(
+        &mut out,
         "cpu.timer",
         format_args!("{} MHz", crate::time::frequency() / 1_000_000),
     );

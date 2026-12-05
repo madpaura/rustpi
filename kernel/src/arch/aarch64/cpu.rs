@@ -255,6 +255,45 @@ pub fn current_el() -> u64 {
     (v >> 2) & 3
 }
 
+/// `ID_AA64ISAR0_EL1`: the optional instructions (CRC32, AES, SHA, atomics...).
+pub fn isar0() -> u64 {
+    let v: u64;
+    // SAFETY: read-only ID register.
+    unsafe {
+        asm!("mrs {0}, id_aa64isar0_el1", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
+    v
+}
+
+/// Names of the optional instruction sets in `ID_AA64ISAR0_EL1` value `v`.
+pub fn isa_features(v: u64) -> alloc::vec::Vec<&'static str> {
+    let field = |shift: u32| (v >> shift) & 0xf;
+    let mut f = alloc::vec::Vec::new();
+    f.push("fp");
+    f.push("asimd");
+    if field(16) != 0 {
+        f.push("crc32");
+    }
+    if field(4) == 1 {
+        f.push("aes");
+    } else if field(4) >= 2 {
+        f.push("aes+pmull");
+    }
+    if field(8) != 0 {
+        f.push("sha1");
+    }
+    if field(12) != 0 {
+        f.push("sha2");
+    }
+    if field(20) != 0 {
+        f.push("atomics");
+    }
+    if field(28) != 0 {
+        f.push("rdm");
+    }
+    f
+}
+
 pub fn midr() -> u64 {
     let v: u64;
     // SAFETY: read-only ID register.

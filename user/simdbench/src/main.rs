@@ -1,8 +1,12 @@
-//! gfxbench: the graphics row kernels, scalar against NEON, on full 1920x1080 frames.
+//! simdbench: the SIMD paths against their scalar originals, timed on this machine.
 //!
-//! First checks that the NEON kernels give exactly the scalar results (random premultiplied
-//! rows), then times each kernel both ways and prints megapixels per second and the speedup.
-//! `gfxbench [FRAMES]` (default 20 frames per measurement).
+//! - graphics row kernels (`vibe_gfx::kernels`), NEON vs scalar, on full 1920x1080 frames
+//!   (memory bound) and on an area that stays in the L2 cache (compute bound): Mpx/s;
+//! - CRC-32 (`vibe_flate`), the CRC32 instructions vs the slicing-by-8 tables: MB/s;
+//! - ChaCha20 (`vibe_crypto`), four NEON blocks at once vs one scalar block: MB/s.
+//!
+//! First checks that the NEON graphics kernels give exactly the scalar results.
+//! `simdbench [FRAMES]` (default 20 frames per graphics measurement).
 
 #![no_std]
 #![no_main]
@@ -51,7 +55,7 @@ fn main() -> i32 {
         .max(1);
     let _ = writeln!(
         io.out,
-        "gfxbench: NEON {}",
+        "simdbench: NEON {}",
         if k::NEON {
             "built in"
         } else {
@@ -63,11 +67,11 @@ fn main() -> i32 {
         Ok(()) => {
             let _ = writeln!(
                 io.out,
-                "gfxbench: check: NEON == scalar on 2000 random rows"
+                "simdbench: check: NEON == scalar on 2000 random rows"
             );
         }
         Err(e) => {
-            let _ = writeln!(io.out, "gfxbench: check FAILED: {e}");
+            let _ = writeln!(io.out, "simdbench: check FAILED: {e}");
             return 1;
         }
     }
@@ -100,7 +104,7 @@ fn main() -> i32 {
         ("frame", H, W, frames as usize),
         ("in-cache", 128, 256, frames as usize * 63),
     ] {
-        let _ = writeln!(io.out, "gfxbench --- {label} ({cols}x{rows}) ---");
+        let _ = writeln!(io.out, "simdbench --- {label} ({cols}x{rows}) ---");
         for (name, f) in kernels {
             let mut rate = [0f64; 2];
             for (i, neon) in [false, true].into_iter().enumerate() {
@@ -120,7 +124,7 @@ fn main() -> i32 {
             }
             let _ = writeln!(
                 io.out,
-                "gfxbench {:<26} scalar {:>7.1} Mpx/s   NEON {:>7.1} Mpx/s   {:.2}x",
+                "simdbench {:<26} scalar {:>7.1} Mpx/s   NEON {:>7.1} Mpx/s   {:.2}x",
                 name,
                 rate[0],
                 rate[1],
@@ -133,5 +137,57 @@ fn main() -> i32 {
             io.out.flush();
         }
     }
+    // CRC-32 and ChaCha20 over 8 MiB, a few passes each.
+    let mut buf = vec![0u8; 8 << 20];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i * 131 + (i >> 7)) as u8;
+    }
+    let passes = 8;
+    let total = buf.len() * passes;
+    let mb = |t: Instant| (total) as f64 / t.elapsed().as_secs_f64().max(1e-9) / 1e6;
+    let _ = writeln!(io.out, "simdbench --- byte streams (8 MiB) ---");
+    let t = Instant::now();
+    let mut c = vibe_flate::crc32::Crc32::new();
+    for _ in 0..passes {
+        c.update_table(&buf);
+    }
+    let table = mb(t);
+    let t = Instant::now();
+    let mut h = vibe_flate::crc32::Crc32::new();
+    for _ in 0..passes {
+        h.update(&buf);
+    }
+    let hw = mb(t);
+    let _ = writeln!(
+        io.out,
+        "simdbench {:<26} table  {:>7.1} MB/s    CRC32 instr {:>7.1} MB/s   {:.2}x{}",
+        "CRC-32 (gzip, zip, PNG)",
+        table,
+        hw,
+        hw / table,
+        if c.value() == h.value() {
+            ""
+        } else {
+            "  MISMATCH"
+        }
+    );
+    io.out.flush();
+    let mut rate = [0f64; 2];
+    for (i, neon) in [false, true].into_iter().enumerate() {
+        let mut cipher = vibe_crypto::cipher::ChaCha20::new(&[7u8; 32], &[9u8; 12], 1);
+        let t = Instant::now();
+        for _ in 0..passes {
+            let _ = cipher.apply_keystream_with(&mut buf, neon);
+        }
+        rate[i] = mb(t);
+    }
+    let _ = writeln!(
+        io.out,
+        "simdbench {:<26} scalar {:>7.1} MB/s    NEON        {:>7.1} MB/s   {:.2}x",
+        "ChaCha20 (TLS, SSH)",
+        rate[0],
+        rate[1],
+        rate[1] / rate[0]
+    );
     0
 }

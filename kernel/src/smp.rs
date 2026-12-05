@@ -81,6 +81,11 @@ pub fn init() {
     }
     if percpu::online_count() > 1 {
         info!("smp: {} CPUs online", percpu::online_count());
+        // Userspace is built for the CRC32 instructions (.cargo/config.toml): say it if this CPU
+        // lacks them (programs computing a CRC would then die on an undefined instruction).
+        if (crate::arch::cpu::isar0() >> 16) & 0xf == 0 {
+            crate::warn!("cpu: no CRC32 instructions: gzip/zip/PNG checks in programs will fault");
+        }
     }
 }
 
