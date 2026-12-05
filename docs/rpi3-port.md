@@ -154,3 +154,24 @@ Untested until a real board: split transactions (every device behind the LAN9514
 domain request to the firmware, low-speed devices, the FIFO sizes.
 Cosmetic: `uname`, About and Settings say "QEMU virt" (hard-coded in userspace; needs the machine
 model in the ABI).
+
+## On the real board (2026-12-05)
+
+Raspberry Pi 3 Model B Rev 1.2, booted over JTAG (FT232H + OpenOCD, `cargo xtask rpi3-jtag
+boot`; card from `cargo xtask rpi3-sd OUT --jtag`): watchdog reset, core 0 parked in the stub
+after 1.7 s, kernel loaded at ~233 KiB/s (4.8 s), log read over JTAG from `VIBEOS_LOG`.
+
+Works: EL2 entry, early-map narrowing, MMU/caches, BCM2836 interrupts, 19.2 MHz timer,
+spin-table SMP (4 CPUs), mailbox, firmware framebuffer (656x416 without HDMI), hardware RNG,
+init + shell + compositor (~0.9 s), PM watchdog reset. USB: the LAN9514 hub and its Ethernet
+function at high speed; a full-speed wireless keyboard + mouse receiver (25a7:fa10) hot-plugged
+on hub port 4: enumeration and the periodic interrupt pipes through **split transactions**, and
+the kernel input counter rising while typing / moving the mouse (read over JTAG).
+
+Found only on hardware (fixed): host registers written before GINTSTS.CurMod lost (channel
+interrupts never routed); firmware USB power-on slower than 500 ms; OpenOCD on this chip:
+64-bit-wide reads wrong, long echoed reads truncated, faulting debugger reads move the core to
+its exception vector, `phys` reads leave the MMU off unless the same session resumes.
+
+Not yet tried: HDMI (needs a monitor at firmware boot), CPU cost of polling a 2 ms mouse through
+split transactions, USB Ethernet.
