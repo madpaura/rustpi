@@ -183,40 +183,52 @@ fn reset(o: &Opts) -> Result<(), String> {
             "halt".into(),
             format!("set rstc [lindex [read_memory {PM_RSTC:#x} 32 1 phys] 0]"),
             format!("write_memory {PM_WDOG:#x} 32 [expr {{{PM_PASSWORD:#x} | 10}}] phys"),
+            "echo RESET=armed".into(),
+            // The board resets during this write, so the debugger usually sees it fail.
             format!(
-                "write_memory {PM_RSTC:#x} 32 [expr {{{PM_PASSWORD:#x} | ($rstc & 0xffffffcf) | 0x20}}] phys"
+                "catch {{write_memory {PM_RSTC:#x} 32 [expr {{{PM_PASSWORD:#x} | ($rstc & 0xffffffcf) | 0x20}}] phys}}"
             ),
-            "echo RESET=sent".into(),
-            "resume".into(),
+            "catch resume".into(),
         ],
         Duration::from_secs(20),
     )?;
-    if field(&out, "RESET") != Some("sent") {
+    if field(&out, "RESET") != Some("armed") {
         return Err(format!("reset failed:\n{}", tail(&out, 15)));
     }
     eprintln!("xtask: board reset through the watchdog");
     Ok(())
 }
 
-/// Halts core 0 and returns (pc, device tree address) if it is parked in the JTAG stub.
+/// Halts core 0 and returns (pc, device tree address) if it is parked in the JTAG stub. A core
+/// that is anywhere else (Raspberry Pi OS booted from the card, say) is resumed at once,
+/// untouched: only its PC is read. Never `phys` reads here: OpenOCD turns the MMU off for them
+/// and restores it only if the same session resumes the core. The stub runs with the MMU off,
+/// so plain reads are physical there anyway.
 fn parked(o: &Opts) -> Result<Option<(u64, u64)>, String> {
+    let (lo, hi) = (rpi3::STUB_LOOP.start, rpi3::STUB_LOOP.end);
     let out = openocd(
         o,
         &[
             "targets bcm2837.cpu0".into(),
             "halt".into(),
-            "echo PC=[lindex [reg pc] 2]".into(),
+            "set pc [lindex [reg pc] 2]".into(),
+            "echo PC=$pc".into(),
             format!(
-                "echo MAGIC=[read_memory {:#x} 8 8 phys]",
-                rpi3::STUB_MAGIC_ADDR
-            ),
-            format!(
-                "echo SLOT=[read_memory {:#x} 64 1 phys]",
+                "if {{$pc >= {lo:#x} && $pc < {hi:#x}}} {{ echo MAGIC=[read_memory {:#x} 8 8]; echo SLOT=[read_memory {:#x} 64 1] }} else {{ resume; echo RESUMED=yes }}",
+                rpi3::STUB_MAGIC_ADDR,
                 rpi3::STUB_DTB_SLOT
             ),
         ],
         Duration::from_secs(15),
     )?;
+    let pc_val = field(&out, "PC").and_then(hex);
+    if field(&out, "RESUMED") == Some("yes") {
+        return Err(format!(
+            "core 0 is not parked in the JTAG stub (pc {:#x}; resumed, left as it was): is the \
+             JTAG card active? (cargo xtask rpi3-sd OUT --jtag)",
+            pc_val.unwrap_or(0)
+        ));
+    }
     let Some(pc) = field(&out, "PC").and_then(hex) else {
         return Ok(None); // JTAG not up yet (firmware still booting)
     };
@@ -231,8 +243,7 @@ fn parked(o: &Opts) -> Result<Option<(u64, u64)>, String> {
         .and_then(|w| w.first().copied());
     if magic != rpi3::STUB_MAGIC || !rpi3::STUB_LOOP.contains(&pc) {
         return Err(format!(
-            "core 0 is not parked in the JTAG stub (pc {pc:#x}): is the JTAG card in? \
-             (cargo xtask rpi3-sd OUT --jtag); the core is left halted, `rpi3-jtag reset` restarts the board"
+            "core 0 is in the stub's loop (pc {pc:#x}) but the stub's magic is not there"
         ));
     }
     Ok(dtb.map(|d| (pc, d)))
@@ -279,7 +290,7 @@ fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<(), String> 
         &[
             "targets bcm2837.cpu0".into(),
             "halt".into(),
-            read_cmd(dtb_addr, 40, true),
+            read_cmd(dtb_addr, 40, false),
         ],
         Duration::from_secs(15),
     )?;
@@ -293,7 +304,7 @@ fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<(), String> 
         &[
             "targets bcm2837.cpu0".into(),
             "halt".into(),
-            read_cmd(dtb_addr, total, true),
+            read_cmd(dtb_addr, total, false),
         ],
         Duration::from_secs(60),
     )?;
