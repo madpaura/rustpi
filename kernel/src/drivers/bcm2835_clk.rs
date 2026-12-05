@@ -30,6 +30,14 @@ pub fn core_clock_hz() -> Option<u32> {
         .filter(|&hz| hz > 0)
 }
 
+/// The EMMC clock in Hz (the Arasan SDHCI's base clock), if the firmware says.
+pub fn emmc_clock_hz() -> Option<u32> {
+    if !mbox::available() {
+        return None;
+    }
+    get_clock(TAG_GET_CLOCK_RATE, 1).ok().filter(|&hz| hz > 0)
+}
+
 fn get(tag: u32) -> Result<u32, MboxError> {
     get_clock(tag, CLOCK_ARM)
 }

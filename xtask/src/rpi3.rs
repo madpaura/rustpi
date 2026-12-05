@@ -168,7 +168,17 @@ pub fn tree() -> Tree {
     g.set_prop("gpio-controller", &[]);
     g.set_prop("#gpio-cells", &cells(&[2]));
 
-    // The card slot: SDHOST (GPU interrupt 56). The Arasan SDHCI (the WiFi chip's) is left out.
+    // The Arasan SDHCI (GPU interrupt 62): on the board, the WiFi chip's controller. QEMU has
+    // no SDIO device behind it, so the driver finds nothing there.
+    let mmc = dev(
+        soc,
+        "mmc@7e300000",
+        &["brcm,bcm2835-sdhci"],
+        &[(0x7e30_0000, 0x100)],
+    );
+    mmc.set_prop("interrupts", &cells(&[2, 30]));
+
+    // The card slot: SDHOST (GPU interrupt 56).
     let sd = dev(
         soc,
         "mmc@7e202000",

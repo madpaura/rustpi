@@ -254,6 +254,22 @@ pub fn board_mac() -> Option<[u8; 6]> {
     (mac != [0; 6] && mac[0] & 1 == 0).then_some(mac)
 }
 
+/// Sets line `pin` of the firmware's GPIO expander (Pi 3: 0 = BT_ON, 1 = WL_ON; numbered from 128
+/// in the firmware's interface). Thread context.
+pub fn set_expander_gpio(pin: u32, high: bool) -> Result<(), MboxError> {
+    const TAG_SET_GPIO_STATE: u32 = 0x0003_8041;
+    let mut msg = [0u32; 16];
+    let n = build(&mut msg, &[(TAG_SET_GPIO_STATE, &[128 + pin, high as u32])])?;
+    let msg = &mut msg[..n];
+    property(msg)?;
+    let v = find(msg, TAG_SET_GPIO_STATE).ok_or(MboxError::Firmware(TAG_SET_GPIO_STATE))?;
+    // The answer's first word is 0 on success.
+    match v.first() {
+        Some(0) | None => Ok(()),
+        Some(&e) => Err(MboxError::Firmware(e)),
+    }
+}
+
 /// The CPU physical address of bus address `bus` (inverse of [`bus_address`]).
 pub fn cpu_address(bus: u32) -> u64 {
     // The Pi 3's aliases (0x0, 0x4, 0x8, 0xc in the top two bits) all name the same RAM.

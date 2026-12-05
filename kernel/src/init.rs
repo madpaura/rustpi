@@ -47,6 +47,10 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::sdhost::init,
     },
     InitStage {
+        name: "wifi",
+        run: crate::drivers::wifi::init,
+    },
+    InitStage {
         name: "display",
         run: crate::drivers::display::init,
     },

@@ -41,6 +41,8 @@ pub mod observer;
 pub mod partition;
 pub mod pci;
 pub mod rtc;
+pub mod sdhci;
 pub mod sdhost;
 pub mod usb;
 pub mod virtio;
+pub mod wifi;

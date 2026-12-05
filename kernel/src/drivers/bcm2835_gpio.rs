@@ -59,3 +59,49 @@ pub fn set_function(pins: core::ops::RangeInclusive<u32>, f: Function) -> bool {
     }
     true
 }
+
+/// GPPUD / GPPUDCLK0..1: the pull-up/down sequence (set the control, clock it into the pins,
+/// release).
+const GPPUD: usize = 0x94;
+const GPPUDCLK0: usize = 0x98;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Pull {
+    None = 0,
+    Down = 1,
+    Up = 2,
+}
+
+/// Sets the pull resistor of each pin in `pins` (BCM2835 sequence: control, wait 150 cycles,
+/// clock the pins, wait, release). Thread context.
+pub fn set_pull(pins: core::ops::RangeInclusive<u32>, pull: Pull) -> bool {
+    let Some(r) = regs() else { return false };
+    let wait = || {
+        // 150 cycles of the GPIO clock: a few microseconds is plenty.
+        let t = crate::time::Instant::now();
+        while t.elapsed() < core::time::Duration::from_micros(5) {
+            core::hint::spin_loop();
+        }
+    };
+    let (mut lo, mut hi) = (0u32, 0u32);
+    for p in pins {
+        if p >= PINS {
+            return false;
+        }
+        if p < 32 {
+            lo |= 1 << p;
+        } else {
+            hi |= 1 << (p - 32);
+        }
+    }
+    r.write32(GPPUD, pull as u32);
+    wait();
+    r.write32(GPPUDCLK0, lo);
+    r.write32(GPPUDCLK0 + 4, hi);
+    wait();
+    r.write32(GPPUD, 0);
+    r.write32(GPPUDCLK0, 0);
+    r.write32(GPPUDCLK0 + 4, 0);
+    true
+}
