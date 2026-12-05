@@ -22,6 +22,7 @@
 //! then the `display` stage ([`display::init`]) picks a framebuffer fallback if virtio-gpu is
 //! absent.
 
+pub mod bcm2835_clk;
 pub mod bcm2835_fb;
 pub mod bcm2835_mbox;
 pub mod bcm2835_rng;

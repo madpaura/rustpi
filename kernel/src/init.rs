@@ -39,6 +39,10 @@ pub static LATE_INIT: &[InitStage] = &[
         },
     },
     InitStage {
+        name: "bcm2835-clk",
+        run: crate::drivers::bcm2835_clk::init,
+    },
+    InitStage {
         name: "display",
         run: crate::drivers::display::init,
     },
