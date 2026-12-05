@@ -254,6 +254,23 @@ pub fn board_mac() -> Option<[u8; 6]> {
     (mac != [0; 6] && mac[0] & 1 == 0).then_some(mac)
 }
 
+/// The value words of `tag` in a reply, whether or not the firmware set the tag's response bit
+/// (it does not for the GPIO expander's tags: Linux ignores the bit and so must we).
+fn find_any(msg: &[u32], tag: u32) -> Option<&[u32]> {
+    let mut i = 2;
+    while i + 3 <= msg.len() && msg[i] != 0 {
+        let end = i.checked_add(3)?.checked_add(msg[i + 1] as usize / 4)?;
+        if end > msg.len() {
+            return None;
+        }
+        if msg[i] == tag {
+            return Some(&msg[i + 3..end]);
+        }
+        i = end;
+    }
+    None
+}
+
 /// Sets line `pin` of the firmware's GPIO expander (Pi 3: 0 = BT_ON, 1 = WL_ON; numbered from 128
 /// in the firmware's interface). Thread context.
 pub fn set_expander_gpio(pin: u32, high: bool) -> Result<(), MboxError> {
@@ -262,11 +279,28 @@ pub fn set_expander_gpio(pin: u32, high: bool) -> Result<(), MboxError> {
     let n = build(&mut msg, &[(TAG_SET_GPIO_STATE, &[128 + pin, high as u32])])?;
     let msg = &mut msg[..n];
     property(msg)?;
-    let v = find(msg, TAG_SET_GPIO_STATE).ok_or(MboxError::Firmware(TAG_SET_GPIO_STATE))?;
+    let v = find_any(msg, TAG_SET_GPIO_STATE).ok_or(MboxError::Firmware(TAG_SET_GPIO_STATE))?;
     // The answer's first word is 0 on success.
     match v.first() {
         Some(0) | None => Ok(()),
         Some(&e) => Err(MboxError::Firmware(e)),
+    }
+}
+
+/// Reads line `pin` of the firmware's GPIO expander: whether it is high. Thread context.
+pub fn expander_gpio(pin: u32) -> Result<bool, MboxError> {
+    const TAG_GET_GPIO_STATE: u32 = 0x0003_0041;
+    let mut msg = [0u32; 16];
+    let n = build(&mut msg, &[(TAG_GET_GPIO_STATE, &[128 + pin, 0])])?;
+    let msg = &mut msg[..n];
+    property(msg)?;
+    let v = find_any(msg, TAG_GET_GPIO_STATE).ok_or(MboxError::Firmware(TAG_GET_GPIO_STATE))?;
+    // Answer: a status word where the line's number was (0 on success, as Linux reads it),
+    // then the line's state.
+    match v {
+        [0, s, ..] => Ok(*s != 0),
+        [e, ..] => Err(MboxError::Firmware(*e)),
+        [] => Err(MboxError::Firmware(TAG_GET_GPIO_STATE)),
     }
 }
 

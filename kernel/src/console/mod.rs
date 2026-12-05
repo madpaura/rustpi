@@ -965,6 +965,28 @@ pub fn early_init(fdt: Option<&Fdt>) {
     install(unsafe { MmioRegion::from_raw(DIRECT_MAP_BASE + pa, 0x1000) });
 }
 
+/// Gives the UART up for good (the Raspberry Pi's Bluetooth driver takes the PL011, the only UART
+/// that reaches the chip): output keeps going to the log ring (`dmesg`, JTAG `rpi3-jtag log`),
+/// the transmit ring is discarded from now on, and a panic no longer writes to it. Waits for a
+/// transmitter holder to finish its burst. Thread context.
+pub fn release_uart() {
+    loop {
+        let mut c = lock();
+        if TX_BUSY.load(Ordering::Acquire) {
+            drop(c);
+            crate::sched::yield_now();
+            continue;
+        }
+        if let Some(uart) = c.uart.take() {
+            uart.set_imsc(0);
+        }
+        c.imsc = 0;
+        DEFERRED.store(false, Ordering::Release);
+        RAW_BASE.store(0, Ordering::Release);
+        return;
+    }
+}
+
 /// Runs `switch` (the page-table switch) with the console locked and installs the UART mapping
 /// it returns, so no output can hit the old mapping after it disappears.
 pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {

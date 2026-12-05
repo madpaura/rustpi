@@ -86,8 +86,12 @@ fn uart_irq(_intid: u32, _ctx: usize) {
     crate::console::tx_irq();
 }
 
-/// Finds the console UART's interrupt, creates the console object and enables input.
+/// Finds the console UART's interrupt, creates the console object and enables input. Not when
+/// the Bluetooth driver takes the UART (`bt=on` on a Raspberry Pi): no console object then.
 pub fn init() {
+    if crate::drivers::bt::takes_uart() {
+        return;
+    }
     let fdt = dtb::get();
     let Some(node) = fdt
         .chosen()

@@ -359,6 +359,7 @@ pub fn report() -> String {
         "display.",
         "storage.",
         "wifi.",
+        "bluetooth.",
         "usb.",
     ] {
         for (k, v) in facts.iter().filter(|(k, _)| k.starts_with(section)) {

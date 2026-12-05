@@ -28,7 +28,7 @@ enum Msg {
 }
 
 /// Report sections in display order: key prefix and title.
-const SECTIONS: [(&str, &str); 11] = [
+const SECTIONS: [(&str, &str); 12] = [
     ("board", "Board"),
     ("cpu", "Processor"),
     ("memory", "Memory"),
@@ -38,6 +38,7 @@ const SECTIONS: [(&str, &str); 11] = [
     ("storage", "Storage"),
     ("network", "Network"),
     ("wifi", "WiFi"),
+    ("bluetooth", "Bluetooth"),
     ("usb", "USB devices"),
     ("input", "Input devices"),
 ];

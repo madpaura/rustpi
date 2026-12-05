@@ -30,6 +30,15 @@ pub fn core_clock_hz() -> Option<u32> {
         .filter(|&hz| hz > 0)
 }
 
+/// The UART clock in Hz (the PL011's reference, from which it divides the baud rate), if the
+/// firmware says.
+pub fn uart_clock_hz() -> Option<u32> {
+    if !mbox::available() {
+        return None;
+    }
+    get_clock(TAG_GET_CLOCK_RATE, 2).ok().filter(|&hz| hz > 0)
+}
+
 /// The EMMC clock in Hz (the Arasan SDHCI's base clock), if the firmware says.
 pub fn emmc_clock_hz() -> Option<u32> {
     if !mbox::available() {

@@ -51,6 +51,10 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::wifi::init,
     },
     InitStage {
+        name: "bluetooth",
+        run: crate::drivers::bt::init,
+    },
+    InitStage {
         name: "display",
         run: crate::drivers::display::init,
     },

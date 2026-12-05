@@ -46,3 +46,4 @@ pub mod sdhost;
 pub mod usb;
 pub mod virtio;
 pub mod wifi;
+pub mod bt;
