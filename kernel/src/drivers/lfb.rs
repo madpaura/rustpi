@@ -53,6 +53,12 @@ pub struct LinearFb {
     clean: bool,
     /// Serialises mode changes.
     modeset: Mutex<()>,
+    /// When set, `fb` is a shadow in cacheable RAM that clients draw into, and `present` copies
+    /// the damage to this, the memory actually scanned out. Used for a firmware framebuffer
+    /// outside RAM (the Raspberry Pi's, in GPU memory): drawing there directly is slow (blending
+    /// reads uncached memory) and shows every half-composed frame — on a Pi 3 a window's shadow
+    /// flashed on screen before its contents while the compositor worked.
+    scanout: Option<Framebuffer>,
 }
 
 /// A `simple-framebuffer` node, validated.
@@ -186,11 +192,42 @@ pub fn register_firmware_fb(base: u64, mode: ModeInfo) -> bool {
             return false;
         }
     };
-    // In GPU memory (the usual case) it is mapped write-combining: nothing to clean. Should the
-    // firmware ever hand out ARM RAM, the GPU still does not snoop our caches.
-    let d = LinearFb::new(Source::Bcm2835, fb, ram);
+    // Should the firmware ever hand out ARM RAM, the GPU still does not snoop our caches: clean
+    // on present. In GPU memory (the usual case) it is mapped write-combining: clients draw into
+    // a cacheable shadow instead, copied to it on present.
+    let d = if ram {
+        LinearFb::new(Source::Bcm2835, fb, true)
+    } else {
+        let Some(shadow) = Framebuffer::new(mode.width, mode.height, mode.format) else {
+            warn!(
+                "bcm2835-fb: no memory for a {}x{} shadow framebuffer",
+                mode.width, mode.height
+            );
+            return false;
+        };
+        let mut d = LinearFb::new(Source::Bcm2835, shadow, false);
+        d.scanout = Some(fb);
+        d
+    };
     display::register(crate::drivers::virtio::leak(d));
     true
+}
+
+/// Copies rectangle `r` (clipped to both) from `src` to `dst`, row by row: sequential writes,
+/// which is what write-combining memory is good at.
+fn copy_rect(src: &Framebuffer, dst: &Framebuffer, r: Rect) {
+    let (sm, dm) = (src.mode(), dst.mode());
+    let Some(r) = r.clip(sm.width.min(dm.width), sm.height.min(dm.height)) else {
+        return;
+    };
+    let (s, d) = (src.as_ptr() as *const u8, dst.as_ptr() as *mut u8);
+    for y in r.y..r.bottom() {
+        let so = y as usize * sm.stride as usize + r.x as usize * 4;
+        let do_ = y as usize * dm.stride as usize + r.x as usize * 4;
+        // SAFETY: `r` is clipped to both framebuffers, so both rows lie inside their mappings
+        // (`stride * height` bytes each); they are different allocations, so no overlap.
+        unsafe { core::ptr::copy_nonoverlapping(s.add(so), d.add(do_), r.w as usize * 4) };
+    }
 }
 
 /// `res=WxH` from the command line, if sane.
@@ -253,6 +290,7 @@ impl LinearFb {
             seq: AtomicU64::new(0),
             clean,
             modeset: Mutex::new(()),
+            scanout: None,
         }
     }
 
@@ -280,7 +318,7 @@ impl DisplayDevice for LinearFb {
     }
 
     fn direct_scanout(&self) -> bool {
-        true
+        self.scanout.is_none()
     }
 
     fn mode(&self) -> ModeInfo {
@@ -298,6 +336,10 @@ impl DisplayDevice for LinearFb {
         let mut any = false;
         for r in damage.iter().filter_map(|r| r.clip(m.width, m.height)) {
             any = true;
+            if let Some(out) = &self.scanout {
+                copy_rect(&fb, out, r);
+                continue;
+            }
             if !self.clean {
                 break;
             }
