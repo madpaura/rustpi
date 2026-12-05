@@ -347,6 +347,10 @@ pub fn attach(hc: &'static Dwc2, ctl: &Target, iface: &Interface) -> Option<Hand
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("sd{}", (b'a' + (n % 26) as u8) as char);
     let blocks = last as u64 + 1;
+    crate::hwinfo::set(
+        &format!("storage.usb_{name}"),
+        &format!("{} ({} MiB)", name_str.trim(), (blocks * bs as u64) >> 20),
+    );
     info!(
         "usb: {} \"{}\": {} MiB ({} blocks of {} bytes)",
         name,
@@ -371,5 +375,6 @@ pub fn attach(hc: &'static Dwc2, ctl: &Target, iface: &Interface) -> Option<Hand
 /// The device went away: its I/O fails from now on.
 pub fn detach(h: Handle) {
     h.0.gone.store(true, Ordering::Release);
+    crate::hwinfo::remove_prefix(&format!("storage.usb_{}", h.0.name));
     info!("usb: {} removed", h.0.name);
 }

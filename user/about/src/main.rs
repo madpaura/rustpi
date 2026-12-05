@@ -125,7 +125,14 @@ fn present(key: &str, value: &str) -> (String, String) {
             return (format!("Device {n}"), value.into());
         }
         if let Some((dev, rest)) = value.split_once(": ") {
-            return (dev.into(), size_text(rest));
+            // "keyboard: USB HID 25a7:fa10" -> "Keyboard".
+            let mut label = String::from(dev);
+            if key.starts_with("input.")
+                && let Some(c) = label.get_mut(0..1)
+            {
+                c.make_ascii_uppercase();
+            }
+            return (label, size_text(rest));
         }
         return (String::new(), value.into());
     }
@@ -133,9 +140,14 @@ fn present(key: &str, value: &str) -> (String, String) {
     if let Some(c) = label.get_mut(0..1) {
         c.make_ascii_uppercase();
     }
+    if let Some(dev) = name.strip_prefix("usb_") {
+        return (format!("USB drive ({dev})"), size_text(value));
+    }
     let label = match name {
         "pcb_revision" => "PCB revision".into(),
         "sd_card" => "SD card".into(),
+        "arm" => "ARM".into(),
+        "gpu" => "GPU".into(),
         "model" if key.starts_with("cpu.") => "Core type".into(),
         _ => label,
     };
@@ -371,7 +383,8 @@ fn main() -> i32 {
         "About vibeOS"
     };
     vibe_app::run(
-        WindowOptions::new(title, 540, 620)
+        // The Pi's 1080p screen fits nearly all of it; elsewhere (QEMU's 800 rows) it scrolls.
+        WindowOptions::new(title, 560, if rustpi { 860 } else { 620 })
             .app("About", Icon::Info)
             .min_size(420, 440)
             .centered(),

@@ -332,7 +332,18 @@ pub fn report() -> String {
     }
     // Input
     for (i, d) in crate::drivers::input::devices().iter().enumerate() {
-        line(&mut out, &format!("input.{i}"), &d.name);
+        use crate::drivers::input::DeviceKind;
+        let kind = match d.kind {
+            DeviceKind::Keyboard => "keyboard",
+            DeviceKind::Mouse => "mouse",
+            DeviceKind::Tablet => "tablet",
+            DeviceKind::Other => "other",
+        };
+        line(
+            &mut out,
+            &format!("input.{i}"),
+            format_args!("{kind}: {}", d.name),
+        );
     }
     // Recorded facts, in section order (BTreeMap: sorted keys within a section).
     let facts = FACTS.lock().clone();
