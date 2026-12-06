@@ -27,13 +27,29 @@ const DEFAULT_SIZE: (u32, u32) = (1280, 800);
 const MAX_SIDE: u32 = 4096;
 
 /// Asks the firmware for a framebuffer and registers it as the display. Returns whether it did.
+///
+/// Two screens' worth of height first, for the HVS driver's page flips
+/// ([`super::bcm2835_hvs`]); a firmware short of GPU memory gets asked for one, shown as a plain
+/// framebuffer.
 pub fn probe() -> bool {
     if !mbox::available() {
         return false;
     }
     let (w, h) = size();
-    match allocate(w, h) {
-        Ok((base, mode)) => super::lfb::register_firmware_fb(base, mode),
+    if bootargs::value("hvs") != Some("off") {
+        match allocate(w, h, 2) {
+            Ok((base, bus, mode)) => {
+                return super::bcm2835_hvs::register(base, bus, mode)
+                    || super::lfb::register_firmware_fb(base, mode);
+            }
+            Err(e) => warn!(
+                "bcm2835-fb: no double-height {}x{} framebuffer ({:?}): one buffer",
+                w, h, e
+            ),
+        }
+    }
+    match allocate(w, h, 1) {
+        Ok((base, _, mode)) => super::lfb::register_firmware_fb(base, mode),
         Err(e) => {
             warn!(
                 "bcm2835-fb: no {}x{} framebuffer from the firmware: {:?}",
@@ -145,13 +161,15 @@ fn log_edid() {
     }
 }
 
-fn allocate(w: u32, h: u32) -> Result<(u64, ModeInfo), MboxError> {
+/// A `w x h` mode with `buffers` screens one above the other (virtual height): the first one's
+/// CPU and bus address, and the mode of one screen.
+fn allocate(w: u32, h: u32, buffers: u32) -> Result<(u64, u32, ModeInfo), MboxError> {
     let mut msg = [0u32; 48];
     let n = mbox::build(
         &mut msg,
         &[
             (TAG_SET_PHYSICAL_SIZE, &[w, h]),
-            (TAG_SET_VIRTUAL_SIZE, &[w, h]),
+            (TAG_SET_VIRTUAL_SIZE, &[w, h * buffers]),
             (TAG_SET_VIRTUAL_OFFSET, &[0, 0]),
             (TAG_SET_DEPTH, &[32]),
             (TAG_SET_PIXEL_ORDER, &[PIXEL_ORDER_BGR]),
@@ -166,6 +184,7 @@ fn allocate(w: u32, h: u32) -> Result<(u64, ModeInfo), MboxError> {
     mbox::property(msg)?;
     let get = |tag| mbox::find(msg, tag).ok_or(MboxError::Firmware(tag));
     let phys = get(TAG_SET_PHYSICAL_SIZE)?;
+    let virt = get(TAG_SET_VIRTUAL_SIZE)?;
     let depth = get(TAG_SET_DEPTH)?[0];
     let order = get(TAG_SET_PIXEL_ORDER)?[0];
     let alloc = get(TAG_ALLOCATE_BUFFER)?;
@@ -178,7 +197,18 @@ fn allocate(w: u32, h: u32) -> Result<(u64, ModeInfo), MboxError> {
         );
         return Err(MboxError::Firmware(TAG_SET_DEPTH));
     }
-    if bus == 0 || (size as u64) < pitch as u64 * height as u64 || pitch < width * 4 {
+    if virt.get(1).copied() != Some(height * buffers) {
+        warn!(
+            "bcm2835-fb: asked for {} buffers, the firmware gave a virtual height of {:?}",
+            buffers,
+            virt.get(1)
+        );
+        return Err(MboxError::Firmware(TAG_SET_VIRTUAL_SIZE));
+    }
+    if bus == 0
+        || (size as u64) < pitch as u64 * height as u64 * buffers as u64
+        || pitch < width * 4
+    {
         warn!(
             "bcm2835-fb: bad buffer: bus {:#x} size {} pitch {} for {}x{}",
             bus, size, pitch, width, height
@@ -197,6 +227,7 @@ fn allocate(w: u32, h: u32) -> Result<(u64, ModeInfo), MboxError> {
     );
     Ok((
         base,
+        bus,
         ModeInfo {
             width,
             height,
