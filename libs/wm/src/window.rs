@@ -135,6 +135,17 @@ pub(crate) struct Window {
     pub seq: u32,
     /// How far its shadow reaches beyond the frame ([`Look::reach`]).
     pub reach: i32,
+    /// Video shown in the window on the display's video plane ([`vibe_proto::Request::VideoShow`]).
+    pub video: Option<WinVideo>,
+}
+
+/// A window's video: buffer number, where in the content (content coordinates, inside it) and
+/// which part of the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WinVideo {
+    pub index: u8,
+    pub area: Rect,
+    pub crop: Rect,
 }
 
 /// Inner resize band (inside the frame) and outer band (in the shadow), in pixels.

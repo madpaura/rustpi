@@ -96,7 +96,9 @@
 //! screen resolution), and the [`Setting::Scale`] / [`Setting::Resolution`] values (tags 5 and
 //! 6 of `SetSetting`). A client subscribed with `GetFullSettings` gets `FullSettings` (never
 //! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
-//! (request 19) lets a client resize its own window.
+//! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
+//! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle), `VideoShow` (22), `VideoStop`
+//! (23).
 //!
 //! ## Display: resolution and UI scale
 //!
@@ -931,7 +933,52 @@ pub enum Request {
         /// Content height.
         height: u32,
     },
+    /// Asks whether the display has a video plane (hardware scaling and colour conversion of
+    /// YUV pictures under the desktop): answered by [`Event::VideoSupport`].
+    VideoQuery,
+    /// Registers a picture buffer for a window's video (one handle: a `VC_BUFFER` VMO) as
+    /// number `index` (replacing a buffer of that number): an I420 picture of `width × height`
+    /// with its planes at `offsets` and rows `pitches` bytes apart.
+    VideoBuffer {
+        /// Window id.
+        window: u32,
+        /// Buffer number (below [`MAX_VIDEO_BUFFERS`]).
+        index: u8,
+        /// The `Vmo` handle (travels out-of-band).
+        buffer: u32,
+        /// Picture width.
+        width: u32,
+        /// Picture height.
+        height: u32,
+        /// Byte offsets of the Y, U and V planes.
+        offsets: [u32; 3],
+        /// Row pitches of the Y, U and V planes.
+        pitches: [u32; 3],
+        /// BT.709 colours (else BT.601).
+        bt709: bool,
+    },
+    /// Shows buffer `index` scaled into `area` (content coordinates): `crop` is the part of
+    /// the picture shown. The compositor makes that area of the window transparent while the
+    /// window is shown whole and still; the client draws nothing there that matters.
+    VideoShow {
+        /// Window id.
+        window: u32,
+        /// Buffer number.
+        index: u8,
+        /// Where in the window's content.
+        area: Rect,
+        /// The part of the picture.
+        crop: Rect,
+    },
+    /// Stops showing video in the window and forgets its buffers.
+    VideoStop {
+        /// Window id.
+        window: u32,
+    },
 }
+
+/// Buffers a window's video may register ([`Request::VideoBuffer`]).
+pub const MAX_VIDEO_BUFFERS: u8 = 16;
 
 /// Compositor → client messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1075,6 +1122,12 @@ pub enum Event {
     FullSettings {
         /// Current values.
         settings: Settings,
+    },
+    /// Answer to [`Request::VideoQuery`].
+    VideoSupport {
+        /// The display has a video plane: [`Request::VideoBuffer`] and
+        /// [`Request::VideoShow`] work.
+        ok: bool,
     },
 }
 
@@ -1479,6 +1532,34 @@ impl Request {
                 w.u32(*width);
                 w.u32(*height);
             }
+            Request::VideoQuery => w.u8(20),
+            Request::VideoBuffer { window, index, buffer, width, height, offsets, pitches, bt709 } => {
+                w.u8(21);
+                w.u32(*window);
+                w.u8(*index);
+                w.u32(*width);
+                w.u32(*height);
+                for v in offsets.iter().chain(pitches.iter()) {
+                    w.u32(*v);
+                }
+                w.bool(*bt709);
+                handles.push(*buffer);
+            }
+            Request::VideoShow { window, index, area, crop } => {
+                w.u8(22);
+                w.u32(*window);
+                w.u8(*index);
+                for r in [area, crop] {
+                    w.i32(r.x);
+                    w.i32(r.y);
+                    w.i32(r.w);
+                    w.i32(r.h);
+                }
+            }
+            Request::VideoStop { window } => {
+                w.u8(23);
+                w.u32(*window);
+            }
         }
         Ok(())
     }
@@ -1488,7 +1569,7 @@ impl Request {
         check_sizes(bytes, handles)?;
         let mut r = R { b: bytes, pos: 1 };
         let op = bytes[0];
-        if op != 4 {
+        if op != 4 && op != 21 {
             no_handles(handles)?;
         }
         let m = match op {
@@ -1569,6 +1650,32 @@ impl Request {
             17 => Request::SetSetting { setting: Setting::decode(&mut r)? },
             18 => Request::GetFullSettings,
             19 => Request::SetSize { window: r.u32()?, width: r.u32()?, height: r.u32()? },
+            20 => Request::VideoQuery,
+            21 => {
+                if handles.len() != 1 {
+                    return Err(DecodeError::HandleCount);
+                }
+                let window = r.u32()?;
+                let index = r.u8()?;
+                if index >= MAX_VIDEO_BUFFERS {
+                    return Err(DecodeError::BadValue);
+                }
+                let (width, height) = (r.u32()?, r.u32()?);
+                let offsets = [r.u32()?, r.u32()?, r.u32()?];
+                let pitches = [r.u32()?, r.u32()?, r.u32()?];
+                Request::VideoBuffer { window, index, buffer: handles[0], width, height, offsets, pitches, bt709: r.bool()? }
+            }
+            22 => {
+                let window = r.u32()?;
+                let index = r.u8()?;
+                if index >= MAX_VIDEO_BUFFERS {
+                    return Err(DecodeError::BadValue);
+                }
+                let area = Rect::new(r.i32()?, r.i32()?, r.i32()?, r.i32()?);
+                let crop = Rect::new(r.i32()?, r.i32()?, r.i32()?, r.i32()?);
+                Request::VideoShow { window, index, area, crop }
+            }
+            23 => Request::VideoStop { window: r.u32()? },
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;
@@ -1717,6 +1824,10 @@ impl Event {
                     w.u16(m.height);
                 }
             }
+            Event::VideoSupport { ok } => {
+                w.u8(18);
+                w.bool(*ok);
+            }
         }
         Ok(())
     }
@@ -1799,6 +1910,7 @@ impl Event {
                     },
                 },
             },
+            18 => Event::VideoSupport { ok: r.bool()? },
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;

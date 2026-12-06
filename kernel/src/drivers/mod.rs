@@ -47,6 +47,7 @@ pub mod sdhci;
 pub mod sdhost;
 pub mod usb;
 pub mod vchiq;
+pub mod vcsm;
 pub mod virtio;
 pub mod wifi;
 pub mod bt;

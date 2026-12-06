@@ -50,6 +50,22 @@ impl Engine {
         self.events.push_back((client, ev));
     }
 
+    /// Changes window `i`'s video; the old and new areas are drawn again (the hole moves).
+    pub(crate) fn set_win_video(&mut self, i: usize, v: Option<crate::window::WinVideo>) {
+        let old = self.wins[i].video;
+        if old == v {
+            return;
+        }
+        let content = self.wins[i].content_rect(&self.look);
+        let moved = old.map(|o| o.area) != v.map(|n| n.area);
+        self.wins[i].video = v;
+        if moved && self.wins[i].drawn() {
+            for a in [old, v].into_iter().flatten() {
+                self.damage.add(a.area.translate(content.x, content.y));
+            }
+        }
+    }
+
     pub(crate) fn damage_win(&mut self, i: usize) {
         if let Some(w) = self.wins.get(i)
             && w.drawn() {

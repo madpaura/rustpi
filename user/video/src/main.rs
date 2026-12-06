@@ -5,8 +5,11 @@
 //! decodes the whole file as fast as the decoder goes and logs the rate.
 //!
 //! A decode thread ([`player`]) keeps a few pictures ahead; the window shows the one due at the
-//! playback clock (a timer set for the next picture's time: no polling while paused), converted
-//! from I420 straight into the canvas and letterboxed. Space plays/pauses, left/right seek 10 s.
+//! playback clock (a timer set for the next picture's time: no polling while paused),
+//! letterboxed. Where the display has a video plane (the Raspberry Pi's HVS) the picture never
+//! touches the CPU: the decoder writes it into shared memory and the compositor has the display
+//! scale and convert it under a transparent hole in the window. Elsewhere it is converted from
+//! I420 into the canvas. Space plays/pauses, left/right seek 10 s.
 
 #![no_std]
 #![no_main]
@@ -14,6 +17,7 @@
 extern crate alloc;
 
 mod decoder;
+mod gpumem;
 mod player;
 
 use alloc::string::String;
@@ -41,6 +45,8 @@ enum Msg {
     Opened(Option<String>),
     Dialog(DialogMsg),
     Canvas(CanvasEvent),
+    /// The compositor's answer: the display has a video plane.
+    VideoSupport(bool),
 }
 
 impl From<DialogMsg> for Msg {
@@ -58,9 +64,21 @@ struct Player {
     seek: WidgetId,
     status: WidgetId,
     resource: Option<Handle>,
+    cx: Context<Msg>,
+    /// Pictures go to the display's video plane (`None`: the compositor did not answer yet).
+    zero_copy: Option<bool>,
     shared: Option<Arc<Shared>>,
-    /// The picture on screen.
+    /// The decode thread (joined when it is replaced and when the window closes: it gives the
+    /// hardware decoder back on its way out).
+    thread: Option<thread::JoinHandle<()>>,
+    /// The picture on screen, and (zero copy) the one before it: its buffer may still be read
+    /// until the display takes the new one.
     current: Option<Frame>,
+    previous: Option<Frame>,
+    /// Show the next picture at once (a start, a seek).
+    first: bool,
+    /// Zero copy: the window area the picture was last shown in.
+    video_area: Option<vibe_gfx::Rect>,
     playing: bool,
     /// Playback clock: position `base_us` at instant `started`.
     base_us: i64,
@@ -87,7 +105,8 @@ fn fmt_time(us: i64) -> String {
 }
 
 impl Player {
-    fn new(ui: &mut Ui<Msg>, _cx: &Context<Msg>) -> Player {
+    fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> Player {
+        cx.video_query(Msg::VideoSupport);
         let mut ids = [WidgetId::default(); 6];
         ui.build(|b| {
             b.column().fill().children(|b| {
@@ -127,8 +146,14 @@ impl Player {
             seek: ids[3],
             status: ids[4],
             resource: process::take_startup_handle_of_type(obj::RESOURCE),
+            cx: cx.clone(),
+            zero_copy: None,
             shared: None,
+            thread: None,
             current: None,
+            previous: None,
+            first: true,
+            video_area: None,
             playing: false,
             base_us: 0,
             started: Instant::now(),
@@ -173,11 +198,23 @@ impl Player {
         }
     }
 
-    fn start(&mut self, ui: &mut Ui<Msg>, path: String) {
+    fn stop_thread(&mut self) {
         if let Some(s) = self.shared.take() {
             s.stop();
         }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    fn start(&mut self, ui: &mut Ui<Msg>, path: String) {
+        self.stop_thread();
+        if self.video_area.take().is_some() {
+            self.cx.video_stop();
+        }
         self.current = None;
+        self.previous = None;
+        self.first = true;
         let Some(res) = self
             .resource
             .as_ref()
@@ -190,11 +227,15 @@ impl Player {
             return;
         };
         let shared = Shared::new();
+        shared.state.lock().zero_copy = self.zero_copy;
         let s2 = shared.clone();
         let p2 = path.clone();
-        if thread::spawn(move || player::run(s2, res, p2)).is_err() {
-            ui.set_text(self.status, "Cannot start the decoder thread");
-            return;
+        match thread::spawn(move || player::run(s2, res, p2)) {
+            Ok(t) => self.thread = Some(t),
+            Err(_) => {
+                ui.set_text(self.status, "Cannot start the decoder thread");
+                return;
+            }
         }
         println!("video: playing {}", path);
         self.shared = Some(shared);
@@ -244,7 +285,8 @@ impl Player {
         self.generation = s.seek(us);
         self.base_us = us;
         self.started = Instant::now();
-        self.current = None;
+        // What is on screen stays until the first picture at the new place replaces it.
+        self.first = true;
         self.schedule(ui, 1);
     }
 
@@ -271,31 +313,51 @@ impl Player {
                 let d = i.description.clone();
                 ui.set_text(self.status, &d);
             }
+            let new_buffers = core::mem::take(&mut s.new_buffers);
             let g = self.generation;
-            s.frames.retain(|f| f.generation == g);
-            // The newest picture due (the ones before it are late: dropped); with nothing on
-            // screen yet (a start, a seek), the first one at once.
-            let mut due = None;
-            let mut popped = 0;
+            let stale: Vec<Frame> = {
+                let (keep, stale): (Vec<Frame>, Vec<Frame>) =
+                    s.frames.drain(..).partition(|f| f.generation == g);
+                s.frames.extend(keep);
+                stale
+            };
+            for f in &stale {
+                s.release(f);
+            }
+            // The newest picture due (the ones before it are late: dropped); after a start or
+            // a seek, the first one at once.
+            let mut due: Option<Frame> = None;
             while let Some(f) = s.frames.front() {
-                if f.pts <= pos || (self.current.is_none() && due.is_none()) {
-                    due = s.frames.pop_front();
-                    popped += 1;
+                if f.pts <= pos || (self.first && due.is_none()) {
+                    let f = s.frames.pop_front();
+                    if let Some(late) = due.replace(f.unwrap()) {
+                        s.release(&late);
+                        self.stat_late += 1;
+                    }
                 } else {
                     break;
                 }
             }
-            if popped > 1 {
-                self.stat_late += popped - 1;
-            }
             let fresh = due.is_some();
             if let Some(f) = due {
-                self.current = Some(f);
+                self.first = false;
+                if let Some(p) = self.previous.take() {
+                    s.release(&p);
+                }
+                let old = self.current.replace(f);
+                if self.current.as_ref().is_some_and(|f| f.buffer.is_some()) {
+                    self.previous = old;
+                } else if let Some(o) = old {
+                    s.release(&o);
+                }
             }
             next_pts = s.frames.front().map(|f| f.pts);
             ended = s.ended && s.frames.is_empty();
             drop(s);
             shared.cv.notify_all();
+            for b in new_buffers {
+                self.cx.video_buffer(b.index, b.vmo, b.layout);
+            }
             if fresh {
                 let t = Instant::now();
                 self.draw(ui);
@@ -348,6 +410,19 @@ impl Player {
     fn draw(&mut self, ui: &mut Ui<Msg>) {
         let Some(f) = &self.current else { return };
         let l = f.layout;
+        if let Some(index) = f.buffer {
+            // Zero copy: the display shows the buffer under the window, scaled into the
+            // letterboxed area; the canvas around it is black.
+            let c = ui.rect(self.canvas);
+            let r = fit(l.width, l.height, c);
+            if self.video_area != Some(r) {
+                ui.draw_canvas(self.canvas, |d| d.canvas.clear(Color::BLACK));
+                self.video_area = Some(r);
+            }
+            let crop = vibe_gfx::Rect::new(0, 0, l.width as i32, l.height as i32);
+            self.cx.video_show(index as u8, r, crop);
+            return;
+        }
         let Some(pic) = I420::from_buffer(&f.data, l.width, l.height, l.stride, l.rows) else {
             return;
         };
@@ -370,6 +445,12 @@ impl Player {
     }
 }
 
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop_thread();
+    }
+}
+
 impl App for Player {
     type Msg = Msg;
 
@@ -389,7 +470,29 @@ impl App for Player {
             Msg::Opened(Some(p)) => self.start(ui, p),
             Msg::Opened(None) => {}
             Msg::Dialog(m) => self.dialogs.update(ui, m),
-            Msg::Canvas(CanvasEvent::Resized(_)) => self.draw(ui),
+            Msg::Canvas(CanvasEvent::Resized(_)) => {
+                self.video_area = None;
+                self.draw(ui);
+            }
+            Msg::VideoSupport(ok) => {
+                println!(
+                    "video: {}",
+                    if ok {
+                        "the display has a video plane: zero copy"
+                    } else {
+                        "no video plane: pictures are converted and copied"
+                    }
+                );
+                self.zero_copy = Some(ok);
+                if let Some(s) = &self.shared {
+                    let mut st = s.state.lock();
+                    if st.zero_copy.is_none() {
+                        st.zero_copy = Some(ok);
+                    }
+                    drop(st);
+                    s.cv.notify_all();
+                }
+            }
             Msg::Canvas(CanvasEvent::PointerUp { .. }) => self.toggle(ui),
             Msg::Canvas(CanvasEvent::KeyDown { key, .. }) => match key {
                 Key::Char(' ') => self.toggle(ui),
@@ -406,6 +509,26 @@ impl App for Player {
             Msg::Canvas(_) => {}
         }
     }
+}
+
+/// The largest `w x h` rectangle centred in `area`, keeping the picture's shape (even sizes).
+fn fit(w: u32, h: u32, area: vibe_gfx::Rect) -> vibe_gfx::Rect {
+    if w == 0 || h == 0 || area.w <= 0 || area.h <= 0 {
+        return area;
+    }
+    let (aw, ah) = (area.w as i64, area.h as i64);
+    let (mut fw, mut fh) = (aw, aw * h as i64 / w as i64);
+    if fh > ah {
+        fh = ah;
+        fw = ah * w as i64 / h as i64;
+    }
+    let (fw, fh) = ((fw as i32) & !1, (fh as i32) & !1);
+    vibe_gfx::Rect::new(
+        area.x + (area.w - fw) / 2,
+        area.y + (area.h - fh) / 2,
+        fw,
+        fh,
+    )
 }
 
 fn main() -> i32 {
@@ -428,6 +551,7 @@ fn bench(path: &str) -> i32 {
         return 2;
     };
     let shared = Shared::new();
+    shared.state.lock().zero_copy = Some(false);
     let s2 = shared.clone();
     let path = String::from(path);
     let _t = thread::spawn(move || player::run(s2, res, path));

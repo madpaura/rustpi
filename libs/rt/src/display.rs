@@ -143,6 +143,12 @@ impl Display {
         Ok(v)
     }
 
+    /// Shows pictures on the video planes (bottom to top; empty removes them):
+    /// `DISPLAY_VIDEO`. Returns how many are shown (the topmost that fit).
+    pub fn set_video(&self, planes: &[vibe_abi::VideoPlane]) -> Result<usize> {
+        sys::display_video(self.0.raw(), planes).map(|n| n as usize)
+    }
+
     /// Switches mode (needs `MANAGE`); map the framebuffer again afterwards.
     pub fn set_mode(&self, width: u32, height: u32) -> Result<()> {
         sys::display_set_mode(self.0.raw(), width, height).map(|_| ())

@@ -10,6 +10,10 @@
 //! * Output: `BUFFER_TO_HOST` on the output port announces a picture; it is bulk-received into
 //!   that buffer's VMO and handed out as a [`Picture`] until [`Decoder::recycle`] gives the
 //!   buffer back. A format-changed event re-sizes the output port.
+//! * Zero copy (`shared`): the output buffers are memory the firmware was given
+//!   (`vibe_rt::vc::buffer`), named by their firmware handles: the decoder writes pictures
+//!   straight into them, nothing is transferred, and the caller decides when a buffer goes
+//!   back to the decoder ([`Decoder::give`]) — after the display stopped showing it.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -21,12 +25,14 @@ use vibe_rt::vc::Service;
 use vibe_rt::vmo::{self, Mapping, Vmo};
 use vibe_rt::{Error, Handle};
 
-/// Input buffers: large enough for a 1080p key frame.
-const INPUT_SIZE: usize = 1 << 20;
+/// Input buffers: at least this large (a 1080p key frame), else the stream's largest frame.
+pub const INPUT_MIN: usize = 1 << 20;
+pub const INPUT_MAX: usize = 8 << 20;
 const INPUT_COUNT: usize = 4;
 /// Pictures queued at the decoder.
 const OUTPUT_COUNT: usize = 4;
 const REPLY_WAIT: Duration = Duration::from_secs(2);
+const TEARDOWN_WAIT: Duration = Duration::from_millis(500);
 
 /// Why decoding stopped (read through `Debug` in log lines).
 #[derive(Debug)]
@@ -52,9 +58,15 @@ impl From<mmal::Error> for DecodeError {
 
 type R<T> = Result<T, DecodeError>;
 
+enum Mem {
+    /// Our memory: data moves by bulk transfers.
+    Own { vmo: Vmo, map: Mapping },
+    /// Memory the firmware has (its handle): the decoder writes into it directly.
+    Shared { vc_handle: u32 },
+}
+
 struct Buffer {
-    vmo: Vmo,
-    map: Mapping,
+    mem: Mem,
     size: usize,
     /// With the decoder now.
     busy: bool,
@@ -66,12 +78,38 @@ impl Buffer {
         let vmo = Vmo::create(size)?;
         let map = vmo.map(0, size, vmo::READ | vmo::WRITE)?;
         Ok(Buffer {
-            vmo,
-            map,
+            mem: Mem::Own { vmo, map },
             size,
             busy: false,
         })
     }
+
+    fn shared(vc_handle: u32, size: usize) -> Buffer {
+        Buffer {
+            mem: Mem::Shared { vc_handle },
+            size,
+            busy: false,
+        }
+    }
+
+    fn vmo(&self) -> Option<&Vmo> {
+        match &self.mem {
+            Mem::Own { vmo, .. } => Some(vmo),
+            Mem::Shared { .. } => None,
+        }
+    }
+
+    fn map(&self) -> Option<&Mapping> {
+        match &self.mem {
+            Mem::Own { map, .. } => Some(map),
+            Mem::Shared { .. } => None,
+        }
+    }
+}
+
+/// The size of an I420 output buffer for a `width x height` stream (the decoder's alignment).
+pub fn output_size(width: u32, height: u32) -> usize {
+    (width.next_multiple_of(32) * height.next_multiple_of(16) * 3 / 2) as usize
 }
 
 /// A decoded picture: I420 (Y, then U and V at half size) in buffer `index`.
@@ -113,12 +151,44 @@ pub struct Decoder {
     pub eos: bool,
     /// Time spent in bulk receives (microseconds), for statistics.
     pub bulk_us: u64,
+    /// Output buffers are the caller's shared memory.
+    shared: bool,
+    /// How long a request waits for its reply (short while tearing down).
+    reply_wait: Duration,
+}
+
+/// The firmware keeps a component (and the GPU memory of its pictures) after the service
+/// closes: disable and destroy it explicitly, as Linux's MMAL client does, or the memory is
+/// lost until a reboot and the next decoder cannot start.
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        if self.component == 0 {
+            return;
+        }
+        self.reply_wait = TEARDOWN_WAIT;
+        self.output_on = false;
+        let _ = self.port_action(mmal::port_type::OUTPUT, mmal::action::DISABLE);
+        let _ = self.port_action(mmal::port_type::INPUT, mmal::action::DISABLE);
+        for op in [mmal::msg::COMPONENT_DISABLE, mmal::msg::COMPONENT_DESTROY] {
+            let ctx = self.next();
+            let _ = self.call(mmal::component_op(op, ctx, self.component));
+        }
+    }
 }
 
 impl Decoder {
     /// Opens MMAL with `resource` (it needs `rights::MEDIA`) and sets up a decoder for H.264 of
-    /// `width x height` (the coded size), `fps` frames per second (0: unknown).
-    pub fn new(resource: &Handle, width: u32, height: u32, fps: u32) -> R<Decoder> {
+    /// `width x height` (the coded size), `fps` frames per second (0: unknown). `shared`: the
+    /// firmware handles of zero-copy output buffers of [`output_size`] bytes (buffer `i` of
+    /// pictures is `shared[i]`), none given to the decoder yet; else buffers of its own.
+    pub fn new(
+        resource: &Handle,
+        width: u32,
+        height: u32,
+        fps: u32,
+        input_size: usize,
+        shared: Option<&[u32]>,
+    ) -> R<Decoder> {
         let svc = Service::open(resource, mmal::SERVICE, mmal::VERSION, mmal::VERSION_MIN)?;
         let mut d = Decoder {
             svc,
@@ -139,6 +209,8 @@ impl Decoder {
             output_on: false,
             bulk_us: 0,
             eos: false,
+            shared: shared.is_some(),
+            reply_wait: REPLY_WAIT,
         };
         let ctx = d.next();
         let c = mmal::component_create_reply(&d.call(mmal::component_create(
@@ -170,7 +242,7 @@ impl Decoder {
             den: 1,
         };
         p.buffer_num = (INPUT_COUNT as u32).max(p.buffer_num_min);
-        p.buffer_size = (INPUT_SIZE as u32).max(p.buffer_size_min);
+        p.buffer_size = (input_size.clamp(INPUT_MIN, INPUT_MAX) as u32).max(p.buffer_size_min);
         d.port_set(&p)?;
         d.input = d.port_get(mmal::port_type::INPUT)?;
 
@@ -183,11 +255,29 @@ impl Decoder {
         o.format.video.crop = p.format.video.crop;
         d.port_set(&o)?;
         o = d.port_get(mmal::port_type::OUTPUT)?;
-        o.buffer_num = (OUTPUT_COUNT as u32).max(o.buffer_num_min);
-        o.buffer_size = o
-            .buffer_size_recommended
-            .max(o.buffer_size_min)
-            .max(o.format.video.width * o.format.video.height * 3 / 2);
+        if let Some(handles) = shared {
+            let size = output_size(width, height) as u32;
+            if handles.len() < o.buffer_num_min as usize || size < o.buffer_size_min {
+                return Err(DecodeError::Protocol("shared buffers too few or too small"));
+            }
+            o.buffer_num = handles.len() as u32;
+            o.buffer_size = size;
+            let ctx = d.next();
+            let m = mmal::parameter_set(
+                ctx,
+                d.component,
+                o.handle,
+                mmal::param::ZERO_COPY,
+                &1u32.to_le_bytes(),
+            );
+            mmal::status_reply(&d.call(m)?, mmal::msg::PORT_PARAMETER_SET)?;
+        } else {
+            o.buffer_num = (OUTPUT_COUNT as u32).max(o.buffer_num_min);
+            o.buffer_size = o
+                .buffer_size_recommended
+                .max(o.buffer_size_min)
+                .max(o.format.video.width * o.format.video.height * 3 / 2);
+        }
         d.port_set(&o)?;
         d.output = d.port_get(mmal::port_type::OUTPUT)?;
         d.set_layout();
@@ -206,8 +296,18 @@ impl Decoder {
         for _ in 0..d.input.buffer_num {
             d.inputs.push(Buffer::new(d.input.buffer_size as usize)?);
         }
-        for _ in 0..d.output.buffer_num {
-            d.outputs.push(Buffer::new(d.output.buffer_size as usize)?);
+        match shared {
+            Some(handles) => {
+                for &h in handles {
+                    d.outputs
+                        .push(Buffer::shared(h, d.output.buffer_size as usize));
+                }
+            }
+            None => {
+                for _ in 0..d.output.buffer_num {
+                    d.outputs.push(Buffer::new(d.output.buffer_size as usize)?);
+                }
+            }
         }
         d.port_action(mmal::port_type::INPUT, mmal::action::ENABLE)?;
         d.port_action(mmal::port_type::OUTPUT, mmal::action::ENABLE)?;
@@ -221,17 +321,20 @@ impl Decoder {
             mmal::msg::COMPONENT_ENABLE,
         )?;
         d.output_on = true;
-        for i in 0..d.outputs.len() {
-            d.give_output(i)?;
+        if !d.shared {
+            for i in 0..d.outputs.len() {
+                d.give_output(i)?;
+            }
         }
         vibe_rt::println!(
-            "video: decoder up: input {} x {} bytes, output {} x {} bytes ({}x{})",
+            "video: decoder up: input {} x {} bytes, output {} x {} bytes ({}x{}){}",
             d.input.buffer_num,
             d.input.buffer_size,
             d.output.buffer_num,
             d.output.buffer_size,
             d.output.format.video.width,
-            d.output.format.video.height
+            d.output.format.video.height,
+            if d.shared { ", zero copy" } else { "" }
         );
         Ok(d)
     }
@@ -256,7 +359,7 @@ impl Decoder {
     fn call(&mut self, m: Vec<u8>) -> R<Vec<u8>> {
         let (h, _) = mmal::parse(&m)?;
         self.svc.send(&m)?;
-        let deadline = Instant::now() + REPLY_WAIT;
+        let deadline = Instant::now() + self.reply_wait;
         loop {
             let r = match self.svc.recv(Some(deadline)) {
                 Ok(r) => r,
@@ -326,11 +429,15 @@ impl Decoder {
         }
         let b = &mut self.outputs[i];
         b.busy = true;
+        let data = match b.mem {
+            Mem::Shared { vc_handle } => vc_handle,
+            Mem::Own { .. } => 0x1000 + i as u32,
+        };
         let msg = BufferFromHost {
             component: self.component,
             port: self.output.handle,
             client_context: 0x1000 + i as u32,
-            data: 0x1000 + i as u32,
+            data,
             alloc_size: b.size as u32,
             length: 0,
             flags: 0,
@@ -355,8 +462,11 @@ impl Decoder {
             return Ok(false);
         };
         let size = self.inputs[i].size;
+        let Some(map) = self.inputs[i].map() else {
+            return Ok(false);
+        };
         // SAFETY: the mapping is ours and the decoder does not hold this buffer (`busy` false).
-        let buf = unsafe { self.inputs[i].map.as_mut_slice() };
+        let buf = unsafe { map.as_mut_slice() };
         let len = fill(buf).min(size);
         let short = len <= mmal::SHORT_DATA;
         let short_data = short.then(|| buf[..len].to_vec());
@@ -375,9 +485,12 @@ impl Decoder {
         };
         let ctx = self.next();
         self.svc.send(&mmal::buffer_from_host(ctx, &msg))?;
-        if !short && len > 0 {
+        if !short
+            && len > 0
+            && let Some(vmo) = self.inputs[i].vmo()
+        {
             let n = len.next_multiple_of(4).min(size);
-            self.svc.bulk_transmit(&self.inputs[i].vmo, 0, n)?;
+            self.svc.bulk_transmit(vmo, 0, n)?;
         }
         Ok(true)
     }
@@ -444,19 +557,17 @@ impl Decoder {
                     self.eos = true;
                 }
                 let mut len = b.length as usize;
-                if len > 0 {
-                    if let Some(data) = &b.inline {
+                if len > 0 && !b.zero_copy && !self.shared {
+                    let out = &self.outputs[i];
+                    if let (Some(data), Some(map)) = (&b.inline, out.map()) {
                         // SAFETY: our buffer, back from the decoder.
-                        let dst = unsafe { self.outputs[i].map.as_mut_slice() };
+                        let dst = unsafe { map.as_mut_slice() };
                         dst[..data.len()].copy_from_slice(data);
                         len = data.len();
-                    } else {
-                        let want = len.next_multiple_of(4).min(self.outputs[i].size);
+                    } else if let Some(vmo) = out.vmo() {
+                        let want = len.next_multiple_of(4).min(out.size);
                         let t = Instant::now();
-                        len = self
-                            .svc
-                            .bulk_receive(&self.outputs[i].vmo, 0, want)?
-                            .min(len);
+                        len = self.svc.bulk_receive(vmo, 0, want)?.min(len);
                         self.bulk_us += t.elapsed().as_micros() as u64;
                     }
                 }
@@ -468,7 +579,7 @@ impl Decoder {
                         pts: b.pts,
                         flags: b.flags,
                     });
-                } else {
+                } else if self.output_on {
                     // Nothing to show: straight back.
                     self.give_output(i)?;
                 }
@@ -513,6 +624,10 @@ impl Decoder {
         if same {
             return Ok(());
         }
+        if self.shared {
+            // The shared buffers were made for the stream's declared size.
+            return Err(DecodeError::Protocol("the stream changed size (zero copy)"));
+        }
         vibe_rt::println!("video: reformat: disabling the output port");
         self.output_on = false;
         self.port_action(mmal::port_type::OUTPUT, mmal::action::DISABLE)?;
@@ -546,18 +661,29 @@ impl Decoder {
         Ok(())
     }
 
-    /// A picture's pixels (I420), valid until [`recycle`](Self::recycle).
+    /// A picture's pixels (I420), valid until [`recycle`](Self::recycle); empty in zero-copy
+    /// mode (they are in the caller's buffer).
     pub fn pixels(&self, p: &Picture) -> &[u8] {
-        let b = &self.outputs[p.index];
+        let Some(map) = self.outputs[p.index].map() else {
+            return &[];
+        };
         // SAFETY: our buffer; the decoder does not have it until it is recycled.
-        let all = unsafe { b.map.as_slice() };
+        let all = unsafe { map.as_slice() };
         &all[..p.length.min(all.len())]
     }
 
     /// Gives a picture's buffer back to the decoder.
     pub fn recycle(&mut self, p: Picture) -> R<()> {
-        if p.index < self.outputs.len() && !self.outputs[p.index].busy {
+        if !self.shared && p.index < self.outputs.len() && !self.outputs[p.index].busy {
             self.give_output(p.index)?;
+        }
+        Ok(())
+    }
+
+    /// Zero copy: gives shared buffer `i` (empty, not shown any more) to the decoder.
+    pub fn give(&mut self, i: usize) -> R<()> {
+        if self.shared && i < self.outputs.len() && !self.outputs[i].busy {
+            self.give_output(i)?;
         }
         Ok(())
     }

@@ -40,7 +40,7 @@ struct Scene<'a> {
 }
 
 /// Paints a window's frame and content (no shadow) with its frame's top-left at `at`.
-fn draw_body(c: &mut Canvas<'_>, w: &Window, at: Point, look: &Look, corner: &[u8], corner_r: i32, clip: Rect) {
+fn draw_body(c: &mut Canvas<'_>, w: &Window, at: Point, look: &Look, (corner, corner_r): (&[u8], i32), clip: Rect, hole: bool) {
     let d = w.decor(look);
     let f = Rect::new(at.x, at.y, w.frame.w, w.frame.h);
     c.set_clip(clip);
@@ -73,6 +73,13 @@ fn draw_body(c: &mut Canvas<'_>, w: &Window, at: Point, look: &Look, corner: &[u
         }
     }
     c.set_clip(clip);
+    // Where the display's video plane shows through: transparent, whatever the client drew.
+    if hole && let Some(v) = w.video {
+        let r = v.area.translate(content.x, content.y).intersect(&content).intersect(&clip);
+        if !r.is_empty() {
+            c.fill_rect_copy(r, Color::TRANSPARENT);
+        }
+    }
     if rc > 0 {
         let y0 = content.bottom() - rc;
         for (right, x0) in [(false, content.x), (true, content.right() - rc)] {
@@ -135,7 +142,7 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
         let f = w.frame;
         c.draw_shadow_occluded(mask, f.translate(0, off), col, f.inset(d.radius, d.radius));
     }
-    draw_body(c, w, w.frame.origin(), ctx.look, ctx.corner, ctx.corner_r, clip);
+    draw_body(c, w, w.frame.origin(), ctx.look, (ctx.corner, ctx.corner_r), clip, w.geo.is_none());
 }
 
 /// Paints `r` starting from window index `start` (`None`: from the wallpaper up).
@@ -248,7 +255,7 @@ impl Engine {
                     let mut c = snap.canvas();
                     c.clear(Color::TRANSPARENT);
                     let b = c.bounds();
-                    draw_body(&mut c, w, Point::ZERO, &look, &self.corner, self.corner_r, b);
+                    draw_body(&mut c, w, Point::ZERO, &look, (&self.corner, self.corner_r), b, false);
                 }
                 w.snap = Some(snap);
                 w.snap_dirty = false;

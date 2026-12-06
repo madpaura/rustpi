@@ -22,6 +22,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::VC_SEND => send(hv(a[0])?, a[1], a[2]),
         sys::VC_RECV => recv(hv(a[0])?, a[1], a[2]),
         sys::VC_BULK => bulk(hv(a[0])?, a[1], hv(a[2])?, a[3], a[4]),
+        sys::VC_BUFFER => buffer(hv(a[0])?, a[1], a[2]),
         _ => Err(Error::NOSYS),
     }
 }
@@ -63,6 +64,49 @@ fn open(res: u32, fourcc: u64, versions: u64) -> SysResult {
         .map_err(map_err)?;
     let o = VcService::new(svc);
     p.add_handle(o, RIGHTS).map(u64::from)
+}
+
+/// Checks that `res` is a resource handle with `MEDIA`.
+fn media(res: u32) -> Result<(), Error> {
+    let (is_resource, r) = proc::current().with_handles(|t| {
+        t.get(res).map(|e| {
+            (
+                crate::object::downcast_ref::<Resource>(&e.obj).is_some(),
+                e.rights,
+            )
+        })
+    })?;
+    if !is_resource {
+        return Err(Error::WRONG_TYPE);
+    }
+    if r & rights::MEDIA == 0 {
+        return Err(Error::ACCESS);
+    }
+    Ok(())
+}
+
+fn buffer(res: u32, size: u64, out: u64) -> SysResult {
+    media(res)?;
+    let size = usize::try_from(size).map_err(|_| Error::INVALID)?;
+    if size == 0 || size > vabi::BUFFER_MAX {
+        return Err(Error::INVALID);
+    }
+    let p = proc::current();
+    if !p.with_handles(|t| t.has_room(1)) {
+        return Err(Error::LIMIT);
+    }
+    vchiq::get().ok_or(Error::UNSUPPORTED)?;
+    let buf = crate::drivers::vcsm::alloc(size, "vibe").ok_or(Error::NO_MEMORY)?;
+    usercopy::write_user(out as usize, &buf.vc_handle)?;
+    let len = buf.size();
+    let src: Arc<dyn crate::object::vmo::PageSource> = buf.clone();
+    let vmo = Vmo::new_source(src, len, crate::mm::MapFlags::UNCACHED);
+    crate::drivers::vcsm::register(crate::object::KernelObject::koid(&*vmo), &buf);
+    p.add_handle(
+        vmo,
+        rights::BASIC | rights::READ | rights::WRITE | rights::MAP,
+    )
+    .map(u64::from)
 }
 
 fn service(h: u32, r: u32) -> Result<Arc<VcService>, Error> {

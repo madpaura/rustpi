@@ -79,6 +79,7 @@ pub fn name(nr: u64) -> &'static str {
         sys::DISPLAY_TRACK_CURSOR => "display_track_cursor",
         sys::DISPLAY_SET_MODE => "display_set_mode",
         sys::DISPLAY_MODES => "display_modes",
+        sys::DISPLAY_VIDEO => "display_video",
         sys::INPUT_READ => "input_read",
         sys::INPUT_DEVICES => "input_devices",
         sys::INPUT_INFO => "input_info",
@@ -123,6 +124,7 @@ pub fn name(nr: u64) -> &'static str {
         sys::VC_SEND => "vc_send",
         sys::VC_RECV => "vc_recv",
         sys::VC_BULK => "vc_bulk",
+        sys::VC_BUFFER => "vc_buffer",
         _ => "?",
     }
 }

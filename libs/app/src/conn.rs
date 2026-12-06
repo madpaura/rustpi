@@ -253,7 +253,7 @@ impl Connection {
         self.ch.write_blocking(&self.wbuf, &mut Vec::new())
     }
 
-    fn send_with(&mut self, r: &Request, h: Handle) -> Result<()> {
+    pub(crate) fn send_with(&mut self, r: &Request, h: Handle) -> Result<()> {
         r.encode(&mut self.wbuf, &mut self.whandles)
             .map_err(|_| Error::INVALID)?;
         let mut hs = alloc::vec![h];

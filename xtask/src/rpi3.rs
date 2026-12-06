@@ -210,6 +210,9 @@ pub fn write_dtb(dir: &Path) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// GPU memory: 128 MiB (the default 64 holds one 1080p and one 720p hardware decoder; a decoder
+/// the firmware has no memory for blocks its media service until a reboot). The ARM side keeps
+/// the rest of the 1 GiB.
 pub const CONFIG_TXT: &str = "\
 arm_64bit=1
 kernel=kernel8.img
@@ -217,6 +220,7 @@ kernel_address=0x200000
 initramfs system.img followkernel
 enable_uart=1
 dtoverlay=disable-bt
+gpu_mem=128
 ";
 
 /// `config.txt` for a card shared with Raspberry Pi OS (`rpi3-sd --alongside`): vibeOS's files
@@ -231,6 +235,7 @@ initramfs vibeos-system.img followkernel
 cmdline=cmdline-vibeos.txt
 enable_uart=1
 dtoverlay=disable-bt
+gpu_mem=128
 ";
 
 /// Switches a shared card's boot partition between vibeOS, the JTAG stub and Raspberry Pi OS,
@@ -354,6 +359,7 @@ kernel_address=0x80000
 initramfs system.img followkernel
 enable_uart=1
 dtoverlay=disable-bt
+gpu_mem=128
 ";
 
 /// Where `rpi3-jtag boot` loads the kernel: 2 MiB aligned (the kernel needs it), past the

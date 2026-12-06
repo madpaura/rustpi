@@ -170,6 +170,10 @@ userspace).
   framebuffer are shared), `Channel` (message pipe carrying bytes + handles), `File`, `Display`, `InputQueue`,
   `Socket`, `NetWatch`, `VcService` (a Raspberry Pi firmware service over VCHIQ, `kernel/src/drivers/vchiq.rs`:
   messages and bulk transfers to and from VMOs, syscalls 161..=164, needs a resource with `MEDIA`).
+  `VC_BUFFER` (165) gives the firmware RAM of ours (its `SMEM` service, `kernel/src/drivers/vcsm.rs`): a VMO
+  plus the firmware's handle, for MMAL zero-copy buffers; freed only once the firmware let go of it.
+  `DISPLAY_VIDEO` (109) shows such buffers as scaled YUV pictures on the display's video planes (the Pi's
+  HVS, up to 4, under the framebuffer, which then blends with per-pixel alpha); `display::FLAG_VIDEO_PLANE`.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied
@@ -252,6 +256,13 @@ userspace).
 - The kernel exposes the display as a `Display` object (mode info, framebuffer `Vmo`, `present(rects)`).
 - The **compositor is a userspace process**. Clients render into shared `Vmo` surfaces and talk to the
   compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
+- **Video** (`vibe_proto` `VideoQuery`/`VideoBuffer`/`VideoShow`/`VideoStop`, `vibe_app::Context::video_*`):
+  a client registers `VC_BUFFER` pictures and shows one per frame in an area of its window; the compositor
+  leaves that area transparent while the window is whole and still, and puts the topmost videos on the
+  display's video planes. The Video app decodes into them (zero copy, no CPU per picture) and falls back to
+  converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default) holds
+  one 1080p and one 720p decoder: the app asks it (`GCMD` `get_mem reloc`) and refuses a video that
+  would not fit, since a starved decoder blocks the firmware's media service until a reboot.
 - `vibe-gfx` is pure computation (no syscalls, no globals) so it is unit-tested and benchmarked on the host.
 - **UI scale** (100/125/150/175/200 %, a desktop setting like the resolution): sizes given to the toolkit
   (builder widths, paddings, icon sizes, `WindowOptions`) are *logical* units; `vibe_ui::Scale::px` turns

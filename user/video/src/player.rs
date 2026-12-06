@@ -1,6 +1,12 @@
 //! The decode thread: reads the file, feeds the hardware decoder and queues decoded pictures
-//! (copied out of the decoder's buffers) for the window, a few ahead of their time. A seek
-//! starts a fresh decoder at the key frame before the target and drops pictures before it.
+//! for the window, a few ahead of their time. A seek starts a fresh decoder at the key frame
+//! before the target and drops pictures before it.
+//!
+//! Pictures reach the window one of two ways. **Zero copy** (the display has a video plane):
+//! the decoder writes into a pool of buffers shared with the firmware, the window has the
+//! compositor show them on the video plane, and a buffer goes back to the decoder only once the
+//! window released it (no longer on screen). **Copy**: each picture is copied out of the
+//! decoder's buffer and the window converts it to RGB itself.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -13,18 +19,34 @@ use vibe_rt::fs::File;
 use vibe_rt::sync::{Condvar, Mutex};
 use vibe_rt::time::{Duration, Instant};
 
-use crate::decoder::{Decoder, Layout};
+use crate::decoder::{DecodeError, Decoder, Layout};
+
+/// What the window says when the firmware has no room for another decoder (its memory is
+/// shared by every video playing).
+const BUSY: &str = "The hardware decoder is out of memory: too many videos playing? Close one";
 
 /// Pictures decoded ahead of the one on screen.
 const QUEUE: usize = 4;
+/// Zero copy: shared picture buffers (queued, on screen, the one before, the decoder's).
+const POOL: usize = 8;
 
 /// A decoded picture (I420) and when to show it.
 pub struct Frame {
     pub pts: i64,
     pub layout: Layout,
+    /// The pixels (copy mode; empty with zero copy).
     pub data: Vec<u8>,
+    /// Zero copy: the shared buffer holding it (give it back with [`State::released`]).
+    pub buffer: Option<usize>,
     /// The seek generation it belongs to.
     pub generation: u32,
+}
+
+/// A shared picture buffer for the window to register with the compositor.
+pub struct NewBuffer {
+    pub index: u8,
+    pub vmo: Handle,
+    pub layout: vibe_app::VideoLayout,
 }
 
 /// What the file holds.
@@ -45,6 +67,20 @@ pub struct State {
     pub ended: bool,
     pub error: Option<String>,
     pub info: Option<Info>,
+    /// Whether to decode into shared buffers (the window says, once the compositor answered).
+    pub zero_copy: Option<bool>,
+    /// Zero copy: buffers to register, and buffers the window no longer shows.
+    pub new_buffers: Vec<NewBuffer>,
+    pub released: Vec<usize>,
+}
+
+impl State {
+    /// Gives a frame's buffer back (it will not be shown).
+    pub fn release(&mut self, f: &Frame) {
+        if let Some(b) = f.buffer {
+            self.released.push(b);
+        }
+    }
 }
 
 pub struct Shared {
@@ -65,7 +101,10 @@ impl Shared {
         let mut s = self.state.lock();
         s.generation = s.generation.wrapping_add(1);
         s.seek = Some(us);
-        s.frames.clear();
+        let old: Vec<Frame> = s.frames.drain(..).collect();
+        for f in &old {
+            s.release(f);
+        }
         s.ended = false;
         let g = s.generation;
         drop(s);
@@ -138,6 +177,15 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
         33_333
     };
     let duration_us = movie.duration_us() as i64;
+    // Input buffers for the largest frame (with room for the stream headers before a key frame).
+    let input_size = track
+        .samples
+        .iter()
+        .map(|s| s.size as usize)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(64 << 10)
+        .next_multiple_of(64 << 10);
     shared.state.lock().info = Some(Info {
         duration_us,
         description: alloc::format!(
@@ -148,6 +196,27 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
             fps
         ),
     });
+    if let Some(why) = too_large(avc.width as u32, avc.height as u32) {
+        return shared.fail(why);
+    }
+    // Zero copy if the window says so (it asks the compositor first; not for long).
+    let zero_copy = {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut s = shared.state.lock();
+        while s.zero_copy.is_none() && !s.quit && Instant::now() < deadline {
+            s = shared.cv.wait_deadline(s, Some(deadline)).0;
+        }
+        s.zero_copy == Some(true)
+    };
+    let pool = if zero_copy {
+        make_pool(&shared, &resource, avc.width as u32, avc.height as u32)
+    } else {
+        None
+    };
+    // Zero copy: the pool's firmware handles, and which buffers the window has (queued or on
+    // screen): the others are free or with the decoder.
+    let handles: Option<Vec<u32>> = pool.as_ref().map(|p| p.iter().map(|b| b.1).collect());
+    let mut out = [false; POOL];
     let mut start_us = 0i64;
     let mut generation = shared.state.lock().generation;
     let mut sample = Vec::new();
@@ -158,21 +227,71 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
     let mut st_wait = 0u64;
     let mut st_since = Instant::now();
     'session: loop {
-        let mut dec = match Decoder::new(&resource, avc.width as u32, avc.height as u32, fps) {
+        // Never start a decoder the firmware cannot hold (it would stall its media service).
+        let need = crate::gpumem::decoder_need(avc.width as u32, avc.height as u32);
+        if let Some(free) = crate::gpumem::free_reloc(&resource) {
+            vibe_rt::println!(
+                "video: firmware memory: {} MiB free, this video needs about {} MiB",
+                free >> 20,
+                need >> 20
+            );
+            if free < need {
+                return shared.fail(alloc::format!(
+                    "Not enough GPU memory: {} MiB free, this video needs about {} MiB. Close another video",
+                    free >> 20,
+                    need >> 20
+                ));
+            }
+        }
+        let mut dec = match Decoder::new(
+            &resource,
+            avc.width as u32,
+            avc.height as u32,
+            fps,
+            input_size,
+            handles.as_deref(),
+        ) {
             Ok(d) => d,
+            // The firmware does not answer when it has no memory left for another decoder.
+            Err(DecodeError::Os(vibe_rt::Error::TIMED_OUT)) => {
+                return shared.fail(String::from(BUSY));
+            }
+            Err(DecodeError::Mmal(vibe_mmal::Error::Status(3))) => {
+                return shared.fail(String::from(
+                    "The hardware decoder does not take this video (its size or H.264 profile)",
+                ));
+            }
             Err(e) => return shared.fail(alloc::format!("the hardware decoder failed: {e:?}")),
         };
+        if handles.is_some() {
+            for (i, o) in out.iter().enumerate() {
+                if !o {
+                    let _ = dec.give(i);
+                }
+            }
+        }
         let mut next = track.seek_index(start_us).unwrap_or(0);
         let mut first = true;
         let mut sent_end = false;
         // After the end was sent: the last time a picture came (the decoder marks the real end
         // with EOS; this only guards against one that never does).
         let mut last_picture = Instant::now();
+        // A decoder the firmware has no memory for takes input and never answers: after a few
+        // seconds without a first picture, say so.
+        let session_start = Instant::now();
+        let mut pictures = 0u32;
         loop {
             {
-                let s = shared.state.lock();
+                let mut s = shared.state.lock();
                 if s.quit {
                     return;
+                }
+                // Buffers the window let go of: back to the decoder.
+                for i in core::mem::take(&mut s.released) {
+                    if i < POOL && out[i] {
+                        out[i] = false;
+                        let _ = dec.give(i);
+                    }
                 }
                 if let Some(us) = s.seek {
                     drop(s);
@@ -198,6 +317,16 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
                     continue;
                 }
                 let pts = track.to_us(s.pts);
+                if annexb.len() > crate::decoder::INPUT_MAX {
+                    // Larger than any input buffer: dropped whole rather than cut short.
+                    vibe_rt::println!(
+                        "video: frame {} ({} bytes) too large: skipped",
+                        next,
+                        annexb.len()
+                    );
+                    next += 1;
+                    continue;
+                }
                 match dec.send(pts, 0, |buf| {
                     let n = annexb.len().min(buf.len());
                     buf[..n].copy_from_slice(&annexb[..n]);
@@ -219,6 +348,13 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
                 Ok(p) => p,
                 Err(e) => return shared.fail(alloc::format!("decoding failed: {e:?}")),
             };
+            if pic.is_none()
+                && pictures == 0
+                && next > 0
+                && session_start.elapsed() > Duration::from_secs(4)
+            {
+                return shared.fail(String::from(BUSY));
+            }
             let Some(p) = pic else {
                 if dec.eos || (sent_end && last_picture.elapsed() > Duration::from_secs(2)) {
                     let mut s = shared.state.lock();
@@ -233,16 +369,25 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
                 continue;
             };
             last_picture = Instant::now();
+            pictures += 1;
+
             // Before the seek target: decoded only to reach it.
             if p.pts < start_us - frame_us / 2 {
                 let _ = dec.recycle(p);
+                let _ = dec.give(p.index);
                 continue;
             }
             let t = Instant::now();
+            let buffer = handles.is_some().then_some(p.index);
             let frame = Frame {
                 pts: p.pts,
                 layout: dec.layout,
-                data: dec.pixels(&p).to_vec(),
+                data: if buffer.is_some() {
+                    Vec::new()
+                } else {
+                    dec.pixels(&p).to_vec()
+                },
+                buffer,
                 generation,
             };
             let _ = dec.recycle(p);
@@ -273,8 +418,77 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
                 st_since = Instant::now();
             }
             if s.generation == generation && s.seek.is_none() {
+                if let Some(b) = frame.buffer {
+                    out[b] = true;
+                }
                 s.frames.push_back(frame);
+            } else if let Some(b) = frame.buffer {
+                // Not shown: straight back to the decoder.
+                let _ = dec.give(b);
             }
         }
     }
+}
+
+/// Zero copy: a pool of shared picture buffers for `width x height`, handed to the window to
+/// register (VMOs) and kept here (firmware handles; a duplicate VMO each so the memory stays
+/// while we use it). `None` (copy mode) if any cannot be had.
+fn make_pool(
+    shared: &Shared,
+    resource: &Handle,
+    width: u32,
+    height: u32,
+) -> Option<Vec<(Handle, u32)>> {
+    let size = crate::decoder::output_size(width, height);
+    let (stride, rows) = (width.next_multiple_of(32), height.next_multiple_of(16));
+    let y = stride * rows;
+    let layout = vibe_app::VideoLayout {
+        width,
+        height,
+        offsets: [0, y, y + y / 4],
+        pitches: [stride, stride / 2, stride / 2],
+        bt709: height >= 720,
+    };
+    let mut pool = Vec::new();
+    let mut give = Vec::new();
+    for i in 0..POOL {
+        let (vmo, vc) = match vibe_rt::vc::buffer(resource, size) {
+            Ok(b) => b,
+            Err(e) => {
+                vibe_rt::println!(
+                    "video: no shared buffer {} of {} bytes ({:?}): copying pictures",
+                    i,
+                    size,
+                    e
+                );
+                return None;
+            }
+        };
+        let h = vibe_rt::handle::AsHandle::as_handle(&vmo);
+        let keep = h.duplicate(vibe_rt::abi::rights::SAME).ok()?;
+        give.push(NewBuffer {
+            index: i as u8,
+            vmo: vmo.into_handle(),
+            layout,
+        });
+        pool.push((keep, vc));
+    }
+    vibe_rt::println!(
+        "video: zero copy: {} shared buffers of {} bytes",
+        POOL,
+        size
+    );
+    shared.state.lock().new_buffers = give;
+    Some(pool)
+}
+
+/// The Pi 3's H.264 decoder: pictures up to 1920x1088 (8160 macroblocks), sides up to 2048
+/// (1440p and 4K are refused by the firmware: measured).
+fn too_large(width: u32, height: u32) -> Option<String> {
+    let mbs = width.div_ceil(16) * height.div_ceil(16);
+    (mbs > 8160 || width > 2048 || height > 2048).then(|| {
+        alloc::format!(
+            "This video is {width}x{height}: the Pi 3's hardware decoder plays H.264 up to 1920x1080"
+        )
+    })
 }

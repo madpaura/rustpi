@@ -308,6 +308,11 @@ impl<M: Clone + 'static> Looper<M> {
                     }
                     i.settings = Some(settings);
                 }
+                PEvent::VideoSupport { ok } => {
+                    if let Some(f) = self.cx.inner.borrow_mut().on_video.as_mut() {
+                        self.msgs.push(f(ok));
+                    }
+                }
                 PEvent::Error { code, window } => println!(
                     "{}: compositor error {:?} (window {})",
                     prog_name(),
@@ -351,7 +356,17 @@ impl<M: Clone + 'static> Looper<M> {
         now: u64,
     ) -> Result<Option<i32>> {
         let id = self.win.id();
-        let out = core::mem::take(&mut self.cx.inner.borrow_mut().outbox);
+        let (out, with) = {
+            let mut i = self.cx.inner.borrow_mut();
+            (
+                core::mem::take(&mut i.outbox),
+                core::mem::take(&mut i.outbox_handles),
+            )
+        };
+        // Buffers before the requests that may show them.
+        for (r, h) in with {
+            self.conn.send_with(&r, h)?;
+        }
         for r in &out {
             self.conn.send(r)?;
         }

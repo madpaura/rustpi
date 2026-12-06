@@ -283,6 +283,21 @@ impl Default for Config {
     }
 }
 
+/// What the display's video plane should show ([`Engine::video_out`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoOut {
+    /// The client.
+    pub client: ClientId,
+    /// The client's window id.
+    pub window: u32,
+    /// The client's buffer number.
+    pub index: u8,
+    /// On screen (inside it).
+    pub dst: Rect,
+    /// The part of the picture (even coordinates).
+    pub crop: Rect,
+}
+
 /// Something only the host can do, drained with [`Engine::next_action`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {

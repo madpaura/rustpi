@@ -579,6 +579,8 @@ pub struct BufferToHost {
     pub dts: i64,
     /// The payload when it came in the message; else (`length > 0`) receive it in a bulk.
     pub inline: Option<Vec<u8>>,
+    /// A zero-copy buffer: the payload is already in the shared memory, no bulk follows.
+    pub zero_copy: bool,
 }
 
 pub fn buffer_to_host(m: &[u8]) -> Result<BufferToHost, Error> {
@@ -607,6 +609,7 @@ pub fn buffer_to_host(m: &[u8]) -> Result<BufferToHost, Error> {
         pts: get64(p, hdr + 32)?,
         dts: get64(p, hdr + 40)?,
         inline: inline.flatten(),
+        zero_copy: get(p, 128)? != 0,
     })
 }
 

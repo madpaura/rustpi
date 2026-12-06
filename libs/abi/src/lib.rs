@@ -332,6 +332,18 @@ pub mod sys {
     /// fixed mode, `display::FLAG_FIXED_MODE`). At most `display::MODES_MAX`. Errors:
     /// `INVALID` (`cap > display::MODES_MAX`).
     pub const DISPLAY_MODES: u64 = 108;
+    /// `display_video(h, planes: *const VideoPlane, n) -> shown`. Needs `WRITE`. Shows YUV
+    /// pictures on the display's video planes (`n <= display::VIDEO_PLANES_MAX`, bottom to
+    /// top), each scaled by the hardware into its `dst`, all under the framebuffer, which then
+    /// blends with per-pixel alpha: the pictures show where the framebuffer is transparent
+    /// (premultiplied `0x00000000`). `n == 0` removes them (the framebuffer is opaque again).
+    /// Each picture is a buffer from `VC_BUFFER` (needs `READ`); the display keeps it alive
+    /// while shown. The list replaces the previous one at the next frame. The hardware's line
+    /// memory may not hold them all: the topmost that fit are shown, their count returned.
+    /// Errors: `UNSUPPORTED` (no video plane: `display::FLAG_VIDEO_PLANE` unset), `INVALID`
+    /// (format, sizes, offsets outside the buffer, `dst` outside the screen, `n` too large),
+    /// `WRONG_TYPE` (not a `VC_BUFFER` VMO).
+    pub const DISPLAY_VIDEO: u64 = 109;
 
     // ---- input (`obj::INPUT_QUEUE`) --------------------------------------------------------
     /// `input_read(h, events: *mut InputEvent, cap) -> n`. Needs `READ`. Dequeues up to `cap`
@@ -523,8 +535,18 @@ pub mod sys {
     /// service's protocol has announced; blocks until done (bounded). Returns the bytes moved.
     pub const VC_BULK: u64 = 164;
 
+    /// `vc_buffer(resource_h, size, out_vc_handle: *mut u32) -> vmo_h`. Memory the VideoCore
+    /// may use: `size` bytes (rounded up to pages, at most `vc::BUFFER_MAX`) of contiguous,
+    /// zeroed RAM, given to the firmware's shared-memory service; its handle there (what MMAL
+    /// zero-copy buffers name) goes to `out_vc_handle`. The VMO (`BASIC | READ | WRITE | MAP`)
+    /// maps non-cacheable, as the firmware writes it; `DISPLAY_VIDEO` shows it. Its pages are
+    /// freed once the last handle and mapping are gone *and* the firmware let go of it. Needs a
+    /// resource with `rights::MEDIA`. Errors: `ACCESS`, `UNSUPPORTED`, `INVALID`, `NO_MEMORY`,
+    /// `IO` (refused by the firmware).
+    pub const VC_BUFFER: u64 = 165;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 165;
+    pub const COUNT: u64 = 166;
 }
 
 /// VideoCore services (`sys::VC_*`).
@@ -536,6 +558,8 @@ pub mod vc {
     pub const BULK_RECEIVE: u64 = 1;
     /// `VC_BULK`: the largest transfer.
     pub const BULK_MAX: usize = 64 << 20;
+    /// `VC_BUFFER`: the largest buffer.
+    pub const BUFFER_MAX: usize = 16 << 20;
 }
 
 /// Error codes. Syscalls return `-(code)`.
@@ -817,6 +841,14 @@ pub mod display {
     /// `DisplayInfo::flags`: the framebuffer is scanned out directly (no copy at present):
     /// writes may become visible before `DISPLAY_PRESENT`, and presents complete at once.
     pub const FLAG_DIRECT_SCANOUT: u32 = 1 << 4;
+    /// `DisplayInfo::flags`: the display has a video plane (`DISPLAY_VIDEO`).
+    pub const FLAG_VIDEO_PLANE: u32 = 1 << 5;
+    /// `DISPLAY_VIDEO`: the most planes in one list.
+    pub const VIDEO_PLANES_MAX: usize = 4;
+    /// `VideoPlane::format`: 8-bit Y, then U and V at half resolution both ways (I420).
+    pub const VIDEO_I420: u32 = 1;
+    /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601.
+    pub const VIDEO_BT709: u32 = 1;
     /// `DISPLAY_FRAMEBUFFER` cache modes. Default: normal write-back cacheable memory — what
     /// the host reads (coherent with the guest's caches on HVF/KVM, irrelevant under TCG) and
     /// by far the fastest to draw into.
@@ -826,6 +858,28 @@ pub mod display {
     /// Device-nGnRE: every access goes to memory, unaligned/pair accesses fault.
     /// Benchmarks only.
     pub const CACHE_DEVICE: u32 = 2;
+}
+
+/// A picture on the video plane (`DISPLAY_VIDEO`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoPlane {
+    /// The `VC_BUFFER` VMO holding the picture.
+    pub vmo: u32,
+    /// `display::VIDEO_*` format.
+    pub format: u32,
+    /// `display::VIDEO_BT709`: the colour matrix (else BT.601); limited range either way.
+    pub flags: u32,
+    /// The picture's size in pixels (both even for I420).
+    pub width: u32,
+    pub height: u32,
+    /// Byte offsets of the Y, U and V planes in the buffer, and their row pitches.
+    pub offsets: [u32; 3],
+    pub pitches: [u32; 3],
+    /// The part of the picture shown (even position and size for I420).
+    pub src: DisplayRect,
+    /// Where on the screen it goes, scaled.
+    pub dst: DisplayRect,
 }
 
 /// A rectangle of screen pixels (`DISPLAY_PRESENT`).

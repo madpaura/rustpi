@@ -80,7 +80,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::DISPLAY_INFO..=sys::RESERVED_DISPLAY_INPUT_LAST => super::gfx::call(nr, a),
         sys::NET_FIRST..=sys::NET_LAST => super::net::call(nr, a),
         sys::RANDOM => crate::random::fill_user(usize_arg(a[0]), usize_arg(a[1])).map(|()| a[1]),
-        sys::VC_OPEN..=sys::VC_BULK => super::vc::call(nr, a),
+        sys::VC_OPEN..=sys::VC_BUFFER => super::vc::call(nr, a),
         _ => Err(Error::NOSYS),
     }
 }

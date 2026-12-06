@@ -240,6 +240,9 @@ impl Display {
         if self.dev.direct_scanout() {
             flags |= dabi::FLAG_DIRECT_SCANOUT;
         }
+        if self.dev.has_video_plane() {
+            flags |= dabi::FLAG_VIDEO_PLANE;
+        }
         DisplayInfo {
             width: m.width,
             height: m.height,
@@ -445,6 +448,25 @@ impl Display {
             return alloc::vec::Vec::new();
         }
         self.dev.modes()
+    }
+
+    /// `DISPLAY_VIDEO`: `pics` (bottom to top) checked against the mode; returns how many
+    /// are shown.
+    pub fn set_video(
+        &self,
+        pics: alloc::vec::Vec<crate::drivers::display::VideoPicture>,
+    ) -> KResult<usize> {
+        if !self.dev.has_video_plane() {
+            return Err(Error::UNSUPPORTED);
+        }
+        let m = self.dev.mode();
+        if pics
+            .iter()
+            .any(|p| p.dst.is_empty() || p.dst.right() > m.width || p.dst.bottom() > m.height)
+        {
+            return Err(Error::INVALID);
+        }
+        self.dev.set_video(pics).map_err(dev_err)
     }
 
     pub fn set_mode(&self, width: u32, height: u32) -> KResult<ModeInfo> {

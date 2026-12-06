@@ -38,6 +38,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::DISPLAY_TRACK_CURSOR => display_track_cursor(hv(a[0])?, a[1]),
         sys::DISPLAY_SET_MODE => display_set_mode(hv(a[0])?, a[1], a[2]),
         sys::DISPLAY_MODES => display_modes(hv(a[0])?, a[1], a[2]),
+        sys::DISPLAY_VIDEO => display_video(hv(a[0])?, a[1], a[2]),
         sys::INPUT_READ => input_read(hv(a[0])?, a[1], a[2]),
         sys::INPUT_DEVICES => input_devices(hv(a[0])?, a[1], a[2]),
         sys::INPUT_INFO => input_info(hv(a[0])?, a[1], a[2]),
@@ -151,6 +152,69 @@ fn display_modes(h: u32, out: u64, cap: u64) -> SysResult {
         )?;
     }
     Ok(n as u64)
+}
+
+fn display_video(h: u32, planes: u64, n: u64) -> SysResult {
+    let d = display(h, rights::WRITE)?;
+    let n = n as usize;
+    if n > dabi::VIDEO_PLANES_MAX {
+        return Err(Error::INVALID);
+    }
+    let mut raw = [vibe_abi::VideoPlane::default(); dabi::VIDEO_PLANES_MAX];
+    copy_from_user(slice_bytes_mut(&mut raw[..n]), planes as usize)?;
+    let mut pics = alloc::vec::Vec::with_capacity(n);
+    for v in &raw[..n] {
+        let vmo = proc::current().get::<crate::object::vmo::Vmo>(v.vmo, rights::READ)?;
+        let buffer = crate::drivers::vcsm::lookup(crate::object::KernelObject::koid(&*vmo))
+            .ok_or(Error::WRONG_TYPE)?;
+        pics.push(video_picture(v, buffer).ok_or(Error::INVALID)?);
+    }
+    d.set_video(pics).map(|shown| shown as u64)
+}
+
+/// Checks a `VideoPlane` against its buffer: I420, even sizes, every plane's rows inside.
+fn video_picture(
+    v: &vibe_abi::VideoPlane,
+    buffer: alloc::sync::Arc<crate::drivers::vcsm::VcBuffer>,
+) -> Option<crate::drivers::display::VideoPicture> {
+    if v.format != dabi::VIDEO_I420 || v.flags & !dabi::VIDEO_BT709 != 0 {
+        return None;
+    }
+    let (w, h) = (v.width, v.height);
+    let even = |x: u32| x.is_multiple_of(2);
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || !even(w) || !even(h) {
+        return None;
+    }
+    let size = buffer.size() as u64;
+    for i in 0..3 {
+        let (pw, ph) = if i == 0 { (w, h) } else { (w / 2, h / 2) };
+        let (off, pitch) = (v.offsets[i] as u64, v.pitches[i] as u64);
+        if pitch < pw as u64 || pitch > 0xffff || off + pitch * (ph as u64 - 1) + pw as u64 > size {
+            return None;
+        }
+    }
+    let r = |d: DisplayRect| Rect::new(d.x, d.y, d.w, d.h);
+    let (src, dst) = (r(v.src), r(v.dst));
+    let src_ok = !src.is_empty()
+        && even(src.x)
+        && even(src.y)
+        && even(src.w)
+        && even(src.h)
+        && src.right() <= w
+        && src.bottom() <= h;
+    if !src_ok || dst.w < 4 || dst.h < 4 || dst.right() > 4096 || dst.bottom() > 4096 {
+        return None;
+    }
+    Some(crate::drivers::display::VideoPicture {
+        buffer,
+        bt709: v.flags & dabi::VIDEO_BT709 != 0,
+        width: w,
+        height: h,
+        offsets: v.offsets,
+        pitches: v.pitches,
+        src,
+        dst,
+    })
 }
 
 fn input_queue(h: u32) -> KResult<alloc::sync::Arc<InputQueueObj>> {

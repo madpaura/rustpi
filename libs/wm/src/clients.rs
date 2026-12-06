@@ -137,6 +137,34 @@ impl Engine {
                 }
                 self.configure(i, false);
             }
+            Request::VideoQuery => {
+                let ok = self.video_plane;
+                self.send(client, Event::VideoSupport { ok });
+            }
+            Request::VideoBuffer { window, .. } => {
+                // The host keeps the buffer (and its handle); here only the window is checked.
+                if self.idx_of(client, window).is_none() {
+                    self.protocol_error(client, ErrorCode::BadWindow, window);
+                }
+            }
+            Request::VideoShow { window, index, area, crop } => {
+                let Some(i) = self.idx_of(client, window) else {
+                    return self.protocol_error(client, ErrorCode::BadWindow, window);
+                };
+                if !self.video_plane || crop.w <= 0 || crop.h <= 0 || crop.x < 0 || crop.y < 0 {
+                    return self.protocol_error(client, ErrorCode::BadValue, window);
+                }
+                let cs = self.wins[i].content_size(&self.look);
+                let g = |r: vibe_proto::Rect| Rect::new(r.x, r.y, r.w, r.h);
+                let (area, crop) = (g(area).intersect(&Rect::new(0, 0, cs.w, cs.h)), g(crop));
+                let v = (!area.is_empty()).then_some(crate::window::WinVideo { index, area, crop });
+                self.set_win_video(i, v);
+            }
+            Request::VideoStop { window } => {
+                if let Some(i) = self.idx_of(client, window) {
+                    self.set_win_video(i, None);
+                }
+            }
             Request::SetSize { window, width, height } => {
                 let Some(i) = self.idx_of(client, window) else {
                     return self.protocol_error(client, ErrorCode::BadWindow, window);
@@ -297,6 +325,7 @@ impl Engine {
             scaled: None,
             snap_dirty: true,
             dying: false,
+            video: None,
             seq,
         };
         let want = w.clamp_content(Size::new(dim(s[0]), dim(s[1])));

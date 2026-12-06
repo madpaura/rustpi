@@ -785,7 +785,7 @@ fn for_each_range(
 }
 
 /// The bus address the VideoCore uses for RAM at `pa` (the uncached alias).
-fn dma_bus(pa: u64) -> Option<u32> {
+pub(crate) fn dma_bus(pa: u64) -> Option<u32> {
     let fdt = dtb::get();
     let node = fdt
         .find_compatible("brcm,bcm2835-vchiq")

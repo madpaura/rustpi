@@ -739,6 +739,30 @@ pub fn vc_bulk(h: u32, dir: u64, vmo: u32, offset: u64, len: u64) -> Result<u64>
     ret(raw(sys::VC_BULK, h as u64, dir, vmo as u64, offset, len, 0))
 }
 
+pub fn vc_buffer(resource: u32, size: usize, vc_handle: &mut u32) -> Result<u64> {
+    ret(raw(
+        sys::VC_BUFFER,
+        resource as u64,
+        size as u64,
+        vc_handle as *mut u32 as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn display_video(h: u32, planes: &[vibe_abi::VideoPlane]) -> Result<u64> {
+    ret(raw(
+        sys::DISPLAY_VIDEO,
+        h as u64,
+        planes.as_ptr() as u64,
+        planes.len() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
 pub fn wifi(resource: u32, op: u32, buf: *mut u8, len: usize) -> Result<u64> {
     ret(raw(
         sys::WIFI,

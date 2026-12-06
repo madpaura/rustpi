@@ -64,11 +64,26 @@ impl Buffer {
     }
 }
 
+/// A picture buffer a client registered for a window's video (`VideoBuffer`): a `VC_BUFFER`
+/// VMO and its I420 layout (checked by the kernel when shown).
+pub struct VideoBuffer {
+    pub window: u32,
+    pub index: u8,
+    pub vmo: Vmo,
+    pub width: u32,
+    pub height: u32,
+    pub offsets: [u32; 3],
+    pub pitches: [u32; 3],
+    pub bt709: bool,
+}
+
 pub struct Client {
     pub id: ClientId,
     pub ch: Channel,
     pub pid: u64,
     pub buffers: Vec<Buffer>,
+    /// Video picture buffers, by window and number.
+    pub videos: Vec<VideoBuffer>,
     pub outbox: VecDeque<Vec<u8>>,
     /// Commits read since the last composited frame.
     pub commits: u32,
@@ -83,6 +98,7 @@ impl Client {
             ch,
             pid,
             buffers: Vec::new(),
+            videos: Vec::new(),
             outbox: VecDeque::new(),
             commits: 0,
             dead: false,

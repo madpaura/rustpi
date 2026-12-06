@@ -49,6 +49,19 @@ fn requests() -> Vec<Request> {
         Request::SetSetting { setting: Setting::Resolution { w: 1920, h: 1200 } },
         Request::GetFullSettings,
         Request::SetSize { window: 2, width: 1104, height: 708 },
+        Request::VideoQuery,
+        Request::VideoBuffer {
+            window: 3,
+            index: MAX_VIDEO_BUFFERS - 1,
+            buffer: 77,
+            width: 1920,
+            height: 1080,
+            offsets: [0, 1920 * 1088, 1920 * 1088 * 5 / 4],
+            pitches: [1920, 960, 960],
+            bt709: true,
+        },
+        Request::VideoShow { window: 3, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
+        Request::VideoStop { window: 3 },
     ]
 }
 
@@ -77,6 +90,7 @@ fn events() -> Vec<Event> {
             settings: Settings { dark: true, layout: "fr".to_string(), tz_minutes: 330, reduce_motion: true, clock_24h: false, ..Settings::default() },
         },
         Event::FullSettings { settings: Settings::default() },
+        Event::VideoSupport { ok: true },
         Event::FullSettings {
             settings: Settings {
                 dark: true,
@@ -393,4 +407,28 @@ fn scale_and_resolution_rules() {
         assert_eq!(Resolution::parse(bad), None, "{bad}");
     }
     assert_eq!(alloc::format!("{}", r(1440, 900)), "1440x900");
+}
+
+#[test]
+fn video_buffer_index_and_handles_are_checked() {
+    let mut b = Vec::new();
+    let mut h = Vec::new();
+    let req = Request::VideoBuffer {
+        window: 1,
+        index: 0,
+        buffer: 5,
+        width: 2,
+        height: 2,
+        offsets: [0; 3],
+        pitches: [2, 1, 1],
+        bt709: false,
+    };
+    req.encode(&mut b, &mut h).unwrap();
+    assert_eq!(h, [5]);
+    assert_eq!(Request::decode(&b, &[]), Err(DecodeError::HandleCount));
+    b[5] = MAX_VIDEO_BUFFERS;
+    assert_eq!(Request::decode(&b, &h), Err(DecodeError::BadValue));
+    let mut b = Vec::new();
+    Request::VideoQuery.encode(&mut b, &mut h).unwrap();
+    assert!(Request::decode(&b, &[1]).is_err());
 }

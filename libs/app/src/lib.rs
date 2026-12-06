@@ -203,7 +203,7 @@ pub mod format;
 mod run;
 
 pub use conn::{Connection, Window, WindowOptions};
-pub use context::{Context, MAX_WATCHES, SourceId};
+pub use context::{Context, MAX_WATCHES, SourceId, VideoLayout};
 pub use run::{EXIT_DISCONNECTED, run};
 pub use vibe_proto::{Event, Request, Resolution, Setting, Settings, WindowKind, WindowStates};
 

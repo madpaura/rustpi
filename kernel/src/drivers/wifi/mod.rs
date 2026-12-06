@@ -65,86 +65,22 @@ fn thread(pa: usize, irq: Option<dtb::IrqSpec>) {
     bcm2835_gpio::set_function(34..=39, Function::Alt3);
     bcm2835_gpio::set_pull(34..=34, Pull::None);
     bcm2835_gpio::set_pull(35..=39, Pull::Up);
-    // Power-cycle the chip (WL_ON low, then high) so it starts from reset.
-    if let Err(e) = bcm2835_mbox::set_expander_gpio(EXPANDER_WL_ON, false) {
-        // Seen on a Pi 3 Model B: the firmware leaves the tag unanswered (and QEMU has no
-        // expander). The chip is then used as the firmware left it: powered (the probe below
-        // tells).
-        info!(
-            "wifi: no power cycle through WL_ON ({:?}): chip used as the firmware left it",
-            e
-        );
-    }
-    sched::sleep(Duration::from_millis(20));
-    let _ = bcm2835_mbox::set_expander_gpio(EXPANDER_WL_ON, true);
-    sched::sleep(Duration::from_millis(150));
-    let base = super::bcm2835_clk::emmc_clock_hz().unwrap_or(50_000_000);
-    let mut host = Sdhci::new(regs, base);
-    let functions = match host.init_sdio() {
-        Ok(n) => n,
-        Err(e) => {
-            info!("wifi: no SDIO device ({:?})", e);
-            return;
-        }
-    };
-    info!(
-        "wifi: SDIO device with {} function(s) (SDHCI v{}, base clock {} MHz)",
-        functions,
-        host.version() + 1,
-        base / 1_000_000
-    );
-    let mut c = match chip::Chip::attach(&mut host) {
-        Ok(c) => {
-            info!(
-                "wifi: Broadcom chip {} rev {} (id {:#x})",
-                c.id, c.rev, c.raw_id
-            );
-            crate::hwinfo::set(
-                "wifi.chip",
-                &alloc::format!("Broadcom/Cypress BCM{} rev {} (SDIO)", c.id, c.rev),
-            );
-            c
-        }
-        Err(e) => {
-            warn!("wifi: chip bring-up failed: {}", e);
-            return;
-        }
-    };
-    if c.id != 43430 {
-        warn!("wifi: only the BCM43430 is supported");
-        return;
-    }
-    // The firmware files come with the system image (xtask installs them for the Pi).
-    let mut fw = None;
-    for _ in 0..100 {
-        fw = crate::fs::initrd::system_file(FIRMWARE).zip(crate::fs::initrd::system_file(NVRAM));
-        if fw.is_some() || crate::fs::initrd::system_file("/bin/init").is_some() {
-            break;
-        }
-        sched::sleep(Duration::from_millis(50)); // the image is not mounted yet
-    }
-    let Some((firmware, nvram)) = fw else {
-        warn!("wifi: no {} / {} in the system image", FIRMWARE, NVRAM);
-        return;
-    };
-    let t = crate::time::Instant::now();
-    match c.boot(&mut host, firmware, nvram) {
-        Ok(()) => info!(
-            "wifi: firmware running ({} KiB loaded in {} ms)",
-            firmware.len() / 1024,
-            t.elapsed().as_millis()
-        ),
-        Err(e) => {
-            warn!("wifi: firmware boot failed: {}", e);
-            return;
-        }
-    }
-    let mut bus = sdpcm::Bus::new(host, c);
-    let mac = match configure(&mut bus) {
-        Ok(m) => m,
-        Err(e) => {
-            warn!("wifi: firmware setup failed: {:?}", e);
-            return;
+    // The chip sometimes stops answering during bring-up (an SDIO command times out): start
+    // again from a power cycle and a fresh firmware download, a few times.
+    let mut attempt = 0;
+    let (bus, mac) = loop {
+        attempt += 1;
+        match bring_up(regs) {
+            Ok(x) => break x,
+            Err(Fatal::No) if attempt < BRING_UP_TRIES => {
+                warn!(
+                    "wifi: starting again (attempt {} of {})",
+                    attempt + 1,
+                    BRING_UP_TRIES
+                );
+                sched::sleep(Duration::from_millis(200));
+            }
+            Err(_) => return,
         }
     };
     // The chip's interrupt: functions 1 and 2 and the master enable (CCCR), then the
@@ -185,6 +121,102 @@ fn thread(pa: usize, irq: Option<dtb::IrqSpec>) {
         if irq_ok { "interrupt driven" } else { "polled" }
     );
     wlan.run();
+}
+
+/// Bring-up attempts before WiFi is given up for this boot.
+const BRING_UP_TRIES: u32 = 3;
+
+/// Why a bring-up attempt stopped: `No` is worth another attempt (the chip did not answer),
+/// `Yes` is not (no device, another chip, no firmware files).
+enum Fatal {
+    Yes,
+    No,
+}
+
+/// Powers the chip up from reset, downloads its firmware and configures it.
+fn bring_up(regs: crate::mm::mmio::MmioRegion) -> Result<(sdpcm::Bus, [u8; 6]), Fatal> {
+    // Power-cycle the chip (WL_ON low, then high) so it starts from reset.
+    if let Err(e) = bcm2835_mbox::set_expander_gpio(EXPANDER_WL_ON, false) {
+        // Seen on a Pi 3 Model B: the firmware leaves the tag unanswered (and QEMU has no
+        // expander). The chip is then used as the firmware left it: powered (the probe below
+        // tells).
+        info!(
+            "wifi: no power cycle through WL_ON ({:?}): chip used as the firmware left it",
+            e
+        );
+    }
+    sched::sleep(Duration::from_millis(20));
+    let _ = bcm2835_mbox::set_expander_gpio(EXPANDER_WL_ON, true);
+    sched::sleep(Duration::from_millis(150));
+    let base = super::bcm2835_clk::emmc_clock_hz().unwrap_or(50_000_000);
+    let mut host = Sdhci::new(regs, base);
+    let functions = match host.init_sdio() {
+        Ok(n) => n,
+        Err(e) => {
+            info!("wifi: no SDIO device ({:?})", e);
+            return Err(Fatal::Yes);
+        }
+    };
+    info!(
+        "wifi: SDIO device with {} function(s) (SDHCI v{}, base clock {} MHz)",
+        functions,
+        host.version() + 1,
+        base / 1_000_000
+    );
+    let mut c = match chip::Chip::attach(&mut host) {
+        Ok(c) => {
+            info!(
+                "wifi: Broadcom chip {} rev {} (id {:#x})",
+                c.id, c.rev, c.raw_id
+            );
+            crate::hwinfo::set(
+                "wifi.chip",
+                &alloc::format!("Broadcom/Cypress BCM{} rev {} (SDIO)", c.id, c.rev),
+            );
+            c
+        }
+        Err(e) => {
+            warn!("wifi: chip bring-up failed: {}", e);
+            return Err(Fatal::No);
+        }
+    };
+    if c.id != 43430 {
+        warn!("wifi: only the BCM43430 is supported");
+        return Err(Fatal::Yes);
+    }
+    // The firmware files come with the system image (xtask installs them for the Pi).
+    let mut fw = None;
+    for _ in 0..100 {
+        fw = crate::fs::initrd::system_file(FIRMWARE).zip(crate::fs::initrd::system_file(NVRAM));
+        if fw.is_some() || crate::fs::initrd::system_file("/bin/init").is_some() {
+            break;
+        }
+        sched::sleep(Duration::from_millis(50)); // the image is not mounted yet
+    }
+    let Some((firmware, nvram)) = fw else {
+        warn!("wifi: no {} / {} in the system image", FIRMWARE, NVRAM);
+        return Err(Fatal::Yes);
+    };
+    let t = crate::time::Instant::now();
+    match c.boot(&mut host, firmware, nvram) {
+        Ok(()) => info!(
+            "wifi: firmware running ({} KiB loaded in {} ms)",
+            firmware.len() / 1024,
+            t.elapsed().as_millis()
+        ),
+        Err(e) => {
+            warn!("wifi: firmware boot failed: {}", e);
+            return Err(Fatal::No);
+        }
+    }
+    let mut bus = sdpcm::Bus::new(host, c);
+    match configure(&mut bus) {
+        Ok(m) => Ok((bus, m)),
+        Err(e) => {
+            warn!("wifi: firmware setup failed: {:?}", e);
+            Err(Fatal::No)
+        }
+    }
 }
 
 /// CCCR interrupt enable: bit 0 master, bit n function n.

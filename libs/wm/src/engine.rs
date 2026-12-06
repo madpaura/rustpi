@@ -65,6 +65,8 @@ pub struct Engine {
     pub(crate) frame_interval: u64,
     pub(crate) reduce_motion: bool,
     pub(crate) sw_cursor: bool,
+    /// The display has a video plane (set by the host).
+    pub(crate) video_plane: bool,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -209,6 +211,7 @@ impl Engine {
             frame_interval: cfg.frame_interval_ms.max(1) as u64,
             reduce_motion: cfg.reduce_motion,
             sw_cursor: cfg.software_cursor,
+            video_plane: false,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -861,6 +864,46 @@ impl Engine {
                 mapped: w.mapped,
             })
             .collect()
+    }
+
+    /// Tells the engine whether the display has a video plane (answers to
+    /// [`vibe_proto::Request::VideoQuery`]; `VideoShow` is refused without one).
+    pub fn set_video_plane(&mut self, on: bool) {
+        self.video_plane = on;
+    }
+
+    /// The videos to show on the display's video planes now, bottom to top (at most `max`,
+    /// the topmost): windows showing video that are on screen, whole and still (not
+    /// animating), each clipped to its content and the screen, with the matching part of the
+    /// picture (even coordinates, as I420 wants).
+    pub fn video_out(&self, max: usize) -> Vec<crate::VideoOut> {
+        let mut v: Vec<crate::VideoOut> = self.wins.iter().rev().filter_map(|w| self.win_video(w)).take(max).collect();
+        v.reverse();
+        v
+    }
+
+    fn win_video(&self, w: &crate::window::Window) -> Option<crate::VideoOut> {
+        let screen = Rect::new(0, 0, self.screen.w, self.screen.h);
+        {
+            let v = w.video?;
+            if !w.drawn() || w.minimized || w.dying || w.anim.is_some() || w.geo.is_some() {
+                return None;
+            }
+            let content = w.content_rect(&self.look);
+            let area = v.area.translate(content.x, content.y);
+            let vis = area.intersect(&content).intersect(&screen);
+            if vis.w < 4 || vis.h < 4 {
+                return None;
+            }
+            let (c, a) = (v.crop, area);
+            let sx = |x: i32| c.x as i64 + (x - a.x) as i64 * c.w as i64 / a.w.max(1) as i64;
+            let sy = |y: i32| c.y as i64 + (y - a.y) as i64 * c.h as i64 / a.h.max(1) as i64;
+            let even = |v: i64| (v as i32) & !1;
+            let (x0, y0) = (even(sx(vis.x)), even(sy(vis.y)));
+            let (x1, y1) = (even(sx(vis.right()) + 1), even(sy(vis.bottom()) + 1));
+            let crop = Rect::new(x0, y0, (x1 - x0).max(2), (y1 - y0).max(2));
+            Some(crate::VideoOut { client: w.client, window: w.cid, index: v.index, dst: vis, crop })
+        }
     }
 
     /// The focused window as `(client, window id)`.

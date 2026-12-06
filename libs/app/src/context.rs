@@ -60,6 +60,21 @@ pub(crate) struct Inner<M> {
     pub(crate) on_visibility: Option<Box<dyn FnMut(bool) -> M>>,
     /// Requests for the compositor, sent by the loop.
     pub(crate) outbox: Vec<Request>,
+    /// Requests carrying a handle (`VideoBuffer`), sent with it.
+    pub(crate) outbox_handles: Vec<(Request, vibe_rt::Handle)>,
+    pub(crate) on_video: Option<Box<dyn FnMut(bool) -> M>>,
+}
+
+/// An I420 picture's layout in its buffer ([`Context::video_buffer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoLayout {
+    pub width: u32,
+    pub height: u32,
+    /// Byte offsets of the Y, U and V planes, and their row pitches.
+    pub offsets: [u32; 3],
+    pub pitches: [u32; 3],
+    /// BT.709 colours (HD video), else BT.601.
+    pub bt709: bool,
 }
 
 /// The app's handle on its event loop, given to the `build` closure of [`crate::run`].
@@ -109,6 +124,8 @@ impl<M: Clone + 'static> Context<M> {
                 on_settings: None,
                 on_visibility: None,
                 outbox: Vec::new(),
+                outbox_handles: Vec::new(),
+                on_video: None,
             })),
         }
     }
@@ -237,13 +254,65 @@ impl<M: Clone + 'static> Context<M> {
     /// the whole desktop at once, saves it in the preferences file and reports the new
     /// settings to every subscriber (an invalid value is logged as a compositor error).
     pub fn set_setting(&self, s: Setting) {
-        self.inner.borrow_mut().outbox.push(Request::SetSetting { setting: s });
+        self.inner
+            .borrow_mut()
+            .outbox
+            .push(Request::SetSetting { setting: s });
     }
 
     /// Sends `f(visible)` to `update` when the window is minimized (`false`) or restored
     /// (`true`): e.g. to stop a periodic timer while nobody can see its effect.
     pub fn on_visibility(&self, f: impl FnMut(bool) -> M + 'static) {
         self.inner.borrow_mut().on_visibility = Some(Box::new(f));
+    }
+
+    /// Asks whether the display has a video plane (the hardware scales and converts YUV
+    /// pictures under the desktop); `f(answer)` goes to `update` when the compositor answers.
+    pub fn video_query(&self, f: impl FnMut(bool) -> M + 'static) {
+        let mut i = self.inner.borrow_mut();
+        i.on_video = Some(Box::new(f));
+        i.outbox.push(Request::VideoQuery);
+    }
+
+    /// Gives the compositor picture buffer number `index` for the window's video: a
+    /// `vibe_rt::vc::buffer` VMO (moved; keep a duplicate to go on using it) holding an I420
+    /// picture laid out as `layout`.
+    pub fn video_buffer(&self, index: u8, vmo: vibe_rt::Handle, layout: VideoLayout) {
+        let mut i = self.inner.borrow_mut();
+        let window = i.window;
+        let r = Request::VideoBuffer {
+            window,
+            index,
+            buffer: vmo.raw(),
+            width: layout.width,
+            height: layout.height,
+            offsets: layout.offsets,
+            pitches: layout.pitches,
+            bt709: layout.bt709,
+        };
+        i.outbox_handles.push((r, vmo));
+    }
+
+    /// Shows buffer `index` scaled into `area` of the window (physical pixels, content
+    /// coordinates), `crop` being the part of the picture: the compositor makes that area
+    /// transparent and the display shows the picture there, under the desktop.
+    pub fn video_show(&self, index: u8, area: vibe_gfx::Rect, crop: vibe_gfx::Rect) {
+        let mut i = self.inner.borrow_mut();
+        let window = i.window;
+        let p = |r: vibe_gfx::Rect| vibe_proto::Rect::new(r.x, r.y, r.w, r.h);
+        i.outbox.push(Request::VideoShow {
+            window,
+            index,
+            area: p(area),
+            crop: p(crop),
+        });
+    }
+
+    /// Stops the window's video; the compositor lets go of its buffers.
+    pub fn video_stop(&self) {
+        let mut i = self.inner.borrow_mut();
+        let window = i.window;
+        i.outbox.push(Request::VideoStop { window });
     }
 
     /// Screen size in pixels.

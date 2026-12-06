@@ -399,6 +399,22 @@ impl Framebuffer {
     }
 }
 
+/// A YUV picture for the video plane, checked against its buffer and the screen.
+#[derive(Clone)]
+pub struct VideoPicture {
+    /// The memory (kept alive while shown).
+    pub buffer: Arc<crate::drivers::vcsm::VcBuffer>,
+    pub bt709: bool,
+    /// Picture size; Y, U, V byte offsets in the buffer and their pitches.
+    pub width: u32,
+    pub height: u32,
+    pub offsets: [u32; 3],
+    pub pitches: [u32; 3],
+    /// Shown part of the picture, and where on screen (inside the mode).
+    pub src: Rect,
+    pub dst: Rect,
+}
+
 /// A display device (implemented by virtio-gpu and the linear framebuffers in `lfb`).
 pub trait DisplayDevice: Send + Sync {
     /// Driver name for logs (`virtio-gpu`, `simplefb`, `ramfb`).
@@ -467,6 +483,19 @@ pub trait DisplayDevice: Send + Sync {
     /// Called (possibly from IRQ context) when a present completes or the host's preferred
     /// mode changes.
     fn set_observer(&self, obs: Option<Observer>);
+
+    /// The device has a video plane ([`set_video`](Self::set_video)).
+    fn has_video_plane(&self) -> bool {
+        false
+    }
+
+    /// Shows `pics` (bottom to top) on video planes under the framebuffer (which then blends
+    /// with per-pixel alpha); empty removes them. Takes effect at the next frame. Returns how
+    /// many are shown (the topmost ones the hardware has room for).
+    fn set_video(&self, pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
+        let _ = pics;
+        Err(DisplayError::Unsupported)
+    }
 
     /// True while a host mode-change event has not been consumed by
     /// [`preferred_mode`](Self::preferred_mode). Lock-free, IRQ-safe (for observers).

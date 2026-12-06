@@ -81,6 +81,16 @@ impl Service {
     }
 }
 
+/// Memory the VideoCore can use (`VC_BUFFER`): a VMO (mapped non-cacheable) and its handle on
+/// the firmware's side (what MMAL zero-copy buffers name), for `size` bytes and up.
+pub fn buffer(resource: &Handle, size: usize) -> Result<(Vmo, u32)> {
+    let mut vc_handle = 0u32;
+    let h = sys::vc_buffer(resource.raw(), size, &mut vc_handle)?;
+    // SAFETY: a fresh handle owned by us.
+    let vmo = Vmo::from_handle(unsafe { Handle::from_raw(h as u32) });
+    Ok((vmo, vc_handle))
+}
+
 impl AsHandle for Service {
     fn as_handle(&self) -> &Handle {
         &self.0

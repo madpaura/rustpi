@@ -249,6 +249,8 @@ unsafe impl Pod for vibe_abi::DisplayRect {}
 unsafe impl Pod for vibe_abi::DisplayInfo {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::DisplayMode {}
+// SAFETY: as above (only u32 fields, no padding).
+unsafe impl Pod for vibe_abi::VideoPlane {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::InputEvent {}
 // SAFETY: as above.

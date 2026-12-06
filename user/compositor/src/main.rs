@@ -167,6 +167,9 @@ struct Compositor {
     cursor: Box<[u32; 64 * 64]>,
     first_frame: bool,
     start_ns: u64,
+    /// What the display's video planes show (as last set), and how many fit.
+    video: Vec<vibe_wm::VideoOut>,
+    video_shown: usize,
     /// Last logged window list and launcher / switcher state (`wmlog`).
     wm_seen: (Vec<vibe_wm::WindowInfo>, bool, bool),
     /// Debug builds with `--screencast`: the capture server ([`screencast`]).
@@ -289,7 +292,7 @@ fn main() -> i32 {
         ..Config::default()
     };
     let napps = cfg.apps.len();
-    let eng = Engine::new(cfg, fonts);
+    let mut eng = Engine::new(cfg, fonts);
     let t_engine = Instant::now().as_nanos();
     println!(
         "compositor: {}x{}, {} apps, layout {}, {} theme, tz {:+} min, scale {} %{}{}{} (setup {} us, engine {} us)",
@@ -322,6 +325,7 @@ fn main() -> i32 {
         (t_setup - start_ns) / 1000,
         (t_engine - t_setup) / 1000,
     );
+    eng.set_video_plane(info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE != 0);
     let mut c = Compositor {
         opts,
         fonts,
@@ -354,6 +358,8 @@ fn main() -> i32 {
         enc_h: Vec::new(),
         cursor: Box::new([0; 64 * 64]),
         first_frame: true,
+        video: Vec::new(),
+        video_shown: 0,
         start_ns,
         wm_seen: (Vec::new(), false, false),
         #[cfg(feature = "screencast")]
@@ -393,6 +399,7 @@ impl Compositor {
             self.periodic(now);
             self.eng.tick(now);
             self.frame(now);
+            self.sync_video();
             self.flush_outputs(now);
             let requested = self.arm_timer(now_ns);
             if let Err(e) = self.wait() {
@@ -579,6 +586,62 @@ impl Compositor {
         }
     }
 
+    /// Puts what the engine wants on the display's video planes, when that changed.
+    fn sync_video(&mut self) {
+        let want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
+        if want == self.video {
+            return;
+        }
+        let r =
+            |x: vibe_gfx::Rect| display::Rect::new(x.x as u32, x.y as u32, x.w as u32, x.h as u32);
+        let planes: Vec<vibe_rt::abi::VideoPlane> = want
+            .iter()
+            .filter_map(|v| {
+                let c = self.clients.iter().find(|c| c.id == v.client)?;
+                let b = c
+                    .videos
+                    .iter()
+                    .find(|b| b.window == v.window && b.index == v.index)?;
+                let crop =
+                    v.crop
+                        .intersect(&vibe_gfx::Rect::new(0, 0, b.width as i32, b.height as i32));
+                Some(vibe_rt::abi::VideoPlane {
+                    vmo: vibe_rt::handle::AsHandle::as_handle(&b.vmo).raw(),
+                    format: vibe_rt::abi::display::VIDEO_I420,
+                    flags: if b.bt709 {
+                        vibe_rt::abi::display::VIDEO_BT709
+                    } else {
+                        0
+                    },
+                    width: b.width,
+                    height: b.height,
+                    offsets: b.offsets,
+                    pitches: b.pitches,
+                    src: r(crop),
+                    dst: r(v.dst),
+                })
+            })
+            .collect();
+        match self.display.set_video(&planes) {
+            Ok(n) => {
+                if n < planes.len() && n != self.video_shown {
+                    println!(
+                        "compositor: {} videos, the display has room for {}: the lowest are not shown",
+                        planes.len(),
+                        n
+                    );
+                }
+                self.video_shown = n;
+            }
+            Err(e) => {
+                println!("compositor: video planes: {:?}", e);
+                let _ = self.display.set_video(&[]);
+            }
+        }
+        // Not retried until the engine wants something else.
+        self.video = want;
+    }
+
     /// Arms the timer for the earliest deadline; returns it (ns) if any.
     fn arm_timer(&mut self, now_ns: u64) -> Option<u64> {
         let mut deadline = self
@@ -762,7 +825,47 @@ impl Compositor {
                     let mem = Memory(&self.clients);
                     self.eng.client_request(now, id, req, &mem);
                 }
+                Ok(Request::VideoBuffer {
+                    window,
+                    index,
+                    buffer,
+                    width,
+                    height,
+                    offsets,
+                    pitches,
+                    bt709,
+                }) => {
+                    let vmo = vibe_rt::vmo::Vmo::from_handle(self.hs.remove(0));
+                    let c = &mut self.clients[k];
+                    c.videos
+                        .retain(|v| !(v.window == window && v.index == index));
+                    c.videos.push(clients::VideoBuffer {
+                        window,
+                        index,
+                        vmo,
+                        width,
+                        height,
+                        offsets,
+                        pitches,
+                        bt709,
+                    });
+                    let req = Request::VideoBuffer {
+                        window,
+                        index,
+                        buffer,
+                        width,
+                        height,
+                        offsets,
+                        pitches,
+                        bt709,
+                    };
+                    let mem = Memory(&self.clients);
+                    self.eng.client_request(now, id, req, &mem);
+                }
                 Ok(req) => {
+                    if let Request::VideoStop { window } = req {
+                        self.clients[k].videos.retain(|v| v.window != window);
+                    }
                     if matches!(req, Request::Commit { .. }) {
                         self.clients[k].commits += 1;
                         if let Some(p) = &mut self.theme_probe {
@@ -930,6 +1033,8 @@ impl Compositor {
             Ok(fb) => {
                 // The old mapping is unmapped here.
                 self.fb = fb;
+                // The display dropped the video planes with the old mode.
+                self.video.clear();
                 let size = Size::new(self.fb.width() as i32, self.fb.height() as i32);
                 let p = self.eng.pointer();
                 self.eng.resolution_changed(size);
