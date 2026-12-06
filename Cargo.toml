@@ -4,7 +4,7 @@ members = ["kernel", "boot/efi", "xtask", "libs/abi", "libs/gfx", "libs/brand", 
 default-members = ["xtask"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 
 [workspace.dependencies]

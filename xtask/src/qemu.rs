@@ -147,6 +147,9 @@ pub struct QemuConfig {
     pub drives: Vec<Drive>,
     /// virtio-gpu scanout size the device boots in.
     pub screen: (u32, u32),
+    /// A relative mouse as well as the tablet (QEMU sends absolute moves to the tablet,
+    /// relative ones to the mouse).
+    pub mouse: bool,
     pub gpu: Gpu,
     pub uefi: Option<UefiBoot>,
     /// A virtio-net NIC on QEMU user networking (SLIRP: guest 10.0.2.15/24, gateway and
@@ -199,6 +202,9 @@ impl QemuConfig {
             "-device".into(),
             self.virtio("tablet", true),
         ]);
+        if self.mouse {
+            d.extend(["-device".into(), self.virtio("mouse", false)]);
+        }
         if self.rng && self.bus == Bus::Pci {
             d.extend([
                 "-device".into(),
@@ -264,6 +270,9 @@ impl QemuConfig {
         // (absolute) rather than a mouse, so injected pointer positions are exact.
         c.args(["-device", "usb-hub,port=1", "-device", "usb-kbd,port=1.1"]);
         c.args(["-device", "usb-tablet,port=1.2"]);
+        if self.mouse {
+            c.args(["-device", "usb-mouse,port=1.3"]);
+        }
         c.arg("-kernel").arg(&self.kernel);
         if let Some(initrd) = &self.initrd {
             c.arg("-initrd").arg(initrd);

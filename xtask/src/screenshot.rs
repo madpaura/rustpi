@@ -26,6 +26,7 @@ the whole session (default 60 s). Use `--append gfxdemo` for the kernel test car
 Script: commands separated by ';' or newlines; coordinates are physical screen pixels (at
 any --res / --scale; the PNG has the screen's current size, also after a mode switch).
   move X Y        move the pointer (virtio tablet, absolute) to X,Y
+  rmove DX DY     move the relative mouse (`--mouse`) by DX,DY
   click [BTN]     press and release BTN: left (default), right, middle, wheel-up, wheel-down
   down [BTN]      press BTN          up [BTN]     release BTN
   key KEYS        press and release a key or a chord of QEMU qcodes joined by '+':
@@ -432,6 +433,19 @@ impl Session {
                     let mut it = arg.split_whitespace();
                     let (x, y) = (num(it.next().unwrap_or(""))?, num(it.next().unwrap_or(""))?);
                     self.move_to(x, y)?;
+                }
+                "rmove" => {
+                    let mut it = arg.split_whitespace();
+                    let d = |s: Option<&str>| {
+                        s.unwrap_or("")
+                            .parse::<i32>()
+                            .map_err(|_| format!("rmove DX DY, not '{arg}'"))
+                    };
+                    let (dx, dy) = (d(it.next())?, d(it.next())?);
+                    self.send_events(&[
+                        format!("{{\"type\":\"rel\",\"data\":{{\"axis\":\"x\",\"value\":{dx}}}}}"),
+                        format!("{{\"type\":\"rel\",\"data\":{{\"axis\":\"y\",\"value\":{dy}}}}}"),
+                    ])?;
                 }
                 "click" => {
                     let b = if arg.is_empty() { "left" } else { arg.as_str() };

@@ -459,7 +459,15 @@ fn tx_thread(d: &'static Smsc) {
             return;
         }
         d.tx_wake.reset();
-        while let Some(f) = d.tx.lock().pop_front() {
+        loop {
+            // Not `while let`: its condition's guard would live through the body, holding the
+            // queue's spinlock (IRQs masked) across the transfer, which sleeps until the USB
+            // interrupt. The stack queueing the next frame then spins on the lock with IRQs
+            // masked on the CPU that takes that interrupt: both wait forever (seen on the Pi
+            // under a steady download).
+            let Some(f) = d.tx.lock().pop_front() else {
+                break;
+            };
             let len = f.len();
             pkt[0..4].copy_from_slice(&(len as u32 | TX_CMD_A_FIRST | TX_CMD_A_LAST).to_le_bytes());
             pkt[4..8].copy_from_slice(&(len as u32).to_le_bytes());

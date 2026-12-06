@@ -287,6 +287,10 @@ userspace).
 - **Calendar**: clicking the panel clock opens a month calendar (`libs/wm/src/calendar.rs`; weeks from
   Monday, today from the wall clock, "the date is not set" without one); the arrows, the wheel, Left/Right
   (month), Up/Down (year) page it, the month's title or Home go back to today; it follows midnight.
+- **Pointer**: with a hardware cursor the kernel moves it from pointer input itself (`DISPLAY_TRACK_CURSOR`),
+  while the engine follows the same events. After relative motion (a mouse) the compositor takes the
+  kernel's position, so clicks land where the cursor is shown: relative moves never bring two positions
+  that came apart back together (a mode switch with the mouse moving did, on the Pi).
 - `vibe-gfx` is pure computation (no syscalls, no globals) so it is unit-tested and benchmarked on the host.
 - **UI scale** (100/125/150/175/200 %, a desktop setting like the resolution): sizes given to the toolkit
   (builder widths, paddings, icon sizes, `WindowOptions`) are *logical* units; `vibe_ui::Scale::px` turns
@@ -522,7 +526,8 @@ userspace).
 ```sh
 cargo xtask build            # build kernel (+ userland + image when they exist)
 cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN,
-                             # --res 1920x1200, --scale 150,
+                             # --res 1920x1200, --scale 150, --mouse: a relative mouse as well,
+                             # moved by screenshot scripts' `rmove DX DY`,
                              # --no-net, --hostfwd tcp::8080-:80)
 cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail

@@ -26,6 +26,9 @@ pub struct Decoder {
     held: u8,
     /// Set when the debug chord (Ctrl+Alt+Shift+F12) was pressed.
     pub debug_chord: bool,
+    /// Set by relative motion (a mouse): the compositor then takes the pointer's position from
+    /// the kernel's hardware cursor, see `Compositor::follow_kernel_cursor`.
+    pub relative: bool,
 }
 
 impl Decoder {
@@ -34,8 +37,14 @@ impl Decoder {
             match (e.ev_type, e.code) {
                 (input::EV_ABS, input::ABS_X) => self.x = Some(e.value),
                 (input::EV_ABS, input::ABS_Y) => self.y = Some(e.value),
-                (input::EV_REL, input::REL_X) => self.dx = self.dx.saturating_add(e.value),
-                (input::EV_REL, input::REL_Y) => self.dy = self.dy.saturating_add(e.value),
+                (input::EV_REL, input::REL_X) => {
+                    self.dx = self.dx.saturating_add(e.value);
+                    self.relative = true;
+                }
+                (input::EV_REL, input::REL_Y) => {
+                    self.dy = self.dy.saturating_add(e.value);
+                    self.relative = true;
+                }
                 (input::EV_REL, input::REL_WHEEL) => {
                     self.flush(eng, now);
                     eng.pointer_scroll(now, 0, e.value.saturating_mul(-notch(eng)));

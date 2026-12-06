@@ -126,6 +126,8 @@ options:
   --kbd us|fr           desktop keyboard layout (kernel cmdline `kbd=`)
   --theme light|dark    desktop theme (`theme=`)
   --swcursor            desktop draws the pointer itself (visible in screenshots)
+  --mouse               a relative mouse next to the tablet (as on the Pi: the kernel moves the
+                        hardware cursor from its moves); screenshot scripts move it with `rmove`
   --res WxH             screen resolution: the virtio-gpu boots in this mode (default
                         1280x800) and it wins over a resolution saved in the desktop
                         preferences (`res=`)
@@ -193,6 +195,8 @@ struct Opts {
     tz_given: bool,
     /// virtio-gpu boot mode (`--res`).
     screen: (u32, u32),
+    /// A relative mouse next to the tablet (`--mouse`).
+    mouse: bool,
     gpu: Gpu,
     uefi: bool,
     /// No virtio-net NIC.
@@ -238,6 +242,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         desktop: Vec::new(),
         tz_given: false,
         screen: qemu::SCREEN,
+        mouse: false,
         gpu: Gpu::Virtio,
         uefi: false,
         no_net: false,
@@ -331,6 +336,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
+            "--mouse" => o.mouse = true,
             "--res" => {
                 let v = val("--res")?;
                 o.screen = parse_res(&v).ok_or_else(|| format!("bad --res {v} (WIDTHxHEIGHT)"))?;
@@ -633,6 +639,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
             })
             .collect(),
         screen: o.screen,
+        mouse: o.mouse,
         gpu: o.gpu,
         uefi,
         net: (!o.no_net).then(|| o.hostfwd.clone()),

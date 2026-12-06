@@ -166,6 +166,10 @@ struct Compositor {
     enc_h: Vec<u32>,
     cursor: Box<[u32; 64 * 64]>,
     first_frame: bool,
+    /// The kernel moves the hardware cursor from pointer input (`DISPLAY_TRACK_CURSOR` on).
+    kernel_cursor: bool,
+    /// Large corrections of the pointer to the kernel's cursor logged so far.
+    resyncs: u32,
     start_ns: u64,
     /// What the display's video planes show (as last set), and how many fit.
     video: Vec<vibe_wm::VideoOut>,
@@ -360,6 +364,8 @@ fn main() -> i32 {
         enc_h: Vec::new(),
         cursor: Box::new([0; 64 * 64]),
         first_frame: true,
+        kernel_cursor: false,
+        resyncs: 0,
         video: Vec::new(),
         video_shown: 0,
         start_ns,
@@ -388,7 +394,34 @@ impl Compositor {
             let _ = self.display.track_cursor(false);
             let _ = self.eng.take_cursor();
         } else {
-            let _ = self.display.track_cursor(true);
+            self.kernel_cursor = self.display.track_cursor(true).is_ok();
+        }
+    }
+
+    /// Puts the pointer where the kernel shows the hardware cursor, after relative motion.
+    ///
+    /// Both follow a mouse's moves, each on its own: the kernel at once (it moves the cursor
+    /// on screen), the engine as it reads them. With absolute input every event says where
+    /// the pointer is, but relative moves never bring two positions that came apart back
+    /// together, and clicks would land off the cursor for good. They come apart when the
+    /// compositor places the cursor while moves are queued: at a mode switch (~0.4 s on the
+    /// Pi), moves made meanwhile are applied by the kernel before the switch resets its
+    /// position and by the engine after it. The cursor on screen is what the user aims with,
+    /// so the kernel's position wins. It may be a few events ahead of what was read (those
+    /// are then applied twice until the next batch); clicks are at most that far off.
+    fn follow_kernel_cursor(&mut self, now: u64) {
+        if !core::mem::take(&mut self.decoder.relative) || !self.kernel_cursor {
+            return;
+        }
+        if let Ok(i) = self.display.info() {
+            let p = self.eng.pointer();
+            let (dx, dy) = (i.cursor_x - p.x, i.cursor_y - p.y);
+            // More than a batch's lag: the two had come apart (logged a few times only).
+            if (dx.abs() > 8 || dy.abs() > 8) && self.resyncs < 5 {
+                self.resyncs += 1;
+                println!("compositor: pointer moved to the cursor ({dx:+}, {dy:+} px)");
+            }
+            self.eng.pointer_motion(now, i.cursor_x, i.cursor_y);
         }
     }
 
@@ -756,6 +789,7 @@ impl Compositor {
                     }
                 }
             }
+            self.follow_kernel_cursor(now);
             if self.decoder.debug_chord && self.opts.debug_keys {
                 println!("compositor: debug chord, crashing on purpose");
                 panic!("debug chord");
