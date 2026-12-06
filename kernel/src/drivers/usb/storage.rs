@@ -5,7 +5,9 @@
 //! on the bulk OUT endpoint, then the data stage (IN or OUT), then a 13-byte Command Status
 //! Wrapper on bulk IN. A stalled endpoint is cleared (CLEAR_FEATURE ENDPOINT_HALT); a confused
 //! device gets the class's Bulk-Only Mass Storage Reset and both halts cleared ("reset
-//! recovery"). Data toggles of the two bulk endpoints are kept here across transfers.
+//! recovery"). Data toggles of the two bulk endpoints are kept here across transfers. A read or
+//! write that fails transiently (phase error, transfer error, unit attention) is retried after
+//! reset recovery, up to [`RETRIES`] times, before the block layer sees an I/O error.
 //!
 //! Commands: INQUIRY (name), TEST UNIT READY (until the medium is ready), READ CAPACITY(10),
 //! READ(10), WRITE(10), SYNCHRONIZE CACHE(10) (flush), REQUEST SENSE after a failed command.
@@ -34,6 +36,8 @@ const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS"
 /// Largest single READ(10)/WRITE(10): 64 KiB.
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// A failed READ(10)/WRITE(10) is tried this many more times after reset recovery.
+const RETRIES: u32 = 3;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -208,21 +212,42 @@ impl Storage {
             cdb[0] = if write { 0x2a } else { 0x28 };
             cdb[2..6].copy_from_slice(&at32.to_be_bytes());
             cdb[7..9].copy_from_slice(&count.to_be_bytes());
-            match p.command(self.hc, &cdb, chunk, !write) {
-                Ok(n) if n == chunk.len() => {}
-                r => {
-                    let sense = p.sense(self.hc);
+            // A transient failure (a phase error, a lost or garbled transfer, a unit attention)
+            // is retried after reset recovery, as Linux's usb-storage does: a stick that
+            // reports a phase error with no sense data in the middle of a long write takes the
+            // same command again. Reads and writes of whole blocks are idempotent.
+            let mut attempt = 0;
+            loop {
+                let r = p.command(self.hc, &cdb, chunk, !write);
+                if matches!(r, Ok(n) if n == chunk.len()) {
+                    break;
+                }
+                let sense = p.sense(self.hc);
+                let what = if write { "write" } else { "read" };
+                let transient = match &r {
+                    Ok(_) | Err(CmdError::Phase) | Err(CmdError::Usb(_)) => true,
+                    // No sense, recovered error, not ready, unit attention, aborted command.
+                    Err(CmdError::Failed) => {
+                        matches!(sense, None | Some((0 | 1 | 2 | 6 | 0xb, _, _)))
+                    }
+                };
+                if !transient || attempt == RETRIES {
                     warn!(
                         "usb: {}: {} {} block(s) at {}: {:?}, sense {:x?}",
-                        self.name,
-                        if write { "write" } else { "read" },
-                        count,
-                        at,
-                        r,
-                        sense
+                        self.name, what, count, at, r, sense
                     );
                     return Err(BlockError::Io);
                 }
+                attempt += 1;
+                warn!(
+                    "usb: {}: {} {} block(s) at {}: {:?}, sense {:x?}: retrying ({}/{})",
+                    self.name, what, count, at, r, sense, attempt, RETRIES
+                );
+                if !matches!(r, Err(CmdError::Phase)) {
+                    // A phase error has had its reset recovery already.
+                    p.reset_recovery(self.hc);
+                }
+                sched::sleep(Duration::from_millis(50 << attempt));
             }
         }
         Ok(())

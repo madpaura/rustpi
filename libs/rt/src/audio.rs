@@ -93,6 +93,12 @@ pub struct Output {
     queued: usize,
     /// Bytes reported played since opening.
     played: u64,
+    /// When the firmware last reported progress (or the queue last became non-empty).
+    progress_at: Instant,
+    /// Reports carrying the firmware's "ran out of samples" flag while playing.
+    underruns: u32,
+    /// Between `START` and `STOP` (a stopped output's reports carry that flag too).
+    running: bool,
 }
 
 fn msg(kind: u32, fields: &[u32]) -> [u8; 20] {
@@ -123,6 +129,9 @@ impl Output {
             rate,
             queued: 0,
             played: 0,
+            progress_at: Instant::now(),
+            underruns: 0,
+            running: true,
         };
         o.svc.send(&msg(MSG_OPEN, &[]))?;
         o.call(&msg(MSG_CONTROL, &[0, dest as u32]))?;
@@ -164,6 +173,12 @@ impl Output {
             // Bit 30 marks a report made when the firmware ran out of samples (seen on a Pi 3);
             // the bytes played are below it.
             let n = (word(m, 1) & COUNT_MASK) as usize;
+            if word(m, 1) & !COUNT_MASK != 0 && self.running && self.queued > 0 {
+                self.underruns += 1;
+            }
+            if n > 0 {
+                self.progress_at = Instant::now();
+            }
             self.queued = self.queued.saturating_sub(n);
             self.played += n as u64;
         }
@@ -207,6 +222,9 @@ impl Output {
             );
             self.svc.send(&m)?;
             self.svc.send(&bytes)?;
+            if self.queued == 0 {
+                self.progress_at = Instant::now();
+            }
             self.queued += bytes.len();
             done += n;
         }
@@ -221,6 +239,23 @@ impl Output {
             }
         }
         Ok(())
+    }
+
+    /// How long samples have been waiting with no progress reported by the firmware (zero
+    /// when nothing waits). A playing output reports every few milliseconds; a long silence
+    /// means the firmware stopped playing (the caller restarts it).
+    pub fn stalled(&mut self) -> Duration {
+        self.poll();
+        if self.queued == 0 {
+            Duration::ZERO
+        } else {
+            self.progress_at.elapsed()
+        }
+    }
+
+    /// Reports so far that said the firmware ran out of samples while playing.
+    pub fn underruns(&self) -> u32 {
+        self.underruns
     }
 
     /// Frames written but not played yet (what is still to be heard).
@@ -245,6 +280,7 @@ impl Output {
     /// Stops at once: what was queued and not played is dropped (`played_frames` says where
     /// it stopped). [`Output::start`] plays again.
     pub fn stop(&mut self) -> Result<()> {
+        self.running = false;
         self.svc.send(&msg(MSG_STOP, &[0]))?;
         self.poll();
         self.queued = 0;
@@ -253,6 +289,8 @@ impl Output {
 
     /// Plays again after [`Output::stop`].
     pub fn start(&mut self) -> Result<()> {
+        self.progress_at = Instant::now();
+        self.running = true;
         self.svc.send(&msg(MSG_START, &[]))
     }
 }

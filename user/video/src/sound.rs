@@ -22,6 +22,34 @@ pub struct Wav {
     pub data_len: u64,
 }
 
+/// A playing output that reports no progress for this long has stopped (seen on a Pi 3 with
+/// the window being maximized and minimized): it is restarted from what was heard.
+const STALL: Duration = Duration::from_millis(1000);
+
+/// Logs a stalled output (the first few) and the firmware's underrun reports as they grow.
+fn check_output(out: &mut Output, underruns: &mut u32, stalls: &mut u32) -> bool {
+    let u = out.underruns();
+    if u != *underruns {
+        if *underruns < 10 {
+            vibe_rt::println!("video: sound ran dry ({} time(s) so far)", u);
+        }
+        *underruns = u;
+    }
+    let stalled = out.stalled();
+    if stalled < STALL {
+        return false;
+    }
+    *stalls += 1;
+    if *stalls <= 10 {
+        vibe_rt::println!(
+            "video: sound stalled: {} frame(s) waiting, no progress for {} ms: restarting it",
+            out.latency_frames(),
+            stalled.as_millis()
+        );
+    }
+    true
+}
+
 /// The desktop's sound settings: where it goes, and its attenuation.
 type Sound = (Dest, i32);
 
@@ -141,8 +169,9 @@ pub fn run_wav(shared: Arc<Shared>, resource: Handle, path: String) {
     let mut paused = false;
     let mut bytes = Vec::new();
     let mut samples: Vec<i16> = Vec::new();
+    let (mut underruns, mut stalls) = (0u32, 0u32);
     loop {
-        let (quit, seek, want_pause, want_sound) = {
+        let (quit, mut seek, want_pause, want_sound) = {
             let mut s = shared.state.lock();
             (s.quit, s.audio_seek.take(), s.paused, s.sound)
         };
@@ -152,6 +181,10 @@ pub fn run_wav(shared: Arc<Shared>, resource: Handle, path: String) {
         if want_sound != sound {
             sound = want_sound;
             apply_sound(&mut out, sound);
+        }
+        if seek.is_none() && !paused && check_output(&mut out, &mut underruns, &mut stalls) {
+            let heard = (base + out.played_frames() as i64).max(0) as u64;
+            seek = Some((heard * 1_000_000 / wav.rate as u64) as i64);
         }
         if let Some(us) = seek {
             let _ = out.stop();
@@ -274,6 +307,7 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
     let mut frame = Vec::new();
     let mut pcm: Vec<i16> = Vec::new();
     let mut errors = 0u32;
+    let (mut underruns, mut stalls) = (0u32, 0u32);
     let restart = |at_us: i64, out: &mut Output, dec: &mut vibe_aac::Decoder| {
         let _ = out.stop();
         dec.reset();
@@ -301,12 +335,19 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
         let heard_us =
             seg_us + ((out.played_frames() - seg_played) * 1_000_000 / rate as u64) as i64;
         let mut jump = seek;
+        if jump.is_none() && !paused && check_output(&mut out, &mut underruns, &mut stalls) {
+            jump = Some(heard_us);
+        }
         if want_pause != paused {
             paused = want_pause;
             if paused {
-                let _ = out.stop();
-                // Played again from what was heard.
-                jump = Some(heard_us);
+                // Stop now, ready to play from what was heard (`restart` leaves it stopped).
+                jump = Some(jump.unwrap_or(heard_us));
+            } else if jump.is_none() {
+                // Positioned at the pause already: start the output again. (Without this the
+                // firmware stays stopped and the clock, and the pictures with it, stand still.)
+                seg_played = out.played_frames();
+                let _ = out.start();
             }
         }
         if let Some(us) = jump {
