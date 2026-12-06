@@ -1069,7 +1069,11 @@ impl Compositor {
 // The `process`/`network` grants (BASIC plus these rights) never carry the secret store's.
 const _: () = {
     use vibe_rt::abi::rights;
-    assert!((rights::BASIC | rights::OPEN_PROCESS | rights::NET_ADMIN) & rights::SECRETS == 0);
+    assert!(
+        (rights::BASIC | rights::OPEN_PROCESS | rights::NET_ADMIN | rights::MEDIA)
+            & rights::SECRETS
+            == 0
+    );
 };
 
 impl Compositor {
@@ -1090,6 +1094,9 @@ impl Compositor {
         }
         if g.caps & options::caps::NETWORK != 0 {
             r |= rights::NET_ADMIN;
+        }
+        if g.caps & options::caps::MEDIA != 0 {
+            r |= rights::MEDIA;
         }
         if r != 0
             && let Some(h) = self

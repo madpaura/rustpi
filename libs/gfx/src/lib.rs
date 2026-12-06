@@ -86,6 +86,7 @@ mod shapes;
 mod span;
 mod surface;
 mod text;
+pub mod yuv;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;

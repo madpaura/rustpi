@@ -269,6 +269,21 @@ impl<'a> Canvas<'a> {
         &mut self.px[s + x0 as usize..s + x1 as usize]
     }
 
+    /// For each row of local rect `r` inside the clip, `f(local y, local x of the row's first
+    /// pixel, the row's pixels)`: for producers that write whole rows themselves (video
+    /// pictures converted straight into a window).
+    pub fn for_each_row(&mut self, r: Rect, mut f: impl FnMut(i32, i32, &mut [u32])) {
+        let a = self.clip_abs(r);
+        if a.is_empty() {
+            return;
+        }
+        let (ox, oy) = (self.origin.x, self.origin.y);
+        for y in a.y..a.bottom() {
+            let row = self.row_mut(y, a.x, a.right());
+            f(y - oy, a.x - ox, row);
+        }
+    }
+
     /// Pixel at local `(x, y)`, or `None` if outside the clip.
     pub fn pixel(&self, x: i32, y: i32) -> Option<u32> {
         let p = Point::new(x.saturating_add(self.origin.x), y.saturating_add(self.origin.y));

@@ -1,0 +1,10 @@
+[package]
+name = "vibe-mp4"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]

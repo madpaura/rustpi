@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "boot/efi", "xtask", "libs/abi", "libs/gfx", "libs/brand", "libs/ui", "libs/proto", "libs/wm", "libs/term", "libs/fs", "libs/fdt", "libs/usb", "libs/bt", "libs/http", "libs/html", "libs/json", "libs/agent", "libs/net", "libs/crypto", "libs/ssh", "libs/tls", "libs/flate", "libs/archive", "libs/text", "libs/rt", "libs/app", "user/*"]
+members = ["kernel", "boot/efi", "xtask", "libs/abi", "libs/gfx", "libs/brand", "libs/ui", "libs/proto", "libs/wm", "libs/term", "libs/fs", "libs/fdt", "libs/usb", "libs/bt", "libs/http", "libs/html", "libs/json", "libs/agent", "libs/net", "libs/crypto", "libs/ssh", "libs/tls", "libs/flate", "libs/archive", "libs/text", "libs/mp4", "libs/mmal", "libs/rt", "libs/app", "user/*"]
 default-members = ["xtask"]
 
 [workspace.package]
@@ -30,6 +30,8 @@ vibe-flate = { path = "libs/flate" }
 vibe-brand = { path = "libs/brand" }
 vibe-archive = { path = "libs/archive" }
 vibe-text = { path = "libs/text" }
+vibe-mp4 = { path = "libs/mp4" }
+vibe-mmal = { path = "libs/mmal" }
 vibe-rt = { path = "libs/rt" }
 vibe-app = { path = "libs/app" }
 

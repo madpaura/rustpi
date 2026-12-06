@@ -26,29 +26,25 @@ const PIXEL_ORDER_BGR: u32 = 0;
 const DEFAULT_SIZE: (u32, u32) = (1280, 800);
 const MAX_SIDE: u32 = 4096;
 
-/// Asks the firmware for a framebuffer and registers it as the display. Returns whether it did.
-///
-/// Two screens' worth of height first, for the HVS driver's page flips
-/// ([`super::bcm2835_hvs`]); a firmware short of GPU memory gets asked for one, shown as a plain
-/// framebuffer.
+/// Registers the display: the HVS driver ([`super::bcm2835_hvs`]) at the screen's size, else a
+/// framebuffer from the firmware shown plainly. Returns whether one is registered.
 pub fn probe() -> bool {
     if !mbox::available() {
         return false;
     }
     let (w, h) = size();
-    if bootargs::value("hvs") != Some("off") {
-        match allocate(w, h, 2) {
-            Ok((base, bus, mode)) => {
-                return super::bcm2835_hvs::register(base, bus, mode)
-                    || super::lfb::register_firmware_fb(base, mode);
-            }
-            Err(e) => warn!(
-                "bcm2835-fb: no double-height {}x{} framebuffer ({:?}): one buffer",
-                w, h, e
-            ),
-        }
+    // The display hardware driven directly, from RAM: no framebuffer in the GPU's memory (which
+    // the video decoder needs).
+    let mode = ModeInfo {
+        width: w,
+        height: h,
+        stride: w * 4,
+        format: PixelFormat::Xrgb8888,
+    };
+    if super::bcm2835_hvs::register(mode) {
+        return true;
     }
-    match allocate(w, h, 1) {
+    match allocate(w, h) {
         Ok((base, _, mode)) => super::lfb::register_firmware_fb(base, mode),
         Err(e) => {
             warn!(
@@ -236,66 +232,9 @@ pub(super) fn set_timing(t: &super::edid::Timing) -> Result<(), MboxError> {
     mbox::property(&mut msg[..n])
 }
 
-/// Gives the framebuffer back to the firmware (before asking for one of another size).
-pub(super) fn release_buffer() {
-    const TAG_RELEASE_BUFFER: u32 = 0x0004_8001;
-    let mut msg = [0u32; 8];
-    if let Ok(n) = mbox::build(&mut msg, &[(TAG_RELEASE_BUFFER, &[])]) {
-        let _ = mbox::property(&mut msg[..n]);
-    }
-}
-
-/// The first row of the second screen of a two-screen framebuffer: the first row after the first
-/// screen that starts on a page boundary (each screen is mapped on its own, whole pages: with
-/// 1440 x 900, say, the first screen ends mid-page).
-fn second_row(height: u32, stride: u32) -> u32 {
-    let page = crate::mm::PAGE_SIZE as u32;
-    let mut a = stride;
-    let mut b = page;
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    let step = page / a.max(1);
-    height.div_ceil(step) * step
-}
-
-crate::ktest!(
-    fn bcm2835_fb_second_screen_is_page_aligned() {
-        // Whole pages already: right after the first screen.
-        assert_eq!(second_row(1080, 7680), 1080);
-        assert_eq!(second_row(720, 5120), 720);
-        // 1440 x 900 ends mid-page: 32-row steps (5760 = 45 * 128).
-        assert_eq!(second_row(900, 5760), 928);
-        for (w, h) in [(1680u32, 1050u32), (1440, 900), (1366, 768), (1024, 768)] {
-            let r = second_row(h, w * 4);
-            assert!(r >= h && r - h < 1024);
-            assert_eq!(
-                (r as usize * w as usize * 4) % crate::mm::PAGE_SIZE,
-                0,
-                "{}x{}",
-                w,
-                h
-            );
-        }
-    }
-);
-
-/// Where the second screen of a two-screen framebuffer of `mode` starts, in bytes (page
-/// aligned).
-pub(super) fn second_offset(mode: &ModeInfo) -> u64 {
-    second_row(mode.height, mode.stride) as u64 * mode.stride as u64
-}
-
-/// A `w x h` mode with `buffers` (1 or 2) screens one above the other (virtual height; the
-/// second at [`second_offset`]): the first one's CPU and bus address, and the mode of one
-/// screen.
-pub(super) fn allocate(w: u32, h: u32, buffers: u32) -> Result<(u64, u32, ModeInfo), MboxError> {
-    // The firmware's pitch is the width in bytes for 32-bit pixels (checked below).
-    let virt_h = if buffers == 2 {
-        second_row(h, w * 4) + h
-    } else {
-        h
-    };
+/// A `w x h` framebuffer from the firmware: its CPU and bus address, and the mode.
+fn allocate(w: u32, h: u32) -> Result<(u64, u32, ModeInfo), MboxError> {
+    let virt_h = h;
     let mut msg = [0u32; 48];
     let n = mbox::build(
         &mut msg,
@@ -329,10 +268,10 @@ pub(super) fn allocate(w: u32, h: u32, buffers: u32) -> Result<(u64, u32, ModeIn
         );
         return Err(MboxError::Firmware(TAG_SET_DEPTH));
     }
-    if virt.get(1).copied() != Some(virt_h) || (buffers == 2 && pitch != width * 4) {
+    if virt.get(1).copied() != Some(virt_h) {
         warn!(
-            "bcm2835-fb: asked for {} buffers, the firmware gave a virtual height of {:?}",
-            buffers,
+            "bcm2835-fb: asked for a virtual height of {}, the firmware gave {:?}",
+            virt_h,
             virt.get(1)
         );
         return Err(MboxError::Firmware(TAG_SET_VIRTUAL_SIZE));

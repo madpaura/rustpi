@@ -502,8 +502,40 @@ pub mod sys {
     /// therefore probes availability). Errors: `FAULT` (a prefix may have been written).
     pub const RANDOM: u64 = 160;
 
+    // ---- VideoCore services (`obj::VC_SERVICE`; the Raspberry Pi's GPU firmware) -------------
+    /// `vc_open(resource_h, fourcc, versions) -> handle`. Opens the firmware service named by
+    /// the four-character code (`fourcc`: first character in the top byte; `mmal`, `AUDS`...)
+    /// over VCHIQ; `versions`: our version in the low 16 bits, the oldest one we work with
+    /// above. Needs a resource with `rights::MEDIA` (the media services reach the camera too).
+    /// The handle has `BASIC | READ | WRITE`; `READABLE` while messages wait, `PEER_CLOSED` once
+    /// the firmware closed it. Errors: `ACCESS`, `UNSUPPORTED` (no VideoCore), `TIMED_OUT`,
+    /// `REFUSED`... (`IO`: the firmware refused the service).
+    pub const VC_OPEN: u64 = 161;
+    /// `vc_send(h, buf, len) -> 0`. Needs `WRITE`. One message (`len <= vc::MSG_MAX`).
+    pub const VC_SEND: u64 = 162;
+    /// `vc_recv(h, buf, cap) -> len`. Needs `READ`. The oldest message. Errors: `SHOULD_WAIT`
+    /// (none: wait for `READABLE`), `PEER_CLOSED` (closed and none left), `BUFFER_TOO_SMALL`
+    /// (kept).
+    pub const VC_RECV: u64 = 163;
+    /// `vc_bulk(h, dir, vmo_h, offset, len) -> bytes`. Needs `WRITE` (`dir` `vc::BULK_TRANSMIT`)
+    /// or `READ` (`vc::BULK_RECEIVE`) on the service and the VMO. Moves `len` bytes between the
+    /// VMO (anonymous memory; its pages are committed) at `offset` and the firmware, as the
+    /// service's protocol has announced; blocks until done (bounded). Returns the bytes moved.
+    pub const VC_BULK: u64 = 164;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 161;
+    pub const COUNT: u64 = 165;
+}
+
+/// VideoCore services (`sys::VC_*`).
+pub mod vc {
+    /// Largest message (a VCHIQ slot less its header).
+    pub const MSG_MAX: usize = 4088;
+    /// `VC_BULK` directions.
+    pub const BULK_TRANSMIT: u64 = 0;
+    pub const BULK_RECEIVE: u64 = 1;
+    /// `VC_BULK`: the largest transfer.
+    pub const BULK_MAX: usize = 64 << 20;
 }
 
 /// Error codes. Syscalls return `-(code)`.
@@ -619,6 +651,8 @@ pub mod obj {
     pub const SOCKET: u32 = 11;
     /// Change notification for the network interface (`sys::NET_WATCH`).
     pub const NET_WATCH: u32 = 12;
+    /// A VideoCore service (`VC_OPEN`).
+    pub const VC_SERVICE: u32 = 13;
 }
 
 /// Handle rights.
@@ -640,6 +674,9 @@ pub mod rights {
     /// (`SECRET_READ`, `SECRET_WRITE`, `SECRET_REMOVE`), nothing else. Not implied by
     /// `MANAGE`.
     pub const SECRETS: u32 = 1 << 10;
+    /// Resource: may open the VideoCore's media services (`VC_OPEN`: video decode, audio,
+    /// camera).
+    pub const MEDIA: u32 = 1 << 11;
     /// `HANDLE_DUPLICATE`: keep the same rights.
     pub const SAME: u32 = u32::MAX;
     pub const BASIC: u32 = DUPLICATE | TRANSFER | WAIT;

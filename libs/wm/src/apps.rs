@@ -29,6 +29,9 @@ pub mod caps {
     /// handle with exactly `BASIC | SECRETS`, separate from any other. The command is
     /// expected to be `/bin/terminal PROGRAM`: the terminal moves it into that program only.
     pub const SECRETS: u32 = 8;
+    /// `media`: may open the VideoCore's media services (the video player: hardware decode,
+    /// audio): the resource handle carries `MEDIA`.
+    pub const MEDIA: u32 = 16;
 
     /// The flag of a capability name.
     pub fn from_name(name: &str) -> Option<u32> {
@@ -37,6 +40,7 @@ pub mod caps {
             "network" => Some(NETWORK),
             "services" => Some(SERVICES),
             "secrets" => Some(SECRETS),
+            "media" => Some(MEDIA),
             _ => None,
         }
     }

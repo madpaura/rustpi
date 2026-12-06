@@ -71,6 +71,11 @@ libs/archive/  vibe-archive  tar (ustar, pax, GNU long names) read/write, zip re
 libs/text/     vibe-text     text processing (pure library): linear-time regular expressions (Pike VM; POSIX ERE/BRE
                              plus `\d \w \s \b`), diff (Myers, bounded work), unified-patch parsing and applying (path
                              checks), sed's parser and executor, tr, sort keys and field lists, a line reader
+libs/mp4/      vibe-mp4      MP4 (ISO BMFF) reading: the movie box, tracks, sample tables expanded to samples (offset,
+                             size, decode/presentation time, key frame) with the edit list applied, H.264 `avcC` and
+                             Annex B conversion, AAC `esds`/AudioSpecificConfig (pure library; checked against ffprobe)
+libs/mmal/     vibe-mmal     the Raspberry Pi firmware's MMAL message protocol (components, ports, formats, buffers,
+                             events) over its `mmal` VCHIQ service (pure library)
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
                              std-like sockets and the DNS resolver (`net`), TLS streams and the trust store
                              (`tls`), command-line plumbing (`cli`),
@@ -85,7 +90,8 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and installed
-                             as /bin/<name> in the system image
+                             as /bin/<name> in the system image; `video` plays H.264 MP4 on the Pi's hardware
+                             decoder (launcher "Video", capability `media`)
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
@@ -101,7 +107,9 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              the network — Settings -> Network (each a resource handle reduced to
                              that one right); `services` asks init to apply service settings now —
                              Settings -> Remote Login (a write-only duplicate of init's
-                             service-control channel, `vibe_rt::initctl`); `secrets` uses the
+                             service-control channel, `vibe_rt::initctl`); `media` opens the VideoCore's media
+                             services (hardware video decode, audio) — the Video entry (a resource handle with
+                             `MEDIA`); `secrets` uses the
                              protected secret store — the Agent entry only (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
                              program it starts, `vibe_rt::secret::take_for_launch`))
@@ -160,7 +168,8 @@ userspace).
 - **Objects and handles** (userspace sees `u32` handles with rights):
   `Process`, `Thread`, `Vmo` (memory object, mappable and shareable — this is how window surfaces and the
   framebuffer are shared), `Channel` (message pipe carrying bytes + handles), `File`, `Display`, `InputQueue`,
-  `Socket`, `NetWatch`.
+  `Socket`, `NetWatch`, `VcService` (a Raspberry Pi firmware service over VCHIQ, `kernel/src/drivers/vchiq.rs`:
+  messages and bulk transfers to and from VMOs, syscalls 161..=164, needs a resource with `MEDIA`).
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied

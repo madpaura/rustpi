@@ -483,6 +483,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-mmal"
+version = "0.1.0"
+
+[[package]]
+name = "vibe-mp4"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-net"
 version = "0.1.0"
 dependencies = [
@@ -548,6 +556,18 @@ dependencies = [
  "vibe-brand",
  "vibe-gfx",
  "vibe-proto",
+ "vibe-ui",
+]
+
+[[package]]
+name = "video"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-mmal",
+ "vibe-mp4",
+ "vibe-rt",
  "vibe-ui",
 ]
 

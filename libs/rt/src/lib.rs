@@ -76,6 +76,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod bt;
+pub mod vc;
 pub mod channel;
 pub mod cli;
 pub mod display;

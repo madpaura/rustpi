@@ -699,6 +699,46 @@ pub fn bt(resource: u32, op: u32, arg: u64, len: usize) -> Result<u64> {
     ))
 }
 
+pub fn vc_open(resource: u32, fourcc: u32, version: u16, version_min: u16) -> Result<u64> {
+    ret(raw(
+        sys::VC_OPEN,
+        resource as u64,
+        fourcc as u64,
+        version as u64 | (version_min as u64) << 16,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn vc_send(h: u32, data: &[u8]) -> Result<u64> {
+    ret(raw(
+        sys::VC_SEND,
+        h as u64,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn vc_recv(h: u32, buf: &mut [u8]) -> Result<u64> {
+    ret(raw(
+        sys::VC_RECV,
+        h as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn vc_bulk(h: u32, dir: u64, vmo: u32, offset: u64, len: u64) -> Result<u64> {
+    ret(raw(sys::VC_BULK, h as u64, dir, vmo as u64, offset, len, 0))
+}
+
 pub fn wifi(resource: u32, op: u32, buf: *mut u8, len: usize) -> Result<u64> {
     ret(raw(
         sys::WIFI,

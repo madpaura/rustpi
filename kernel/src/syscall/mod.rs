@@ -11,6 +11,7 @@
 mod fs;
 mod gfx;
 mod handlers;
+pub mod vc;
 pub mod net;
 
 use crate::arch::TrapFrame;
@@ -118,6 +119,10 @@ pub fn name(nr: u64) -> &'static str {
         sys::WIFI => "wifi",
         sys::BT => "bt",
         sys::RANDOM => "random",
+        sys::VC_OPEN => "vc_open",
+        sys::VC_SEND => "vc_send",
+        sys::VC_RECV => "vc_recv",
+        sys::VC_BULK => "vc_bulk",
         _ => "?",
     }
 }

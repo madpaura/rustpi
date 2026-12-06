@@ -59,6 +59,10 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::display::init,
     },
     InitStage {
+        name: "vchiq",
+        run: crate::drivers::vchiq::init,
+    },
+    InitStage {
         name: "usb",
         run: crate::drivers::usb::init,
     },

@@ -37,6 +37,7 @@ pub mod input_queue;
 pub mod service;
 pub mod signal;
 pub mod timer;
+pub mod vc_service;
 pub mod vmo;
 
 #[cfg(feature = "selftest")]
