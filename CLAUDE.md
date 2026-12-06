@@ -10,7 +10,10 @@ fix one of them in the same change.
 ## Hard rules
 
 1. **Zero third-party crates.** Kernel, libraries, userland and `xtask` depend only on `core`, `alloc`
-   (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code.
+   (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code. The one
+   exception is data, not code: the Raspberry Pi 3's closed firmware files (GPU boot, WiFi,
+   Bluetooth) committed unmodified under `firmware/rpi3/`, pinned, with their licences
+   (`firmware/rpi3/README.md`); nothing links against them.
 2. **Stable Rust only.** No nightly features, no `build-std`. Toolchain is pinned in `rust-toolchain.toml`.
 3. **Light and fast.** Prefer simple data structures and few allocations. No busy-waiting: idle CPUs sleep
    in `wfi`. No polling loops for I/O: everything is interrupt/event driven. Boot to desktop target: < 1 s.
@@ -85,7 +88,9 @@ libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII hand
                              std-like sockets and the DNS resolver (`net`), TLS streams and the trust store
                              (`tls`), command-line plumbing (`cli`),
                              working directory and variables (`env`), terminal sessions and `capture`
-                             (`session`), the line editor (`lineedit`), service control with init
+                             (`session`), the line editor (`lineedit`), the version shown to people
+                             (`version!`: the release number and the git commit xtask passes in
+                             `VIBEOS_GIT`; `VIBEOS`: the upstream vibeOS release, credited in About), service control with init
                              (`initctl`: client, sshd's reporter, and the manager init runs), sound output on the
                              Pi (`audio`: the firmware's `AUDS` VCHIQ service, paced by its completions)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
@@ -99,7 +104,10 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              as /bin/<name> in the system image; `video` plays H.264 MP4 on the Pi's hardware
                              decoder with its AAC sound (or a WAV file), the pictures timed by the sound's clock
                              (launcher "Video", capability `media`)
-xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
+xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input,
+                             the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
+firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
+                             image's /lib/firmware/brcm
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
@@ -276,6 +284,9 @@ userspace).
   desktop settings like the theme: Settings -> Sound sets them, the Video app follows them live (and
   changes them: O cycles the output, up/down the volume). `vibe_rt::audio::volume_centi_db` is the curve
   (60 log10(p/100) dB).
+- **Calendar**: clicking the panel clock opens a month calendar (`libs/wm/src/calendar.rs`; weeks from
+  Monday, today from the wall clock, "the date is not set" without one); the arrows, the wheel, Left/Right
+  (month), Up/Down (year) page it, the month's title or Home go back to today; it follows midnight.
 - `vibe-gfx` is pure computation (no syscalls, no globals) so it is unit-tested and benchmarked on the host.
 - **UI scale** (100/125/150/175/200 %, a desktop setting like the resolution): sizes given to the toolkit
   (builder widths, paddings, icon sizes, `WindowOptions`) are *logical* units; `vibe_ui::Scale::px` turns
@@ -525,6 +536,11 @@ cargo xtask run --agent-key anthropic   # store the key from the host's ANTHROPI
                              # store (the image then holds it in clear); the launcher's Agent calls the API directly
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo xtask capture --pi HOST --png F.png   # screenshot/video of a board built with --screencast (debug only)
+cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release/rustpi-rpi3b.img(.gz): FAT boot
+                             # partition (firmware/rpi3/boot, config.txt, cmdline.txt, kernel8.img, system.img) +
+                             # a blank vibeOS data partition (MBR type 0xda) that the SD driver extends to the end of
+                             # the card at first boot (only while blank and last) before it is formatted as /data
+cargo xtask rpi3-flash /dev/sdX   # build it and write it to a removable, unmounted disk (Linux; asks first)
 cargo xtask input --pi HOST "move 35 1047; click; type settings; key enter"   # mouse/keyboard for a board built
                              # with --remote-input (compositor debug server, port 7070, no authentication)
 cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222) forwarded; authorizes FILE.pub

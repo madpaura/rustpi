@@ -595,6 +595,7 @@ impl Engine {
             return;
         }
         self.close_menu();
+        self.close_calendar();
         self.launcher.open = true;
         self.launcher.query.clear();
         self.launcher.sel = 0;
@@ -628,6 +629,7 @@ impl Engine {
     }
 
     pub(crate) fn open_menu(&mut self, anchor: Rect) {
+        self.close_calendar();
         self.menu.open = true;
         self.menu.hover = None;
         self.menu.sel = None;
@@ -636,6 +638,38 @@ impl Engine {
         self.damage.add(self.menu.rect.outset(self.overlay_reach()));
         self.dirty_panel();
         self.refresh_pointer();
+    }
+
+    /// Opens the calendar on today's month, above the panel clock.
+    pub(crate) fn open_calendar(&mut self) {
+        self.close_menu();
+        self.close_launcher();
+        let anchor = self.panel.clock_rect().translate(self.panel.rect.x, self.panel.rect.y);
+        self.calendar.open = true;
+        self.calendar.hover = None;
+        self.calendar.scroll = 0;
+        self.calendar.home();
+        self.calendar.place(anchor, self.screen, self.look.s);
+        self.calendar.dirty = true;
+        self.damage.add(self.calendar.rect.outset(self.overlay_reach()));
+        self.dirty_panel_item(crate::shell::PanelHit::Clock);
+        self.refresh_pointer();
+    }
+
+    pub(crate) fn close_calendar(&mut self) {
+        if self.calendar.open {
+            self.calendar.open = false;
+            self.damage.add(self.calendar.rect.outset(self.overlay_reach()));
+            self.dirty_panel_item(crate::shell::PanelHit::Clock);
+        }
+    }
+
+    /// The calendar's look changed (a page, a hover): repaint it.
+    pub(crate) fn dirty_calendar(&mut self) {
+        self.calendar.dirty = true;
+        if self.calendar.open {
+            self.damage.add(self.calendar.rect);
+        }
     }
 
     pub(crate) fn close_menu(&mut self) {
@@ -659,6 +693,7 @@ impl Engine {
         }
         self.close_launcher();
         self.close_menu();
+        self.close_calendar();
         let focused_first = self.focus.is_some() && order.first() == self.focus.as_ref();
         self.switcher.sel = if order.len() > 1 && focused_first { 1 } else { 0 };
         self.switcher.order = order;

@@ -4,6 +4,7 @@
 
 use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Surface};
 
+use crate::calendar::{render_calendar, Calendar};
 use crate::cursor::CursorImage;
 use crate::engine::Engine;
 use crate::look::{
@@ -34,6 +35,7 @@ struct Scene<'a> {
     panel_hidden: bool,
     launcher: &'a Launcher,
     menu: &'a Menu,
+    calendar: &'a Calendar,
     switcher: &'a Switcher,
     snap: Option<Rect>,
     cursor: Option<(&'a CursorImage, Point)>,
@@ -196,6 +198,10 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
         c.draw_shadow(ctx.shadows.get(pxf(14.0), px(24)), s.menu.rect.translate(0, px(6)), look.popup_shadow);
         blit_overlay(c, &s.menu.cache, s.menu.rect.origin(), 255);
     }
+    if s.calendar.open && s.calendar.rect.outset(reach).intersects(&r) {
+        c.draw_shadow(ctx.shadows.get(pxf(14.0), px(24)), s.calendar.rect.translate(0, px(6)), look.popup_shadow);
+        blit_overlay(c, &s.calendar.cache, s.calendar.rect.origin(), 255);
+    }
     if s.switcher.open && s.switcher.rect.outset(reach).intersects(&r) {
         c.draw_shadow(ctx.shadows.get(pxf(20.0), px(30)), s.switcher.rect.translate(0, px(10)), look.popup_shadow);
         blit_overlay(c, &s.switcher.cache, s.switcher.rect.origin(), 255);
@@ -276,6 +282,7 @@ impl Engine {
                 focus: self.focus,
                 launcher_open: self.launcher_active(),
                 menu_open: self.menu.open,
+                calendar_open: self.calendar.open,
                 status: self.status,
                 clock: self.clock_face,
                 layout: self.kbd.layout(),
@@ -288,6 +295,9 @@ impl Engine {
         if self.menu.open && self.menu.dirty {
             let st = MenuState { dark: look.dark, layout: self.kbd.layout(), reduce_motion: self.reduce_motion };
             render_menu(&mut self.menu, &st, &look, &mut self.glyphs, &mut self.icons);
+        }
+        if self.calendar.open && self.calendar.dirty {
+            render_calendar(&mut self.calendar, &look, &mut self.glyphs, &mut self.icons);
         }
         if self.switcher.open && (self.switcher.dirty || self.switcher.thumbs_dirty || !self.switcher.part.is_empty()) {
             render_switcher(&mut self.switcher, &self.wins, &look, &mut self.glyphs, &mut self.icons);
@@ -307,6 +317,7 @@ impl Engine {
             panel_hidden,
             launcher: &self.launcher,
             menu: &self.menu,
+            calendar: &self.calendar,
             switcher: &self.switcher,
             snap: self.snap.map(|(_, r)| r),
             cursor,

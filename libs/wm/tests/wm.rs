@@ -439,6 +439,76 @@ fn quick_menu_power_and_theme() {
 }
 
 #[test]
+fn clock_opens_a_calendar() {
+    let mut r = Raw::new();
+    r.wait(300);
+    let s = r.eng.screen_size();
+    let clock = (s.w - 98, s.h - 32);
+    // No wall clock: it opens, without a date.
+    r.click(clock.0, clock.1);
+    assert!(r.eng.calendar_open());
+    assert_eq!(r.eng.calendar_month(), None);
+    r.click(clock.0, clock.1);
+    assert!(!r.eng.calendar_open());
+    // 2026-12-06 (a Sunday), 12:00 local.
+    r.eng.set_wall_clock(r.now, Some(20_793 * 86_400_000 + 12 * 3_600_000));
+    r.click(clock.0, clock.1);
+    assert_eq!(r.eng.calendar_month(), Some((2026, 12)));
+    // Keys page through months and years; Home is today's month.
+    r.tap(KEY_RIGHT);
+    assert_eq!(r.eng.calendar_month(), Some((2027, 1)));
+    r.tap(KEY_LEFT);
+    r.tap(KEY_PAGEUP);
+    assert_eq!(r.eng.calendar_month(), Some((2026, 11)));
+    r.tap(KEY_DOWN);
+    assert_eq!(r.eng.calendar_month(), Some((2027, 11)));
+    r.tap(KEY_HOME);
+    assert_eq!(r.eng.calendar_month(), Some((2026, 12)));
+    // The popup: 280 x 335, right-aligned with the clock, 10 px above it.
+    let (x, y) = (s.w - 56 - 280, s.h - 51 - 10 - 335);
+    let row = y + 14 + 46 + 17 + 16;
+    r.click(x + 251, row); // next
+    assert_eq!(r.eng.calendar_month(), Some((2027, 1)));
+    r.click(x + 219, row); // previous
+    r.click(x + 219, row);
+    assert_eq!(r.eng.calendar_month(), Some((2026, 11)));
+    r.click(x + 30, row); // the month's title: back to today
+    assert_eq!(r.eng.calendar_month(), Some((2026, 12)));
+    // A click on a day does nothing; the wheel pages.
+    r.click(x + 100, y + 250);
+    assert!(r.eng.calendar_open());
+    r.now += 5;
+    r.eng.pointer_scroll(r.now, 0, 48);
+    assert_eq!(r.eng.calendar_month(), Some((2027, 1)));
+    r.eng.pointer_scroll(r.now, 0, -30);
+    r.eng.pointer_scroll(r.now, 0, -30);
+    assert_eq!(r.eng.calendar_month(), Some((2026, 12)));
+    // Midnight on New Year's Eve: a calendar showing this month follows the date.
+    r.tap(KEY_HOME);
+    r.eng.set_wall_clock(r.now, Some(20_818 * 86_400_000 + 86_400_000 - 30_000));
+    assert_eq!(r.eng.calendar_month(), Some((2026, 12)));
+    r.wait(60_000);
+    assert_eq!(r.eng.calendar_month(), Some((2027, 1)));
+    // The clock, Escape, a click elsewhere or the power menu close it.
+    r.click(clock.0, clock.1);
+    assert!(!r.eng.calendar_open());
+    r.click(clock.0, clock.1);
+    r.tap(KEY_ESC);
+    assert!(!r.eng.calendar_open());
+    r.click(clock.0, clock.1);
+    r.click(300, 300);
+    assert!(!r.eng.calendar_open());
+    r.click(clock.0, clock.1);
+    r.click(s.w - 8 - 6 - 19, s.h - 8 - 24);
+    assert!(!r.eng.calendar_open() && !r.eng.menu_open());
+    r.click(s.w - 8 - 6 - 19, s.h - 8 - 24);
+    assert!(r.eng.menu_open());
+    r.click(clock.0, clock.1);
+    r.click(clock.0, clock.1);
+    assert!(r.eng.calendar_open() && !r.eng.menu_open());
+}
+
+#[test]
 fn dialogs_center_on_parent_and_follow_it() {
     let mut r = Raw::new();
     let c = r.client();

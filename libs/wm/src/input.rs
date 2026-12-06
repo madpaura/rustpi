@@ -4,6 +4,7 @@
 use vibe_gfx::{Point, Rect};
 use vibe_proto::{Button, Edges, Event, Key, KeyState, Modifiers};
 
+use crate::calendar::CalHit;
 use crate::cursor::CursorKind;
 use crate::engine::{Engine, Grab};
 use crate::keymap::KeyEvent;
@@ -18,6 +19,7 @@ pub(crate) enum ShellTarget {
     Panel(PanelHit),
     Launcher(LauncherHit),
     Menu(usize),
+    Calendar(CalHit),
     Switcher(usize),
 }
 
@@ -26,6 +28,7 @@ pub(crate) enum ShellTarget {
 pub(crate) enum Hit {
     Switcher(Option<usize>),
     Menu(Option<usize>),
+    Calendar(Option<CalHit>),
     Launcher(LauncherHit),
     Panel(PanelHit),
     Window(u32, Zone),
@@ -74,6 +77,9 @@ impl Engine {
         }
         if let Some(h) = self.menu.hit(p) {
             return Hit::Menu(h);
+        }
+        if let Some(h) = self.calendar.hit(p, &self.look) {
+            return Hit::Calendar(h);
         }
         if self.launcher_active()
             && let Some(h) = self.launcher.hit(p) {
@@ -171,6 +177,14 @@ impl Engine {
             }
             self.menu.dirty = true;
             self.damage.add(self.menu.rect);
+        }
+        let ch = match hit {
+            Hit::Calendar(Some(h)) if held.is_none_or(|t| t == ShellTarget::Calendar(h)) => Some(h),
+            _ => None,
+        };
+        if self.calendar.hover != ch {
+            self.calendar.hover = ch;
+            self.dirty_calendar();
         }
         let sh = match hit {
             Hit::Switcher(h) => h,
@@ -289,6 +303,17 @@ impl Engine {
     /// notch is typically 48 px), delivered to the window under the pointer.
     pub fn pointer_scroll(&mut self, now: u64, dx: i32, dy: i32) {
         self.now = self.now.max(now);
+        if self.grab == Grab::None && matches!(self.hit(self.pointer), Hit::Calendar(_)) {
+            // A wheel notch (48 px) pages one month; smaller touchpad steps add up.
+            let acc = self.calendar.scroll + if dy != 0 { dy } else { dx };
+            let pages = acc / 48;
+            self.calendar.scroll = acc - pages * 48;
+            if pages != 0 {
+                self.calendar.page(pages.clamp(-12, 12));
+                self.dirty_calendar();
+            }
+            return;
+        }
         let target = match self.grab {
             Grab::Client { win } => Some(win),
             Grab::None => match self.hit(self.pointer) {
@@ -324,6 +349,12 @@ impl Engine {
                 return;
             }
         }
+        if self.calendar.open && !matches!(hit, Hit::Calendar(_)) {
+            // A click on the clock only closes it (so the clock toggles it).
+            self.close_calendar();
+            self.refresh_pointer();
+            return;
+        }
         if self.launcher_active() && !matches!(hit, Hit::Launcher(_) | Hit::Menu(_)) {
             self.close_launcher();
             return;
@@ -331,6 +362,12 @@ impl Engine {
         match hit {
             Hit::Switcher(_) | Hit::Menu(None) | Hit::Launcher(LauncherHit::Inside) | Hit::Desktop => {}
             Hit::Menu(Some(i)) => self.grab = Grab::Shell(ShellTarget::Menu(i)),
+            Hit::Calendar(None) => {}
+            Hit::Calendar(Some(h)) => {
+                if left {
+                    self.grab = Grab::Shell(ShellTarget::Calendar(h));
+                }
+            }
             Hit::Launcher(h) => {
                 if left {
                     self.grab = Grab::Shell(ShellTarget::Launcher(h));
@@ -452,6 +489,7 @@ impl Engine {
                     Hit::Panel(h) => Some(ShellTarget::Panel(h)),
                     Hit::Launcher(h) => Some(ShellTarget::Launcher(h)),
                     Hit::Menu(Some(i)) => Some(ShellTarget::Menu(i)),
+                    Hit::Calendar(Some(h)) => Some(ShellTarget::Calendar(h)),
                     Hit::Switcher(Some(k)) => Some(ShellTarget::Switcher(k)),
                     _ => None,
                 };
@@ -604,7 +642,22 @@ impl Engine {
                 let l = self.kbd.layout().next();
                 self.change_setting(vibe_proto::Setting::Layout(l.code().into()));
             }
-            ShellTarget::Panel(PanelHit::Clock | PanelHit::Status | PanelHit::Bar) => {}
+            ShellTarget::Panel(PanelHit::Clock) => {
+                if self.calendar.open {
+                    self.close_calendar();
+                } else {
+                    self.open_calendar();
+                }
+            }
+            ShellTarget::Panel(PanelHit::Status | PanelHit::Bar) => {}
+            ShellTarget::Calendar(h) => {
+                match h {
+                    CalHit::Prev => self.calendar.page(-1),
+                    CalHit::Next => self.calendar.page(1),
+                    CalHit::Month => self.calendar.home(),
+                }
+                self.dirty_calendar();
+            }
             ShellTarget::Launcher(LauncherHit::App(k)) => self.launch(k),
             ShellTarget::Launcher(LauncherHit::Power) => {
                 let l = self.launcher.rect;
@@ -741,6 +794,21 @@ impl Engine {
             }
             return;
         }
+        if pressed && !modifier && self.calendar.open {
+            match ev.key {
+                Key::Left | Key::PageUp => self.calendar.page(-1),
+                Key::Right | Key::PageDown => self.calendar.page(1),
+                Key::Up => self.calendar.page(-12),
+                Key::Down => self.calendar.page(12),
+                Key::Home => self.calendar.home(),
+                _ => self.close_calendar(),
+            }
+            self.dirty_calendar();
+            if ev.state == KeyState::Pressed {
+                self.consume(ev.code);
+            }
+            return;
+        }
         if pressed && !modifier && self.menu.open {
             match ev.key {
                 Key::Up => self.menu.nav(-1),
@@ -817,8 +885,10 @@ impl Engine {
                 }
                 true
             }
-            Key::Escape if self.launcher_active() || self.menu.open => {
-                if self.menu.open {
+            Key::Escape if self.launcher_active() || self.menu.open || self.calendar.open => {
+                if self.calendar.open {
+                    self.close_calendar();
+                } else if self.menu.open {
                     self.close_menu();
                 } else {
                     self.close_launcher();

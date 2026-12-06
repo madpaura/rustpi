@@ -44,7 +44,7 @@ const SECTIONS: [(&str, &str); 12] = [
 ];
 
 /// Keys not worth a row (raw codes shown in a friendlier form elsewhere).
-const HIDDEN: [&str; 2] = ["firmware.board_model", "board.compatible"];
+const HIDDEN: [&str; 1] = ["board.compatible"];
 
 struct About {
     cx: Context<Msg>,
@@ -54,7 +54,6 @@ struct About {
     status: WidgetId,
     logo: WidgetId,
     cmdline: String,
-    rustpi: bool,
     /// Rows showing sensor values: report key and its label.
     live: Vec<(String, WidgetId)>,
     seconds: u32,
@@ -71,22 +70,6 @@ fn uptime_text(ns: u64) -> String {
         (0, h, m, s) => format!("{h} h {m:02} min {s:02} s"),
         (d, h, m, _) => format!("{d} d {h} h {m:02} min"),
     }
-}
-
-/// Unix seconds as `YYYY-MM-DD hh:mm UTC` (days to civil date: H. Hinnant's algorithm).
-fn date_text(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    let t = secs % 86_400;
-    format!("{y}-{m:02}-{d:02} {:02}:{:02} UTC", t / 3600, t / 60 % 60)
 }
 
 /// "122000 MiB" as GiB when large.
@@ -114,10 +97,8 @@ fn size_text(v: &str) -> String {
 /// A row's label and value for report entry `key` (`section.name`) = `value`.
 fn present(key: &str, value: &str) -> (String, String) {
     let name = key.split_once('.').map_or(key, |(_, n)| n);
-    if key == "firmware.build_time"
-        && let Ok(s) = value.parse::<u64>()
-    {
-        return ("Built".into(), date_text(s));
+    if key == "firmware.build_time" {
+        return ("Built".into(), value.into());
     }
     // Numbered entries (`storage.0`, `usb.004`): the device names itself.
     if name.chars().all(|c| c.is_ascii_digit()) {
@@ -182,7 +163,6 @@ impl About {
             status: WidgetId::NONE,
             logo: WidgetId::NONE,
             cmdline,
-            rustpi,
             live: Vec::new(),
             seconds: 0,
         };
@@ -205,14 +185,14 @@ impl About {
                             }
                             b.column().spacing(2).fill().children(|b| {
                                 b.title(if rustpi { "RustPi" } else { "vibeOS" });
-                                b.caption(&if rustpi {
-                                    format!(
-                                        "An OS for Raspberry Pi, written in Rust \u{b7} vibeOS {}",
-                                        env!("CARGO_PKG_VERSION")
-                                    )
-                                } else {
-                                    format!("Version {} \u{b7} arm64", env!("CARGO_PKG_VERSION"))
-                                });
+                                if rustpi {
+                                    b.caption("An OS for Raspberry Pi, written in Rust");
+                                }
+                                b.caption(&format!(
+                                    "RustPi {} \u{b7} vibeOS {} \u{b7} arm64",
+                                    vibe_rt::version!(),
+                                    vibe_rt::version::VIBEOS
+                                ));
                             });
                         });
                     b.card().spacing(2).children(|b| {
@@ -254,6 +234,14 @@ impl About {
                             }
                         });
                     }
+                    b.card().spacing(4).children(|b| {
+                        b.heading("Credits");
+                        b.label(&format!(
+                            "RustPi is a port of vibeOS {} (MIT licence) to the Raspberry Pi.",
+                            vibe_rt::version::VIBEOS
+                        ));
+                        b.label(vibe_rt::version::VIBEOS_URL).dim();
+                    });
                     b.column().spacing(6).children(|b| {
                         b.label("Kernel command line").small().dim();
                         let shown = if a.cmdline.is_empty() {
@@ -341,9 +329,9 @@ impl About {
     fn summary(&self) -> String {
         let s = sysinfo::system().ok();
         let mut t = format!(
-            "{} (vibeOS {}, arm64)\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
-            if self.rustpi { "RustPi" } else { "vibeOS" },
-            env!("CARGO_PKG_VERSION"),
+            "RustPi {}, vibeOS {}, arm64\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
+            vibe_rt::version!(),
+            vibe_rt::version::VIBEOS,
             s.map_or(0, |s| mib(s.total_ram)),
             s.map_or(String::new(), |s| uptime_text(s.uptime_ns)),
             self.cmdline

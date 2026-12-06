@@ -32,6 +32,7 @@ mod qemu;
 mod qmp;
 mod relay;
 mod rpi3;
+mod rpi3card;
 mod screenshot;
 mod ssh;
 mod tlsfront;
@@ -89,6 +90,14 @@ commands:
                         ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `--port N`, `--upstream URL`)
   rpi3-jtag CMD         a Raspberry Pi 3 over JTAG (FT232H + OpenOCD): probe, reset, boot (load and
                         start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
+  rpi3-image            build a complete Raspberry Pi 3 Model B SD card image (release profile;
+                        `--dev` for the dev one): target/vibeos/<profile>/rustpi-rpi3b.img and .img.gz
+                        (boot partition with the firmware from firmware/rpi3, data partition that
+                        fills the card at first boot); `-o FILE` to write it elsewhere, `--firmware
+                        DIR` for other boot firmware files
+  rpi3-flash DEVICE     build that image and write it to an SD card (Linux: /dev/sdX or
+                        /dev/mmcblkN, removable and unmounted; asks before erasing; `--image FILE`
+                        writes an existing image, `--yes` skips the question)
   rpi3-sd OUTDIR        build and write a Raspberry Pi 3 FAT boot partition directory: kernel8.img,
                         system.img, config.txt, cmdline.txt; `--firmware FWDIR` also copies bootcode.bin,
                         start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo from FWDIR
@@ -366,6 +375,34 @@ fn profile(o: &Opts) -> &'static str {
     if o.release { "release" } else { "debug" }
 }
 
+/// The commit the build comes from, as the system shows it with its version
+/// (`vibe_rt::version`): `git rev-parse --short=7 HEAD`, `-dirty` when tracked files have
+/// uncommitted changes. None outside a git checkout or without git.
+fn git_version(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let sha = git(&["rev-parse", "--short=7", "HEAD"]).filter(|s| !s.is_empty())?;
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
+        .is_some_and(|s| !s.is_empty());
+    Some(if dirty { format!("{sha}-dirty") } else { sha })
+}
+
+/// Passes [`git_version`] to a cargo build as `VIBEOS_GIT` (rustc tracks it: a new commit
+/// rebuilds the crates that read it, the kernel and the programs showing the version).
+pub(crate) fn set_git_version(cmd: &mut Command, root: &Path) {
+    match git_version(root) {
+        Some(v) => cmd.env("VIBEOS_GIT", v),
+        None => cmd.env_remove("VIBEOS_GIT"),
+    };
+}
+
 /// Builds the kernel and returns the path of the bootable image.
 fn build(o: &Opts) -> Result<PathBuf, String> {
     let root = root();
@@ -376,6 +413,7 @@ fn build(o: &Opts) -> Result<PathBuf, String> {
     let mut cmd = Command::new(cargo);
     cmd.current_dir(&root)
         .args(["build", "-p", "vibe-kernel", "--target", KERNEL_TARGET]);
+    set_git_version(&mut cmd, &root);
     if o.release {
         cmd.arg("--release");
     }
@@ -670,6 +708,87 @@ fn check_rpi3(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+/// `cargo xtask rpi3-image [--dev] [-o FILE] [build options]`: builds the card image; returns
+/// its path.
+fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
+    let mut dev = false;
+    let mut out = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dev" => dev = true,
+            "-o" | "--output" => {
+                out = Some(PathBuf::from(it.next().ok_or("-o needs a file name")?));
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let mut o = parse(&rest)?;
+    o.board = Board::Rpi3;
+    o.release = !dev;
+    let kernel = build(&o)?;
+    let system = userland::image_path(&root(), o.release);
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let cmd = cmdline(&o, rpi3card::CMDLINE);
+    let boot_fw = o
+        .firmware
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+    let img = rpi3card::image(&read(&kernel)?, &read(&system)?, &cmd, &boot_fw)?;
+    let out = out.unwrap_or_else(|| {
+        root()
+            .join("target")
+            .join("vibeos")
+            .join(if o.release { "release" } else { "debug" })
+            .join("rustpi-rpi3b.img")
+    });
+    let gz = rpi3card::write(&out, &img)?;
+    match rpi3card::host_check(&out, &img)? {
+        Some(note) => eprintln!("xtask: boot partition checked: {note}"),
+        None => eprintln!("xtask: no fsck.fat on this host: boot partition not checked"),
+    }
+    let gz_len = std::fs::metadata(&gz).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "xtask: SD card image {} ({} MiB), compressed {} ({} MiB)",
+        out.display(),
+        img.len() >> 20,
+        gz.display(),
+        gz_len.div_ceil(1 << 20)
+    );
+    eprintln!("xtask: command line \"{cmd}\"");
+    eprintln!(
+        "xtask: next: `cargo xtask rpi3-flash /dev/sdX` (Linux), or write the .img.gz with Raspberry Pi Imager / balenaEtcher"
+    );
+    Ok(out)
+}
+
+/// `cargo xtask rpi3-flash DEVICE [--image FILE] [--yes] [rpi3-image options]`.
+fn rpi3_flash_cmd(args: &[String]) -> Result<ExitCode, String> {
+    let dev = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .ok_or("rpi3-flash needs the SD card's device: cargo xtask rpi3-flash /dev/sdX (`lsblk` lists disks)")?;
+    let mut yes = false;
+    let mut image = None;
+    let mut rest = Vec::new();
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--yes" => yes = true,
+            "--image" => image = Some(PathBuf::from(it.next().ok_or("--image needs a file")?)),
+            _ => rest.push(a.clone()),
+        }
+    }
+    let img = match image {
+        Some(p) => p,
+        None => rpi3_image_cmd(&rest)?,
+    };
+    rpi3card::flash(dev, &img, yes)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `cargo xtask rpi3-sd OUTDIR [--firmware FWDIR] [--release]`.
 fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
     let out = args.first().filter(|a| !a.starts_with("--")).ok_or(
@@ -707,14 +826,14 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
         );
         return Ok(ExitCode::SUCCESS);
     }
-    rpi3::write_sd(
-        out,
-        &kernel,
-        &system,
-        &cmd,
-        o.firmware.as_deref().map(Path::new),
-        jtag,
-    )?;
+    // The committed firmware unless another directory is given.
+    let fw = o
+        .firmware
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+    let fw = fw.join("start.elf").exists().then_some(fw);
+    rpi3::write_sd(out, &kernel, &system, &cmd, fw.as_deref(), jtag)?;
     eprintln!("xtask: boot partition files written to {}", out.display());
     if jtag {
         eprintln!("xtask: JTAG card: the firmware parks core 0 in jtagstub.img; after each boot,");
@@ -725,7 +844,7 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
     eprintln!("xtask: next: copy everything in that directory to the root of a FAT32 partition on");
     eprintln!("xtask: the SD card, put it in the Pi 3, connect a 3.3 V USB-serial adapter to");
     eprintln!("xtask: GPIO14 (TXD) / GPIO15 (RXD) / GND and open it at 115200 8N1.");
-    if o.firmware.is_none() {
+    if fw.is_none() {
         eprintln!(
             "xtask: no --firmware given: add bootcode.bin, start.elf, fixup.dat, bcm2710-rpi-3-b.dtb and\nxtask: overlays/disable-bt.dtbo from the Raspberry Pi firmware repository yourself."
         );
@@ -1156,6 +1275,8 @@ fn main() -> ExitCode {
         "image" => Some(image_cmd(&args[1..])),
         "relay" => Some(relay::main(&args[1..])),
         "rpi3-sd" => Some(rpi3_sd(&args[1..])),
+        "rpi3-image" => Some(rpi3_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
+        "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
         "capture" => Some(capture::main(&args[1..])),
         "input" => Some(input::main(&args[1..])),

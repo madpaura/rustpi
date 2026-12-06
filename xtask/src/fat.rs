@@ -6,9 +6,11 @@
 //! only with at least 65525 clusters, so the cluster size is the largest that keeps that many
 //! (512 bytes for the default 64 MiB ESP).
 //!
-//! Short (8.3) names only; lower-case names are stored upper-case with the NT "lower case"
-//! flags so they list as written. Directories and files are laid out contiguously. Timestamps
-//! are fixed, so images are reproducible.
+//! 8.3 names are stored as such (lower-case ones upper-case with the NT "lower case" flags, so
+//! they list as written); other names get VFAT long-name entries before a unique `BASE~N.EXT`
+//! alias (the Raspberry Pi firmware loads `bcm2710-rpi-3-b.dtb` and `overlays/disable-bt.dtbo`
+//! by their long names). Directories and files are laid out contiguously. Timestamps are fixed,
+//! so images are reproducible.
 
 const SECTOR: usize = 512;
 const RESERVED_SECTORS: usize = 32;
@@ -21,6 +23,11 @@ const TIME: u16 = 0;
 const ATTR_DIR: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_VOLUME: u8 = 0x08;
+const ATTR_LFN: u8 = 0x0f;
+/// UTF-16 units per long-name entry.
+const LFN_CHARS: usize = 13;
+/// Where an entry's 13 units sit.
+const LFN_OFFSETS: [usize; LFN_CHARS] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
 
 enum Node {
     Dir(String, Vec<Node>),
@@ -81,6 +88,127 @@ fn short_name(name: &str) -> Result<([u8; 11], u8), String> {
         n[8 + i] = c.to_ascii_uppercase();
     }
     Ok((n, flags))
+}
+
+/// The checksum of a short name that its long-name entries carry.
+fn lfn_checksum(n: &[u8; 11]) -> u8 {
+    n.iter()
+        .fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c))
+}
+
+/// A directory entry's names: the 8.3 name and its case flags, and the long-name entries that
+/// precede it (none for an 8.3 name).
+struct Names {
+    short: [u8; 11],
+    case: u8,
+    long: Vec<[u8; 32]>,
+}
+
+/// Names for every node of a directory, aliases unique within it.
+fn names(nodes: &[Node]) -> Result<Vec<Names>, String> {
+    let mut taken: Vec<[u8; 11]> = nodes
+        .iter()
+        .filter_map(|n| short_name(n.name()).ok().map(|s| s.0))
+        .collect();
+    let mut out = Vec::new();
+    for n in nodes {
+        let name = n.name();
+        let bad = |c: char| c.is_control() || "\\/:*?\"<>|".contains(c);
+        if name.is_empty()
+            || name.len() > 255
+            || name.chars().any(bad)
+            || name.ends_with(['.', ' '])
+        {
+            return Err(format!("{name:?} is not a valid file name"));
+        }
+        if let Ok((short, case)) = short_name(name) {
+            out.push(Names {
+                short,
+                case,
+                long: Vec::new(),
+            });
+            continue;
+        }
+        let (base, ext) = match name.rsplit_once('.') {
+            Some((b, e)) if !b.is_empty() => (b, e),
+            _ => (name, ""),
+        };
+        let clean = |s: &str| -> Vec<u8> {
+            s.bytes()
+                .filter(|c| !b". ".contains(c))
+                .map(|c| {
+                    let c = c.to_ascii_uppercase();
+                    if c.is_ascii_alphanumeric() || b"_-~".contains(&c) {
+                        c
+                    } else {
+                        b'_'
+                    }
+                })
+                .collect()
+        };
+        let (b, e) = (clean(base), clean(ext));
+        let mut short = None;
+        for k in 1..1_000_000u32 {
+            let tail = format!("~{k}");
+            let keep = (8 - tail.len()).min(b.len()).max(1);
+            let mut n = [b' '; 11];
+            let stem: Vec<u8> = if b.is_empty() {
+                vec![b'_']
+            } else {
+                b[..keep].to_vec()
+            };
+            n[..stem.len()].copy_from_slice(&stem);
+            n[stem.len()..stem.len() + tail.len()].copy_from_slice(tail.as_bytes());
+            for (i, c) in e.iter().take(3).enumerate() {
+                n[8 + i] = *c;
+            }
+            if !taken.contains(&n) {
+                short = Some(n);
+                break;
+            }
+        }
+        let short = short.ok_or("too many similar names")?;
+        taken.push(short);
+        let mut units: Vec<u16> = name.encode_utf16().collect();
+        if !units.len().is_multiple_of(LFN_CHARS) {
+            units.push(0);
+        }
+        while !units.len().is_multiple_of(LFN_CHARS) {
+            units.push(0xffff);
+        }
+        let count = units.len() / LFN_CHARS;
+        let sum = lfn_checksum(&short);
+        // Stored last part first; the first stored carries 0x40.
+        let long = (1..=count)
+            .rev()
+            .map(|k| {
+                let mut e = [0u8; 32];
+                e[0] = k as u8 | if k == count { 0x40 } else { 0 };
+                e[11] = ATTR_LFN;
+                e[13] = sum;
+                for (j, &o) in LFN_OFFSETS.iter().enumerate() {
+                    let u = units[(k - 1) * LFN_CHARS + j];
+                    e[o..o + 2].copy_from_slice(&u.to_le_bytes());
+                }
+                e
+            })
+            .collect();
+        out.push(Names {
+            short,
+            case: 0,
+            long,
+        });
+    }
+    Ok(out)
+}
+
+/// Directory entries a directory of `nodes` needs (long-name entries included), plus `extra`.
+fn slots(nodes: &[Node], extra: usize) -> Result<usize, String> {
+    Ok(names(nodes)?
+        .iter()
+        .map(|n| 1 + n.long.len())
+        .sum::<usize>()
+        + extra)
 }
 
 fn dir_entry(name: [u8; 11], attr: u8, case: u8, cluster: u32, size: u32) -> [u8; 32] {
@@ -184,8 +312,16 @@ impl Volume {
             }
         }
         let mut subdirs = Vec::new();
-        for n in nodes {
-            let (name, case) = short_name(n.name())?;
+        for (
+            n,
+            Names {
+                short: name,
+                case,
+                long,
+            },
+        ) in nodes.iter().zip(names(nodes)?)
+        {
+            entries.extend(long);
             match n {
                 Node::File(_, data) => {
                     let c = if data.is_empty() {
@@ -198,7 +334,7 @@ impl Volume {
                     entries.push(dir_entry(name, ATTR_ARCHIVE, case, c, data.len() as u32));
                 }
                 Node::Dir(_, children) => {
-                    let c = self.alloc((children.len() + 2) * 32)?;
+                    let c = self.alloc(slots(children, 2)? * 32)?;
                     entries.push(dir_entry(name, ATTR_DIR, case, c, 0));
                     subdirs.push((c, children));
                 }
@@ -238,8 +374,9 @@ impl Builder {
         let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         let (file, dirs) = comps.split_last().ok_or("empty path")?;
         let mut cur = &mut self.root;
+        let check = |c: &str| names(&[Node::File(c.to_string(), Vec::new())]).map(|_| ());
         for d in dirs {
-            short_name(d)?;
+            check(d)?;
             let i = match cur.iter().position(|n| n.name().eq_ignore_ascii_case(d)) {
                 Some(i) => i,
                 None => {
@@ -252,7 +389,7 @@ impl Builder {
                 Node::File(..) => return Err(format!("{d} is a file")),
             };
         }
-        short_name(file)?;
+        check(file)?;
         if cur.iter().any(|n| n.name().eq_ignore_ascii_case(file)) {
             return Err(format!("{path} added twice"));
         }
@@ -273,7 +410,7 @@ impl Builder {
         };
         v.fat[0] = 0x0fff_fff8;
         v.fat[1] = EOC;
-        let root = v.alloc((self.root.len() + 1) * 32)?;
+        let root = v.alloc(slots(&self.root, 1)? * 32)?;
         v.dir(&self.root, root, 0, Some(self.label))?;
         let Volume {
             mut img, fat, next, ..
@@ -438,10 +575,27 @@ impl<'a> Reader<'a> {
     fn entries(&self, cluster: u32) -> Result<Vec<(String, bool, u32, usize)>, String> {
         let d = self.read_chain(cluster, None)?;
         let mut v = Vec::new();
+        // Long-name units gathered so far (entries come last part first) and their checksum.
+        let mut long: Vec<u16> = Vec::new();
+        let mut long_sum = None;
         for e in d.chunks(32) {
             if e[0] == 0 {
                 break;
             }
+            if e[0] != 0xe5 && e[11] == ATTR_LFN {
+                if e[0] & 0x40 != 0 {
+                    long.clear();
+                }
+                let part: Vec<u16> = LFN_OFFSETS
+                    .iter()
+                    .map(|&o| u16::from_le_bytes([e[o], e[o + 1]]))
+                    .collect();
+                long.splice(0..0, part);
+                long_sum = Some(e[13]);
+                continue;
+            }
+            let pending = core::mem::take(&mut long);
+            let pending_sum = long_sum.take();
             if e[0] == 0xe5 || e[11] & ATTR_VOLUME != 0 || e[0] == b'.' {
                 continue;
             }
@@ -458,6 +612,15 @@ impl<'a> Reader<'a> {
             let ext = trim(&e[8..11], e[12] & 0x10 != 0);
             if !ext.is_empty() {
                 name = format!("{name}.{ext}");
+            }
+            let short: [u8; 11] = e[0..11].try_into().unwrap();
+            if !pending.is_empty() && pending_sum == Some(lfn_checksum(&short)) {
+                let end = pending
+                    .iter()
+                    .position(|&u| u == 0)
+                    .unwrap_or(pending.len());
+                name = String::from_utf16(&pending[..end])
+                    .map_err(|_| "a long name that is not UTF-16".to_string())?;
             }
             let cl = (u16::from_le_bytes([e[20], e[21]]) as u32) << 16
                 | u16::from_le_bytes([e[26], e[27]]) as u32;
@@ -530,6 +693,59 @@ mod tests {
         assert!(short_name("Mixed").is_err());
         assert!(short_name("a.b.c").is_err());
         assert!(short_name("").is_err());
+    }
+
+    #[test]
+    fn long_names() {
+        let mut b = Builder::new(64 << 20, 2048, "BOOT");
+        let files = [
+            ("/bcm2710-rpi-3-b.dtb", pattern(30_000, 4)),
+            ("/overlays/disable-bt.dtbo", pattern(1_000, 5)),
+            ("/overlays/disable-bt-pi5.dtbo", pattern(900, 6)),
+            ("/kernel8.img", pattern(5_000, 7)),
+            ("/LICENCE.broadcom", pattern(1_500, 8)),
+            (
+                "/brcmfmac43430-sdio.raspberrypi,3-model-b.txt",
+                pattern(2_000, 9),
+            ),
+        ];
+        for (p, d) in &files {
+            b.add(p, d.clone()).unwrap();
+        }
+        // Many files in one directory (it grows past a cluster with long-name entries).
+        for i in 0..40 {
+            b.add(
+                &format!("/many/a-rather-long-file-name-{i:02}.data"),
+                vec![i as u8; 10],
+            )
+            .unwrap();
+        }
+        assert!(b.add("/bad:name", Vec::new()).is_err());
+        assert!(b.add("/trailing.", Vec::new()).is_err());
+        let (img, _) = b.build().unwrap();
+        let r = Reader::new(&img).unwrap();
+        for (p, d) in &files {
+            assert_eq!(&r.read(p).unwrap(), d, "{p}");
+        }
+        for i in 0..40 {
+            let p = format!("/many/a-rather-long-file-name-{i:02}.data");
+            assert_eq!(r.read(&p).unwrap(), vec![i as u8; 10], "{p}");
+        }
+        let list = r.list().unwrap();
+        assert!(
+            list.contains(&"/overlays/disable-bt.dtbo".to_string()),
+            "{list:?}"
+        );
+        assert_eq!(list.len(), files.len() + 40);
+        // Aliases are unique: DISABL~1.DTB and DISABL~2.DTB.
+        let n = names(&[
+            Node::File("disable-bt.dtbo".into(), Vec::new()),
+            Node::File("disable-bt-pi5.dtbo".into(), Vec::new()),
+        ])
+        .unwrap();
+        assert_eq!(&n[0].short, b"DISABL~1DTB");
+        assert_eq!(&n[1].short, b"DISABL~2DTB");
+        assert_eq!(n[0].long.len(), 2);
     }
 
     #[test]

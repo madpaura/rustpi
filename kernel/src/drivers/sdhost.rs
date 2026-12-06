@@ -16,7 +16,9 @@
 //! Safety of the card's contents: the whole card is registered **read-only** (`mmc0`), so
 //! nothing generic (the data-disk probe, which formats blank devices) can write it. Only MBR
 //! partitions of type 0xDA ("non-filesystem data", used by vibeOS for its data volume) are
-//! registered writable (`mmc0pN`). A card without one is only ever read.
+//! registered writable (`mmc0pN`). A card without one is only ever read. One exception: a
+//! flashed RustPi image's data partition, while still blank and last on the card, has its MBR
+//! entry extended to the end of the card at first boot (`grow_data_partition`).
 
 use alloc::format;
 use alloc::string::String;
@@ -72,6 +74,9 @@ const HCFG_WIDE_INT_BUS: u32 = 1 << 1;
 
 const EDM_FSM_MASK: u32 = 0xf;
 const EDM_FSM_DATAMODE: u32 = 0x1;
+/// An open-ended multi-block write whose last block is done: waiting for the next one.
+const EDM_FSM_WRITESTART1: u32 = 0xa;
+const EDM_FORCE_DATA_MODE: u32 = 1 << 19;
 const EDM_FIFO_LEVEL_SHIFT: u32 = 4;
 const EDM_READ_THRESHOLD_SHIFT: u32 = 14;
 const EDM_WRITE_THRESHOLD_SHIFT: u32 = 9;
@@ -296,20 +301,51 @@ impl SdCard {
                 (true, false) => (24, CMD_WRITE),
                 (true, true) => (25, CMD_WRITE),
             };
-            let res = host
+            let mut res = host
                 .cmd(idx, arg, Rsp::Short { crc: true }, dir)
                 .and_then(|_| host.pio(chunk, write));
-            // A multi-block transfer goes on until the card is told to stop (CMD12): stop first,
-            // then wait for the controller to settle. (On a real Pi 3 the controller stays in its
-            // read state until the stop; QEMU's goes idle once the count is done.)
+            // A multi-block write: the FIFO filled is not the blocks sent. The stop must wait
+            // until the controller has sent the last block (its FIFO empty, the card's CRC
+            // status in, the state machine waiting for a next block, or idle), as Linux's
+            // driver waits for the last block's interrupt: a stop sent earlier makes the card
+            // drop the block in flight, silently. QEMU's controller is idle at once.
+            if write && n > 1 && res.is_ok() {
+                let sent = wait(DATA_TIMEOUT, || {
+                    let edm = r.read32(SDEDM);
+                    let fsm = edm & EDM_FSM_MASK;
+                    ((edm >> EDM_FIFO_LEVEL_SHIFT) & 0x1f == 0
+                        && (fsm == EDM_FSM_WRITESTART1 || fsm == EDM_FSM_DATAMODE))
+                        || r.read32(SDHSTS) & HSTS_ERRORS != 0
+                });
+                let st = r.read32(SDHSTS);
+                if st & HSTS_ERRORS != 0 {
+                    r.write32(SDHSTS, HSTS_CLEAR);
+                    res = Err(SdError::Transfer(st));
+                } else if !sent {
+                    warn!("sd: write at {} not sent (state {:#x})", at, r.read32(SDEDM) & EDM_FSM_MASK);
+                    res = Err(SdError::Stuck);
+                }
+            }
+            // A multi-block transfer goes on until the card is told to stop (CMD12): stop, then
+            // wait for the controller to settle. (On a real Pi 3 the controller stays in its read
+            // state until the stop; QEMU's goes idle once the count is done.)
             let stop = if n > 1 {
                 host.cmd(12, 0, Rsp::Busy, 0).map(|_| ())
             } else {
                 Ok(())
             };
-            // Data end: the controller back in data mode (the last CRC / busy done).
+            // Data end: the controller back in data mode (the last CRC / busy done). A write
+            // can leave it waiting for a next block: Linux forces data mode then, as here.
             let done = wait(DATA_TIMEOUT, || {
-                r.read32(SDEDM) & EDM_FSM_MASK == EDM_FSM_DATAMODE
+                let edm = r.read32(SDEDM);
+                match edm & EDM_FSM_MASK {
+                    EDM_FSM_DATAMODE => true,
+                    EDM_FSM_WRITESTART1 if write => {
+                        r.write32(SDEDM, edm | EDM_FORCE_DATA_MODE);
+                        true
+                    }
+                    _ => false,
+                }
             });
             if write {
                 // Until the card has programmed the blocks (CMD13: ready for data).
@@ -470,6 +506,61 @@ fn csd_blocks(r: &[u32; 4]) -> Option<u64> {
     }
 }
 
+/// `(type, first block, blocks)` of MBR entry `i`.
+fn mbr_entry(mbr: &[u8], i: usize) -> (u8, u64, u64) {
+    let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
+    let w = |o: usize| u32::from_le_bytes([e[o], e[o + 1], e[o + 2], e[o + 3]]) as u64;
+    (e[4], w(8), w(12))
+}
+
+/// First boot of a flashed card image: its vibeOS data partition is small (images stay small)
+/// and blank. When it is the last partition, still blank (both vibe-fs superblock slots, the
+/// first 8 KiB, all zeros: never formatted) and the card has room after it, its MBR entry is
+/// extended to the end of the card (at most 2 TiB, the MBR limit) before it is registered, so
+/// the volume formatted on it fills the card. The only write the driver makes outside a data
+/// partition, and only to that entry.
+fn grow_data_partition(card: &SdCard, mbr: &mut [u8], blocks: u64) {
+    let used: alloc::vec::Vec<(usize, u8, u64, u64)> = (0..4)
+        .map(|i| {
+            let (ty, start, len) = mbr_entry(mbr, i);
+            (i, ty, start, len)
+        })
+        .filter(|&(_, ty, _, len)| ty != 0 && len != 0)
+        .collect();
+    let Some(&(i, ty, start, len)) = used.iter().max_by_key(|&&(_, _, start, _)| start) else {
+        return;
+    };
+    let end = start.saturating_add(len);
+    let new_len = blocks.saturating_sub(start).min(u32::MAX as u64);
+    // Not worth a write for less than 1 MiB; never shrink, never overlap another partition.
+    if ty != MBR_VIBE_DATA || end > blocks || new_len < len + 2048 {
+        return;
+    }
+    let mut head = vec![0u8; 16 * BLOCK];
+    if card.transfer(start, &mut head, false).is_err() || head.iter().any(|&b| b != 0) {
+        return;
+    }
+    let off = 446 + 16 * i;
+    let mut grown = mbr.to_vec();
+    grown[off + 12..off + 16].copy_from_slice(&(new_len as u32).to_le_bytes());
+    // CHS end: "beyond CHS", LBA only.
+    grown[off + 5..off + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    let mut write = grown.clone();
+    match card.transfer(0, &mut write, true) {
+        Ok(()) => {
+            mbr.copy_from_slice(&grown);
+            info!(
+                "sd: data partition {} grown from {} MiB to {} MiB to fill the card",
+                i + 1,
+                len / 2048,
+                new_len / 2048
+            );
+        }
+        // Registered at its old size.
+        Err(err) => warn!("sd: cannot grow data partition {}: {:?}", i + 1, err),
+    }
+}
+
 /// Finds the controller, brings up the card and registers it (late init, after the mailbox:
 /// the clock divider needs the core clock). Thread context.
 pub fn init() {
@@ -533,6 +624,7 @@ pub fn init() {
         info!("sd: no MBR partition table");
         return;
     }
+    grow_data_partition(&card, &mut mbr, blocks);
     for i in 0..4 {
         let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
         let ty = e[4];

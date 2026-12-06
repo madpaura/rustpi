@@ -33,6 +33,9 @@ impl<const N: usize> Buf<N> {
     pub fn new() -> Self {
         Buf { b: [0; N], n: 0 }
     }
+    pub fn clear(&mut self) {
+        self.n = 0;
+    }
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.b[..self.n]).unwrap_or("")
     }
@@ -54,17 +57,17 @@ impl<const N: usize> Write for Buf<N> {
 }
 
 /// A UI-font style; `size` is logical (scaled here).
-fn style(look: &Look, size: f32, color: Color) -> TextStyle<'static> {
+pub(crate) fn style(look: &Look, size: f32, color: Color) -> TextStyle<'static> {
     TextStyle::new(look.ui.fonts.ui, look.pxf(size), color)
 }
 
 /// Baseline that vertically centres a line of `st` in a box of height `h` starting at `y`.
-fn baseline(st: &TextStyle<'_>, y: i32, h: i32) -> i32 {
+pub(crate) fn baseline(st: &TextStyle<'_>, y: i32, h: i32) -> i32 {
     let lm = st.line_metrics();
     y + ((h as f32 + lm.ascent - lm.descent) / 2.0) as i32
 }
 
-fn text_centered(c: &mut Canvas<'_>, g: &mut GlyphCache, st: &TextStyle<'_>, r: Rect, s: &str) {
+pub(crate) fn text_centered(c: &mut Canvas<'_>, g: &mut GlyphCache, st: &TextStyle<'_>, r: Rect, s: &str) {
     let e = vibe_gfx::elide(st, s, r.w as f32);
     let x = r.x + ((r.w as f32 - e.width) / 2.0) as i32;
     draw_text_elided(c, g, st, Point::new(x, baseline(st, r.y, r.h)), s, r.w as f32);
@@ -96,7 +99,7 @@ fn tint(i: usize, dark: bool) -> (Color, Color) {
 // Clock
 
 /// Civil date from days since 1970-01-01 (proleptic Gregorian): (year, month 1..=12, day).
-fn civil(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -309,6 +312,7 @@ pub(crate) struct PanelState<'a> {
     pub focus: Option<u32>,
     pub launcher_open: bool,
     pub menu_open: bool,
+    pub calendar_open: bool,
     pub status: Status,
     pub clock: ClockFace,
     pub layout: Layout,
@@ -403,7 +407,7 @@ pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &
     c.stroke_rounded_rect(chip, pxf(5.0), l as f32, colors.border_strong);
     text_centered(&mut c, g, &style(look, 11.5, colors.text_dim), chip, st.layout.short_name());
     // Clock.
-    if let Some(bg) = bg_for(PanelHit::Clock, false) {
+    if let Some(bg) = bg_for(PanelHit::Clock, st.calendar_open) {
         c.fill_rounded_rect(cr, pxf(10.0), bg);
     }
     let (l1, l2) = st.clock.lines();

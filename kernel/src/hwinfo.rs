@@ -1,8 +1,9 @@
 //! What the machine is: the report behind `SYS_INFO` `info::HARDWARE` (the About app,
 //! `/bin/hwinfo`).
 //!
-//! UTF-8 text, one `section.key=value` per line, sections in a fixed order (`board`, `cpu`,
-//! `memory`, `soc`, `firmware`, `display`, `storage`, `network`, `wifi`, `usb`, `input`).
+//! UTF-8 text, one `section.key=value` per line, each section once and in a fixed order
+//! ([`SECTIONS`]: `board`, `cpu`, `memory`, `soc`, `firmware`, `display`, `storage`, `network`,
+//! `wifi`, `bluetooth`, `usb`, `input`).
 //! Two sources:
 //! - facts drivers record when they find something ([`set`], [`remove_prefix`]): the monitor's
 //!   name, the SD card, USB devices, the WiFi chip...;
@@ -284,11 +285,27 @@ pub fn report() -> String {
                 if s.is_empty() { "none" } else { &s },
             );
         }
+        // The firmware's "revision" is its build time in Unix seconds.
         if let Some(v) = mbox_query(0x0000_0001, &[], 1) {
-            line(&mut out, "firmware.build_time", v[0]);
+            let (y, mo, d, h, mi, _) = crate::drivers::rtc::civil(u64::from(v[0]));
+            line(
+                &mut out,
+                "firmware.build_time",
+                format_args!("{y}-{mo:02}-{d:02} {h:02}:{mi:02} UTC"),
+            );
         }
+        // Which GPU program the card booted (start.elf, start_x.elf...).
         if let Some(v) = mbox_query(0x0000_0002, &[], 1) {
-            line(&mut out, "firmware.board_model", v[0]);
+            let variant = match v[0] {
+                1 => "start.elf",
+                2 => "start_x.elf",
+                3 => "start_db.elf",
+                4 => "start_cd.elf",
+                _ => "",
+            };
+            if !variant.is_empty() {
+                line(&mut out, "firmware.variant", variant);
+            }
         }
     }
     // Display
@@ -365,6 +382,41 @@ pub fn report() -> String {
         for (k, v) in facts.iter().filter(|(k, _)| k.starts_with(section)) {
             line(&mut out, k, v);
         }
+    }
+    in_section_order(&out)
+}
+
+/// The report's sections, in order: lines are made where their source is (the board's SoC
+/// comes with its revision code, recorded facts last), then grouped so each section appears
+/// once.
+const SECTIONS: [&str; 12] = [
+    "board",
+    "cpu",
+    "memory",
+    "soc",
+    "firmware",
+    "display",
+    "storage",
+    "network",
+    "wifi",
+    "bluetooth",
+    "usb",
+    "input",
+];
+
+/// `report` grouped by section (stable: lines keep their order within a section; an unknown
+/// section goes last).
+fn in_section_order(report: &str) -> String {
+    let rank = |l: &str| {
+        let s = l.split_once('.').map_or(l, |(s, _)| s);
+        SECTIONS.iter().position(|&x| x == s).unwrap_or(SECTIONS.len())
+    };
+    let mut lines: Vec<&str> = report.lines().collect();
+    lines.sort_by_key(|l| rank(l));
+    let mut out = String::with_capacity(report.len());
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
     }
     out
 }

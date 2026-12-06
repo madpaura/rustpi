@@ -5,9 +5,9 @@
 ![The RustPi desktop on a Raspberry Pi 3 Model B](docs/media/rustpi-desktop.png)
 
 RustPi is a port of [vibeOS](https://github.com/DimitriFourny/vibeOS) (upstream, MIT) to real
-hardware: a Raspberry Pi 3 Model B (BCM2837, four Cortex-A53 cores, 1 GiB). It boots straight
-from its SD card, next to an untouched Raspberry Pi OS, to a full desktop: like vibeOS, it uses
-no third-party code at all. The port was written by **Claude Opus 5.5** in Claude Code, directed
+hardware: a Raspberry Pi 3 Model B (BCM2837, four Cortex-A53 cores, 1 GiB). It boots from its
+own SD card (or next to Raspberry Pi OS on a shared one) to a full desktop: like vibeOS, it uses
+no third-party code (the Pi's own closed firmware files aside). The port was written by **Claude Opus 5.5** in Claude Code, directed
 and tested on the bench Pi by Vishwa.
 
 <p align="center">
@@ -32,36 +32,78 @@ What runs on the board, every driver written for this port:
 |---|---|
 | CPU | 4 × Cortex-A53 at 1.2 GHz (firmware mailbox clock), spin-table SMP, BCM2836 interrupt controllers, watchdog reset/power-off |
 | Display | firmware framebuffer, 1920×1080 over HDMI, EDID read (monitor name, preferred mode), shadow-buffered presents |
-| USB | DWC2 host controller (split transactions through the LAN9514 hub): keyboard and mouse (HID), USB sticks (mass storage) as the persistent `/data` volume |
+| USB | DWC2 host controller (split transactions through the LAN9514 hub): keyboard and mouse (HID), USB sticks (mass storage) |
 | Wired network | the on-board LAN9514 Ethernet |
 | WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join (the chip's own supplicant), saved network rejoined at boot (password kept in the kernel's part of the secret store), interrupt driven; Settings → Network picks Automatic / Wired / WiFi |
-| Storage | SD card (SDHOST) read-only, plus vibeOS data partitions |
+| Storage | SD card (SDHOST): the persistent `/data` volume on the card's second partition, sized to the card at first boot (or on a USB stick) |
 | Clock | NTP (no RTC on the Pi), timezone from Settings |
 | Identity | the RustPi wallpaper, boot animation and About window (`vibe-brand`), the board's own hardware report (`hwinfo`, About: revision, serial, SoC temperature, throttling, clocks, memory split, devices) |
 | Tools | `dmesg`, `htop`, `hwinfo`, `wifi`, plus everything vibeOS has (shell, TLS 1.3 `curl`/`wget`, editor, files, system monitor, SSH server, ...) |
 
 ![A tour: System Monitor, htop, a download, Files and the theme switch](docs/media/rustpi-desktop-tour.gif)
 
-## Running it
+## Quick start
 
-Build the card files on a Linux PC (Rust toolchain from `rust-toolchain.toml`; the WiFi chip's
-firmware comes from the PC's `/lib/firmware/brcm`, never committed):
+You need a **Raspberry Pi 3 Model B** (the B+ and other boards are not supported yet), a microSD
+card of 1 GB or more (everything on it is erased), an HDMI screen, and a USB keyboard and mouse
+(Bluetooth ones can be paired later).
+
+**Without building anything:** download `rustpi-<version>-rpi3b.img.gz` from the
+[latest release](https://github.com/madpaura/rustpi/releases/latest) and write it to the card with
+[Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Choose OS" → "Use custom") or
+[balenaEtcher](https://etcher.balena.io/). Skip the Imager's OS customisation: RustPi does not use it.
+
+**From source** (Linux; on macOS build the image, then write it with the Imager):
 
 ```sh
-cargo xtask rpi3-sd ~/rustpi-card --alongside --release
-# card in the PC, boot partition mounted at /media/$USER/bootfs:
-~/rustpi-card/vibeos-card.sh /media/$USER/bootfs install
-~/rustpi-card/vibeos-card.sh /media/$USER/bootfs vibeos     # next boot: RustPi
-~/rustpi-card/vibeos-card.sh /media/$USER/bootfs rpios      # next boot: Raspberry Pi OS again
+# 1. Rust: https://rustup.rs (the pinned toolchain and targets install themselves), plus a C
+#    linker for the build tool (Debian/Ubuntu: sudo apt install build-essential).
+git clone https://github.com/madpaura/rustpi.git && cd rustpi
+
+# 2. Build the card image: target/vibeos/release/rustpi-rpi3b.img (and .img.gz).
+cargo xtask rpi3-image
+
+# 3. Write it to the card. `lsblk` shows which device is the card; this checks that it is a
+#    removable, unmounted disk and asks before erasing it.
+cargo xtask rpi3-flash /dev/sdX
 ```
 
-Development runs over JTAG (an FT232H on the Pi's GPIO): `cargo xtask rpi3-jtag boot --release
---system` loads and starts a fresh build in about a minute without touching the card, and
-`cargo xtask rpi3-jtag log` reads the kernel log of a running (or crashed) board. With
-`--screencast`, `cargo xtask capture --pi IP --png|--video` takes screenshots and videos of the
-Pi's screen. The port's notes, decisions and measurements: [docs/rpi3-port.md](docs/rpi3-port.md).
+**First boot:** put the card in the Pi and power it on. After the rainbow screen and the boot
+animation (about 7 s) you get the desktop; the first boot also makes the card's data partition
+fill the card and formats it as `/data` (a few seconds more). There is no login.
 
-Releases: `rustpi-0.1.0` (the Pi over JTAG), `rustpi-0.2.0` (standalone boot from the card).
+- **WiFi:** Settings → Network → WiFi; the network is joined again at every boot. Ethernet works
+  as soon as a cable is in.
+- **Bluetooth keyboard or mouse:** Settings → Bluetooth (with the USB keyboard and mouse), Scan,
+  Pair. Paired devices reconnect by themselves.
+- **Videos and sound:** the Video app plays H.264 `.mp4` files up to 1080p with AAC sound, on the
+  Pi's hardware decoder. Copy them to `/data`, for example over SSH:
+  `ssh vibe@PI-ADDRESS 'cat > /data/movie.mp4' < movie.mp4`. Settings → Sound picks the headphone
+  jack or HDMI.
+- **SSH:** Settings → Remote Login (public-key login: paste your `ssh-ed25519` key there).
+- **Time zone, theme, resolution, keyboard layout:** Settings.
+
+**Updating:** pull and flash again (this erases `/data`). To keep `/data`, run
+`cargo xtask rpi3-sd DIR --release` and copy `kernel8.img` and `system.img` from `DIR` over the
+ones on the card's boot partition.
+
+**If something is wrong:**
+
+| | |
+|---|---|
+| Rainbow screen, nothing else | The card's boot partition lacks a file: write the image again. |
+| Black screen, green LED blinking a pattern | The Pi cannot read the card: try another card or reader. |
+| Settings → Storage says "No disk attached" | `cmdline.txt` on the boot partition must say `data=mmc0p2`. |
+| WiFi lists no networks | The WiFi firmware is missing from the build: see [firmware/rpi3](firmware/rpi3/README.md). |
+| Anything else | Connect a 3.3 V USB-serial adapter to GPIO14/15 and GND (115200 8N1): the kernel log and a shell. |
+
+More: [sharing a card with Raspberry Pi OS, `/data` on a USB stick, the boot options](docs/rpi3-card.md);
+[development (QEMU, JTAG, tests)](docs/development.md); the port's notes, decisions and measurements:
+[docs/rpi3-port.md](docs/rpi3-port.md).
+
+Releases: `rustpi-0.1.0` (the Pi over JTAG), `rustpi-0.2.0` (standalone boot from the card), ..., `rustpi-0.6.0`
+(one card image to flash, with the firmware in the repository; images for other Raspberry Pi models will come
+as separate files).
 
 ---
 
@@ -207,4 +249,6 @@ This is a demonstration, not a product.
 ## Licence
 
 The code is under the [MIT licence](LICENSE). The fonts baked into the image, Lato and Source
-Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`).
+Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`). The Raspberry Pi 3's
+firmware files in `firmware/rpi3` (boot, WiFi, Bluetooth) are Broadcom's, Cypress's and Raspberry
+Pi's, under their own licences (see [firmware/rpi3/README.md](firmware/rpi3/README.md)).

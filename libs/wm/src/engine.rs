@@ -8,6 +8,7 @@ use vibe_gfx::{Canvas, GlyphCache, Point, Rect, Region, ShadowCache, Size, Surfa
 use vibe_proto::{Event, Request};
 use vibe_ui::{Fonts, IconCache, Scale};
 
+use crate::calendar::Calendar;
 use crate::cursor::{CursorImage, CursorKind, CursorSet};
 use crate::keymap::{Keyboard, Layout};
 use crate::look::{wallpaper, Look};
@@ -123,6 +124,7 @@ pub struct Engine {
     pub(crate) panel: Panel,
     pub(crate) launcher: Launcher,
     pub(crate) menu: Menu,
+    pub(crate) calendar: Calendar,
     pub(crate) switcher: Switcher,
     pub(crate) clipboard: String,
 
@@ -265,6 +267,7 @@ impl Engine {
                 ..Launcher::new()
             },
             menu: Menu::new(),
+            calendar: Calendar::new(),
             switcher: Switcher::new(),
             clipboard: String::new(),
             now: 0,
@@ -324,6 +327,8 @@ impl Engine {
         self.launcher.dirty = true;
         self.menu.open = false;
         self.menu.dirty = true;
+        self.calendar.open = false;
+        self.calendar.dirty = true;
         self.switcher.open = false;
         self.snap = None;
         let (o, n) = (old.percent() as i64, scale.percent() as i64);
@@ -413,6 +418,7 @@ impl Engine {
         self.launcher.place(self.panel.rect, self.look.s);
         self.launcher.dirty = true;
         self.menu.open = false;
+        self.calendar.open = false;
         self.switcher.open = false;
         for i in 0..self.wins.len() {
             let mode = self.wins[i].mode;
@@ -455,6 +461,7 @@ impl Engine {
         self.panel.dirty = true;
         self.launcher.dirty = true;
         self.menu.dirty = true;
+        self.calendar.dirty = true;
         self.switcher.dirty = true;
         let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.greeted).map(|c| c.id).collect();
         for c in ids {
@@ -744,6 +751,10 @@ impl Engine {
                 self.dirty_panel_item(crate::shell::PanelHit::Clock);
             }
         }
+        let today = self.wall_offset.map(|off| (now as i64 + off).div_euclid(86_400_000));
+        if self.calendar.set_today(today) && self.calendar.open {
+            self.damage.add(self.calendar.rect);
+        }
     }
 
     pub(crate) fn anims_active(&self) -> bool {
@@ -808,6 +819,7 @@ impl Engine {
         self.panel.dirty = true;
         self.launcher.dirty = true;
         self.menu.dirty = true;
+        self.calendar.dirty = true;
         if self.switcher.open {
             self.switcher.dirty = true;
             self.switcher.thumbs_dirty = true;
@@ -953,6 +965,17 @@ impl Engine {
     /// Is the quick-settings / power menu open?
     pub fn menu_open(&self) -> bool {
         self.menu.open
+    }
+
+    /// Is the calendar (the panel clock's popup) open?
+    pub fn calendar_open(&self) -> bool {
+        self.calendar.open
+    }
+
+    /// The month the open calendar shows, (year, month 1..=12); `None` when it is closed or
+    /// has no date to show (no wall clock).
+    pub fn calendar_month(&self) -> Option<(i64, u32)> {
+        (self.calendar.open && self.calendar.today.is_some()).then_some(self.calendar.view)
     }
 
     /// Is the panel on screen (it hides under a fullscreen window)? The host only needs to

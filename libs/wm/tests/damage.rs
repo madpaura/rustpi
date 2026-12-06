@@ -241,6 +241,43 @@ fn scripted_session_with_ui_apps() {
     assert!(s.checks > 50, "{} checks", s.checks);
 }
 
+#[test]
+fn calendar_popup() {
+    for (dark, scale) in [(false, 100), (true, 150)] {
+        let mut s = Sim::new(Config { screen: Size::new(1280, 900), dark, ..Config::default() });
+        s.check = true;
+        s.prefix = format!("calendar-{scale}");
+        s.out = std::env::var_os("CAL_SHOTS").map(Into::into);
+        s.eng.set_scale(vibe_ui::Scale::new(scale).unwrap());
+        assert_eq!(s.eng.scale().percent(), scale);
+        s.eng.set_wall_clock(s.now, Some(20_793 * 86_400_000 + 12 * 3_600_000));
+        s.spawn(Box::new(Painter::new(400, 300, 0x406080)), 0);
+        s.settle();
+        let sc = |v: i32| v * scale as i32 / 100;
+        let clock = (1280 - sc(98), 900 - sc(32));
+        s.click(clock.0, clock.1);
+        s.settle();
+        assert!(s.eng.calendar_open());
+        s.shot("open");
+        // Hover over every part of it, page, and go back.
+        let (x, y) = (1280 - sc(56 + 280), 900 - sc(51 + 10 + 335));
+        for k in 0..30 {
+            s.move_to(x + sc(k * 10), y + sc(77 + 16));
+        }
+        s.click(x + sc(251), y + sc(93));
+        assert_eq!(s.eng.calendar_month(), Some((2027, 1)));
+        s.tap(KEY_LEFT);
+        s.tap(KEY_LEFT);
+        s.shot("paged");
+        s.click(x + sc(30), y + sc(93));
+        assert_eq!(s.eng.calendar_month(), Some((2026, 12)));
+        s.tap(KEY_ESC);
+        s.settle();
+        assert!(!s.eng.calendar_open());
+        assert!(s.checks > 10, "{} checks", s.checks);
+    }
+}
+
 /// More seeds, longer sessions (`MONKEY_SEEDS=n` to run more).
 #[test]
 fn monkey_many_seeds() {

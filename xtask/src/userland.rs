@@ -170,6 +170,7 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         let mut cmd = Command::new(cargo);
         cmd.current_dir(root)
             .args(["build", "--target", USER_TARGET]);
+        crate::set_git_version(&mut cmd, root);
         for p in &progs {
             cmd.args(["-p", p]);
         }
@@ -243,18 +244,25 @@ pub static REMOTE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Raspberry Pi builds: install the WiFi chip's firmware (see [`wifi_firmware`]).
 pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The Pi 3's WiFi chip (BCM43430) firmware, from the build host's linux-firmware
-/// (`/lib/firmware`, or `VIBEOS_WIFI_FIRMWARE=DIR`), installed at `/lib/firmware/brcm/` in the
-/// image: the firmware, its regulatory data (CLM) and the Pi 3 Model B's radio calibration
-/// (NVRAM). Binary-only and redistributable; never committed or downloaded (`.zst` files are
-/// decompressed with the host's `zstd`). Missing files: a warning, and no WiFi.
+/// The Pi 3's WiFi chip (BCM43430) firmware, installed at `/lib/firmware/brcm/` in the image:
+/// the firmware, its regulatory data (CLM) and the Pi 3 Model B's radio calibration (NVRAM).
+/// From the repository's `firmware/rpi3/brcm` (committed, pinned: see its README.md), else
+/// `VIBEOS_WIFI_FIRMWARE=DIR` when set, else the build host's `/lib/firmware/brcm` (`.zst` files
+/// are decompressed with the host's `zstd`). Missing files: a warning, and no WiFi.
 ///
-/// Also the Bluetooth half's patch, `BCM43430A1.hcd` (Debian/Ubuntu `bluez-firmware`, or the
-/// file from Raspberry Pi OS): optional, the chip runs its ROM firmware without it, but that
-/// one shares the antenna badly with WiFi (LE links fail with 0x3e while WiFi is up).
+/// Also the Bluetooth half's patch, `BCM43430A1.hcd`: optional, the chip runs its ROM firmware
+/// without it, but that one shares the antenna badly with WiFi (LE links fail with 0x3e while
+/// WiFi is up).
 fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
+    let committed = crate::root().join("firmware").join("rpi3").join("brcm");
     let base = std::env::var_os("VIBEOS_WIFI_FIRMWARE")
         .map(PathBuf::from)
+        .or_else(|| {
+            committed
+                .join("brcmfmac43430-sdio.bin")
+                .exists()
+                .then_some(committed)
+        })
         .unwrap_or_else(|| PathBuf::from("/lib/firmware/brcm"));
     let wanted = [
         ("brcmfmac43430-sdio.bin", "brcmfmac43430-sdio.bin"),

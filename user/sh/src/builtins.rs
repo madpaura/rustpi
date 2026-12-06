@@ -192,10 +192,17 @@ impl Shell {
             "uname" => {
                 if args.first() == Some(&"-a") {
                     let cpus = sysinfo::system().map_or(1, |s| s.cpu_count);
+                    // The machine as the kernel's hardware report names it.
+                    let board = sysinfo::hardware()
+                        .ok()
+                        .and_then(|h| h.into_iter().find(|(k, _)| k == "board.model"))
+                        .map_or_else(|| String::from("unknown machine"), |(_, v)| v);
                     out!(
                         self,
-                        "vibeOS {} arm64 QEMU virt ({} CPU{})\n",
-                        env!("CARGO_PKG_VERSION"),
+                        "RustPi {}, vibeOS {}, arm64, {}, {} CPU{}\n",
+                        vibe_rt::version!(),
+                        vibe_rt::version::VIBEOS,
+                        board,
                         cpus,
                         if cpus == 1 { "" } else { "s" }
                     );

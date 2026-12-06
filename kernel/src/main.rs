@@ -38,6 +38,9 @@ mod time;
 use arch::{cpu, psci};
 use mm::layout::DIRECT_MAP_BASE;
 
+/// The upstream vibeOS release RustPi is based on (the same as `vibe_rt::version::VIBEOS`).
+const VIBEOS_UPSTREAM: &str = "0.1.0";
+
 /// Narrows the early 1 GiB Normal mappings to RAM, the kernel image and the device tree (see
 /// [`arch::boot::restrict_early_map`]), before anything else reads memory through them.
 fn restrict_early_map(
@@ -74,7 +77,10 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
         console::set_max_level(console::Level::Debug);
     }
     info!(
-        "vibeOS: entered at EL{}, kernel at {:#x}, DTB at {:#x}, bootargs \"{}\"",
+        "RustPi {} ({}), vibeOS {}: entered at EL{}, kernel at {:#x}, DTB at {:#x}, bootargs \"{}\"",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("VIBEOS_GIT").unwrap_or("no git commit"),
+        VIBEOS_UPSTREAM,
         entry_el,
         kernel_pa,
         dtb_pa,

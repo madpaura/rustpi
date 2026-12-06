@@ -479,14 +479,14 @@ fn about(b: &mut Builder<'_, Msg>, logo: &mut WidgetId) -> WidgetId {
                         }
                         b.column().spacing(2).fill().children(|b| {
                             b.title(if rustpi { "RustPi" } else { "vibeOS" });
-                            b.caption(&if rustpi {
-                                format!(
-                                    "An OS for Raspberry Pi, written in Rust \u{b7} vibeOS {}",
-                                    env!("CARGO_PKG_VERSION")
-                                )
-                            } else {
-                                format!("Version {} \u{b7} arm64", env!("CARGO_PKG_VERSION"))
-                            });
+                            if rustpi {
+                                b.caption("An OS for Raspberry Pi, written in Rust");
+                            }
+                            b.caption(&format!(
+                                "RustPi {} \u{b7} vibeOS {} \u{b7} arm64",
+                                vibe_rt::version!(),
+                                vibe_rt::version::VIBEOS
+                            ));
                         });
                     });
                 b.separator();

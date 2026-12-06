@@ -8,7 +8,7 @@
 /// desktop's default (`deftheme=`, below the saved preferences), the RustPi wallpaper and boot
 /// animation, and the data volume on the USB stick (`data=sda`: init waits for it, since it
 /// mounts after init starts and holds the network, SSH and desktop settings).
-pub const DEFAULT_CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=sda";
+pub const DEFAULT_CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=sda bt=on";
 use std::path::{Path, PathBuf};
 
 use vibe_fdt::tree::{Tree, TreeNode, cells, reg};

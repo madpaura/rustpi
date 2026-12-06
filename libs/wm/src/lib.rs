@@ -5,7 +5,7 @@
 //! decorations, damage-tracked compositing, the client protocol state machine
 //! ([`vibe_proto`]), keyboard layouts and auto-repeat, cursor images, and the built-in shell
 //! (wallpaper, panel with taskbar / status / clock, app launcher, quick-settings & power menu,
-//! Alt-Tab switcher).
+//! the clock's calendar, Alt-Tab switcher).
 //!
 //! It is a pure library (`no_std` + `alloc`, no syscalls, no globals, no clock): the host —
 //! the compositor's glue binary — feeds input, time and client messages, and drains pixels,
@@ -141,6 +141,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod apps;
+mod calendar;
 mod clients;
 mod cursor;
 mod engine;

@@ -1,0 +1,86 @@
+# Builds the Raspberry Pi card images and publishes them.
+#
+# - Push a tag `rustpi-X.Y.Z` (X.Y.Z = the workspace version in Cargo.toml): builds the images
+#   and creates the GitHub release `rustpi-X.Y.Z` with them (or replaces its images if it
+#   already exists).
+# - Run it by hand (Actions -> Release -> Run workflow): builds the images and keeps them as the
+#   run's artifact, publishes nothing.
+#
+# One image per Pi model (`rustpi-X.Y.Z-rpi3b.img.gz` today; other boards get their own file
+# later). Everything the build needs is in the repository (the Pi's firmware: firmware/rpi3),
+# so nothing is downloaded but the Rust toolchain. The image's HTTPS trust store comes from the
+# runner's CA bundle (Ubuntu's /etc/ssl/certs/ca-certificates.crt).
+name: Release
+
+on:
+  push:
+    tags: ["rustpi-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "no workspace version in Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "rustpi-$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the workspace version $version (rustpi-$version)" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dosfstools
+          # The toolchain, components and targets pinned in rust-toolchain.toml.
+          rustup toolchain install
+          rustc --version
+
+      - name: Firmware files
+        working-directory: firmware/rpi3
+        run: sha256sum -c SHA256SUMS
+
+      - name: Raspberry Pi 3 B image
+        run: |
+          cargo xtask rpi3-image
+          mkdir -p out
+          name="rustpi-${{ steps.version.outputs.version }}-rpi3b.img.gz"
+          cp target/vibeos/release/rustpi-rpi3b.img.gz "out/$name"
+          (cd out && sha256sum "$name" > "$name.sha256" && cat "$name.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustpi-${{ steps.version.outputs.version }}-images
+          path: out/*
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* \
+              --title "RustPi $VERSION" \
+              --notes "RustPi $VERSION (based on vibeOS 0.1.0) for the Raspberry Pi 3 Model B.
+
+          Download \`rustpi-$VERSION-rpi3b.img.gz\`, check it against the \`.sha256\` file, and write it to a microSD card (Raspberry Pi Imager, balenaEtcher, or \`cargo xtask rpi3-flash /dev/sdX\` from a clone). The first boot grows the data partition to fill the card. See the README for details." \
+              --generate-notes
+          fi
