@@ -90,7 +90,7 @@ pub fn luma(r: i32, g: i32, b: i32) -> i32 {
 /// Places on the page, logical, relative to the content origin (measured at 100 %).
 pub mod at {
     /// Sidebar entry "Remote Login" (the fourth).
-    pub const SIDEBAR: (i32, i32) = (80, 71 + 38 * 3);
+    pub const SIDEBAR: (i32, i32) = (80, 71 + 38 * 4);
     /// The on/off switch.
     pub const SWITCH: (i32, i32) = (738, 143);
     /// The "paste a key" field: off with no key; on with no key (the "to connect" rows and

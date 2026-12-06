@@ -38,6 +38,9 @@ libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/w
 libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standard/hub descriptors, port status, HID
                              report descriptors and report decoding to evdev events, HID usage -> Linux key codes
                              (the kernel's DWC2 host stack in `kernel/src/drivers/usb/` uses it)
+libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
+                             patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
+                             `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and

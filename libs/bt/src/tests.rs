@@ -239,3 +239,262 @@ fn hostile_bytes_never_panic() {
         let _ = Event::parse(&buf[..(buf[0] as usize).min(299)]).map(|e| e.discoveries().count());
     }
 }
+
+// ---- connection-level protocols ----
+
+use crate::gatt::{Discovery, Next};
+
+/// Hex in the spec's notation (most significant first) to a little-endian array.
+fn le<const N: usize>(hex: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[N - 1 - i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+fn aes() -> impl Fn(&[u8; 16], &mut [u8; 16]) {
+    |k: &[u8; 16], b: &mut [u8; 16]| vibe_crypto::cipher::aes::Aes128::new(k).encrypt_block(b)
+}
+
+#[test]
+fn smp_c1_s1_ah_spec_samples() {
+    let aes = aes();
+    // Core Vol 3 Part H 2.2.3: c1.
+    let k = [0u8; 16];
+    let r: [u8; 16] = le("5783D52156AD6F0E6388274EC6702EE0");
+    let pres: [u8; 7] = le("05000800000302");
+    let preq: [u8; 7] = le("07071000000101");
+    let ia: [u8; 6] = le("A1A2A3A4A5A6");
+    let ra: [u8; 6] = le("B1B2B3B4B5B6");
+    let c = smp::c1(&aes, &k, &r, &preq, &pres, (1, ia), (0, ra));
+    assert_eq!(c, le::<16>("1E1E3FEF878988EAD2A74DC5BEF13B86"));
+    // 2.2.4: s1.
+    let r1: [u8; 16] = le("000F0E0D0C0B0A091122334455667788");
+    let r2: [u8; 16] = le("010203040506070899AABBCCDDEEFF00");
+    assert_eq!(
+        smp::s1(&aes, &k, &r1, &r2),
+        le::<16>("9A1FE1F0E8B0F49B5B4216AE796DA062")
+    );
+    // 2.2.2: ah, and a resolvable address built from it.
+    let irk: [u8; 16] = le("EC0234A357C8AD05341010A60A397D9B");
+    let prand: [u8; 3] = le("708194");
+    assert_eq!(smp::ah(&aes, &irk, prand), le::<3>("0DFBAA"));
+    let addr = [0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70];
+    assert!(smp::resolves(&aes, &irk, &addr));
+    assert!(!smp::resolves(&aes, &[1; 16], &addr));
+}
+
+#[test]
+fn smp_methods_and_keys() {
+    use smp::*;
+    assert_eq!(
+        method(IO_DISPLAY_ONLY, IO_KEYBOARD_ONLY, true),
+        Method::PasskeyShown
+    );
+    assert_eq!(
+        method(IO_DISPLAY_ONLY, IO_NO_INPUT_NO_OUTPUT, true),
+        Method::JustWorks
+    );
+    assert_eq!(
+        method(IO_DISPLAY_ONLY, IO_KEYBOARD_ONLY, false),
+        Method::JustWorks
+    );
+    assert_eq!(
+        method(IO_DISPLAY_ONLY, IO_KEYBOARD_DISPLAY, true),
+        Method::PasskeyShown
+    );
+    assert_eq!(tk(Some(123456))[..4], 123456u32.to_le_bytes());
+    let mut k = Keys::default();
+    assert!(!k.complete(KEY_ENC | KEY_ID));
+    let mut enc = [0u8; 17];
+    enc[0] = ENCRYPTION_INFORMATION;
+    enc[1] = 7;
+    assert!(k.take(&enc));
+    assert!(!k.complete(KEY_ENC), "LTK without its EDIV/Rand");
+    assert!(k.take(&[MASTER_IDENTIFICATION, 0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8]));
+    assert!(k.complete(KEY_ENC));
+    assert_eq!((k.ediv, k.rand), (0x1234, [1, 2, 3, 4, 5, 6, 7, 8]));
+    assert!(!k.complete(KEY_ENC | KEY_ID));
+    let mut irk = [9u8; 17];
+    irk[0] = IDENTITY_INFORMATION;
+    assert!(k.take(&irk));
+    assert!(k.take(&[IDENTITY_ADDRESS_INFORMATION, 1, 1, 2, 3, 4, 5, 0xc6]));
+    assert!(k.complete(KEY_ENC | KEY_ID));
+    assert_eq!(k.identity, Some((1, [1, 2, 3, 4, 5, 0xc6])));
+    assert!(!k.take(&[ENCRYPTION_INFORMATION, 1]), "short PDU");
+    assert_eq!(
+        pairing_request(IO_DISPLAY_ONLY, true),
+        [1, 0, 0, 5, 16, 0, 3]
+    );
+}
+
+#[test]
+fn l2cap_reassembly_and_frames() {
+    let mut out = [0u8; 64];
+    let n = l2cap::h4_frame(0x40, l2cap::CID_ATT, &[0x0a, 0x10, 0x00], &mut out).unwrap();
+    assert_eq!(&out[..n], &[2, 0x40, 0x00, 7, 0, 3, 0, 4, 0, 0x0a, 0x10, 0]);
+    let mut r = l2cap::Reassembler::new();
+    // A frame of 5 payload bytes in two fragments (start flushable, then continuation).
+    let a1 = l2cap::Acl::parse(&[0x40, 0x20, 5, 0, 5, 0, 4, 0, 0x1b]).unwrap();
+    assert_eq!((a1.handle, a1.pb), (0x40, l2cap::PB_FIRST_FLUSHABLE));
+    assert!(r.push(&a1).is_none());
+    let a2 = l2cap::Acl::parse(&[0x40, 0x10, 4, 0, 0x12, 0, 1, 2]).unwrap();
+    let (cid, p) = r.push(&a2).unwrap();
+    assert_eq!((cid, p), (4, &[0x1b, 0x12, 0, 1, 2][..]));
+    // A continuation without a start is dropped; a length mismatch rejected at parse.
+    assert!(r.push(&a2).is_none());
+    assert_eq!(r.dropped, 1);
+    assert!(l2cap::Acl::parse(&[0x40, 0x20, 9, 0, 1]).is_none());
+    // Connection parameters.
+    let req = [0x12, 7, 8, 0, 6, 0, 12, 0, 30, 0, 200, 1];
+    let (id, p) = l2cap::conn_param_request(&req).unwrap();
+    assert_eq!((id, p), (7, [6, 12, 30, 456]));
+    assert!(l2cap::conn_params_valid(p));
+    assert!(
+        !l2cap::conn_params_valid([6, 12, 30, 20]),
+        "timeout below the interval"
+    );
+    assert!(!l2cap::conn_params_valid([12, 6, 0, 100]));
+}
+
+#[test]
+fn att_answers_and_entries() {
+    let mtu = att::answer_request(&[att::EXCHANGE_MTU_REQ, 0x00, 0x02]).unwrap();
+    assert_eq!(mtu.bytes(), &[att::EXCHANGE_MTU_RSP, 23, 0]);
+    let nf =
+        att::answer_request(&[att::READ_BY_GROUP_TYPE_REQ, 1, 0, 0xff, 0xff, 0, 0x28]).unwrap();
+    assert_eq!(nf.bytes(), &[1, 0x10, 1, 0, att::ERR_ATTRIBUTE_NOT_FOUND]);
+    assert!(att::answer_request(&[att::HANDLE_VALUE_NTF, 3, 0, 1]).is_none());
+    assert!(att::answer_request(&[att::WRITE_CMD, 3, 0, 1]).is_none());
+    assert_eq!(
+        att::answer_request(&[att::HANDLE_VALUE_IND, 3, 0])
+            .unwrap()
+            .bytes(),
+        &[att::HANDLE_VALUE_CFM]
+    );
+    assert_eq!(
+        att::notification(&[0x1b, 0x2a, 0, 9, 8]),
+        Some((0x2a, &[9, 8][..]))
+    );
+    let rsp = [
+        att::READ_BY_TYPE_RSP,
+        7,
+        1,
+        0,
+        2,
+        3,
+        0,
+        0x4b,
+        0x2a,
+        4,
+        0,
+        0x1a,
+    ];
+    assert_eq!(
+        att::entries(&rsp).count(),
+        1,
+        "the trailing partial entry is ignored"
+    );
+    assert_eq!(
+        att::entries(&[att::FIND_INFORMATION_RSP, 9, 1, 2]).count(),
+        0
+    );
+    assert_eq!(att::entries(&[att::READ_BY_TYPE_RSP, 0, 1, 2]).count(), 0);
+    assert_eq!(att::entries(&[]).count(), 0);
+}
+
+/// A scripted keyboard: GAP service 1..5, HID service 0x10..0x1f with a report map (30
+/// bytes: two reads), one input report (id 1, notify, CCCD 0x16, reference 0x17) and one
+/// output report (id 1, LEDs: not subscribed).
+fn keyboard(req: &[u8]) -> alloc::vec::Vec<u8> {
+    use alloc::vec;
+    let h = |i: usize| u16::from_le_bytes([req[i], req[i + 1]]);
+    match req[0] {
+        att::READ_BY_GROUP_TYPE_REQ if h(1) == 1 => vec![
+            0x11, 6, 1, 0, 5, 0, 0x00, 0x18, 0x10, 0, 0x1f, 0, 0x12, 0x18,
+        ],
+        att::READ_BY_GROUP_TYPE_REQ => vec![1, 0x10, 0x20, 0, att::ERR_ATTRIBUTE_NOT_FOUND],
+        att::READ_BY_TYPE_REQ if h(1) == 0x10 => vec![
+            0x09, 7, //
+            0x11, 0, 0x02, 0x12, 0, 0x4b, 0x2a, // report map, read
+            0x13, 0, 0x1a, 0x14, 0, 0x4d, 0x2a, // input report: read, notify, write
+        ],
+        att::READ_BY_TYPE_REQ if h(1) == 0x14 => {
+            vec![0x09, 7, 0x18, 0, 0x0e, 0x19, 0, 0x4d, 0x2a]
+        }
+        att::READ_BY_TYPE_REQ => vec![1, 8, 0x19, 0, att::ERR_ATTRIBUTE_NOT_FOUND],
+        att::FIND_INFORMATION_REQ if h(1) == 0x10 => vec![
+            0x05, 1, 0x14, 0, 0x4d, 0x2a, 0x16, 0, 0x02, 0x29, 0x17, 0, 0x08, 0x29, 0x19, 0, 0x4d,
+            0x2a, 0x1a, 0, 0x08, 0x29,
+        ],
+        att::FIND_INFORMATION_REQ => vec![1, 4, 0x1b, 0, att::ERR_ATTRIBUTE_NOT_FOUND],
+        att::READ_REQ if h(1) == 0x12 => {
+            let mut v = vec![0x0b];
+            v.extend((0..22).map(|i| i as u8));
+            v
+        }
+        att::READ_BLOB_REQ if h(1) == 0x12 && h(3) == 22 => {
+            let mut v = vec![0x0d];
+            v.extend(22..30u8);
+            v
+        }
+        att::READ_REQ if h(1) == 0x17 => vec![0x0b, 1, 1],
+        att::READ_REQ if h(1) == 0x1a => vec![0x0b, 1, 2],
+        att::WRITE_REQ if h(1) == 0x16 && req[3..] == [1, 0] => vec![0x13],
+        _ => panic!("unexpected request {:02x?}", req),
+    }
+}
+
+#[test]
+fn hogp_discovery_against_a_scripted_keyboard() {
+    let (mut d, mut req) = Discovery::start();
+    for _ in 0..32 {
+        match d.on_response(&keyboard(req.bytes())) {
+            Next::Send(r) => req = r,
+            Next::Done(s) => {
+                assert_eq!(s.len(), 1);
+                assert_eq!(s[0].report_map, (0..30).collect::<alloc::vec::Vec<u8>>());
+                assert_eq!(s[0].inputs, [(0x14, 1)]);
+                return;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("discovery did not finish");
+}
+
+#[test]
+fn hogp_discovery_asks_for_security_and_reports_no_hid() {
+    let (mut d, _) = Discovery::start();
+    assert_eq!(
+        d.on_response(&[1, 0x10, 1, 0, att::ERR_INSUFFICIENT_ENCRYPTION]),
+        Next::NeedSecurity
+    );
+    let (mut d, _) = Discovery::start();
+    let r = d.on_response(&[0x11, 6, 1, 0, 0xff, 0xff, 0x00, 0x18]);
+    assert!(matches!(r, Next::Fail(_)));
+}
+
+#[test]
+fn hogp_hostile_responses_never_panic() {
+    let mut seed = 0xdead_beefu32;
+    for _ in 0..20000 {
+        let (mut d, _) = Discovery::start();
+        for _ in 0..8 {
+            let mut p = [0u8; 23];
+            for b in p.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *b = seed as u8;
+            }
+            // Mostly plausible opcodes.
+            p[0] = [0x01, 0x05, 0x09, 0x0b, 0x0d, 0x11, 0x13][(seed % 7) as usize];
+            let len = 1 + (seed >> 8) as usize % 22;
+            if !matches!(d.on_response(&p[..len]), Next::Send(_)) {
+                break;
+            }
+        }
+    }
+}

@@ -11,12 +11,14 @@
 //! The Network page (`network`) is the exception to "no Apply button": it talks to the kernel,
 //! not the compositor, and a half-typed address must not be applied (see its module docs).
 //! The Remote Login page (`remote`) manages the SSH server through init (see its module docs).
+//! The Bluetooth page (`bluetooth`) scans, pairs and forgets devices through the kernel.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod bluetooth;
 mod clock;
 mod network;
 mod pages;
@@ -38,10 +40,11 @@ use pages::Ids;
 vibe_rt::entry!(main);
 
 /// Sidebar sections, in order.
-pub const SECTIONS: [(&str, Icon); 8] = [
+pub const SECTIONS: [(&str, Icon); 9] = [
     ("Appearance", Icon::Sun),
     ("Display", Icon::Grid),
     ("Network", Icon::Network),
+    ("Bluetooth", Icon::Bluetooth),
     ("Remote Login", Icon::Terminal),
     ("Keyboard", Icon::Edit),
     ("Date & time", Icon::Clock),
@@ -49,9 +52,10 @@ pub const SECTIONS: [(&str, Icon); 8] = [
     ("About", Icon::Info),
 ];
 const NETWORK: usize = 2;
-const REMOTE: usize = 3;
-const DATE_TIME: usize = 5;
-const STORAGE: usize = 6;
+const BLUETOOTH: usize = 3;
+const REMOTE: usize = 4;
+const DATE_TIME: usize = 6;
+const STORAGE: usize = 7;
 
 #[derive(Clone)]
 pub enum Msg {
@@ -72,6 +76,7 @@ pub enum Msg {
     Scale(usize),
     Net(network::NetMsg),
     Remote(remote::RemoteMsg),
+    Bt(bluetooth::BtMsg),
     Dialog(DialogMsg),
     AboutLogo(CanvasEvent),
 }
@@ -100,6 +105,7 @@ struct SettingsApp {
     pending_res: Option<Resolution>,
     net: network::NetPage,
     remote: remote::RemotePage,
+    bt: bluetooth::BtPage,
     dialogs: Dialogs<Msg>,
 }
 
@@ -117,6 +123,7 @@ impl SettingsApp {
         let mut ids = pages::build(ui, &settings);
         let net = network::NetPage::new(core::mem::take(&mut ids.net), cx);
         let remote = remote::RemotePage::new(core::mem::take(&mut ids.remote), cx);
+        let bt = bluetooth::BtPage::new(core::mem::take(&mut ids.bt), cx, net.admin());
         cx.watch_settings(|s| Msg::Settings(s.clone()));
         cx.on_visibility(Msg::Visible);
         let mut a = SettingsApp {
@@ -135,10 +142,12 @@ impl SettingsApp {
             pending_res: None,
             net,
             remote,
+            bt,
             dialogs: Dialogs::new(),
         };
         a.net.init(ui);
         a.remote.init(ui);
+        a.bt.init(ui);
         // `settings --page N` opens a section directly (tests, shortcuts).
         let mut args = vibe_rt::process::args().skip(1);
         while let Some(a0) = args.next() {
@@ -170,6 +179,8 @@ impl SettingsApp {
     fn update_ticking(&mut self, ui: &mut Ui<Msg>) {
         self.net
             .set_shown(ui, self.section == NETWORK && self.cx.visible());
+        self.bt
+            .set_shown(ui, self.section == BLUETOOTH && self.cx.visible());
         let want = self.section == DATE_TIME && self.cx.visible();
         if want && !self.ticking {
             self.ticking = true;
@@ -546,6 +557,7 @@ impl App for SettingsApp {
                 }
             }
             Msg::Remote(m) => self.remote.update(ui, &mut self.dialogs, m),
+            Msg::Bt(m) => self.bt.update(ui, &mut self.dialogs, m),
             Msg::Dialog(m) => self.dialogs.update(ui, m),
             Msg::OpenAbout => match Command::new("/bin/about").spawn() {
                 Ok(_) => {}

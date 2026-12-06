@@ -46,6 +46,7 @@ pub struct Ids {
     pub display_error: WidgetId,
     pub net: crate::network::NetIds,
     pub remote: crate::remote::RemoteIds,
+    pub bt: crate::bluetooth::BtIds,
 }
 
 /// The UI scales offered, as on the segmented control.
@@ -138,6 +139,8 @@ pub fn build(ui: &mut Ui<Msg>, s: &Settings) -> Ids {
                     let p = display(b, &mut ids, s);
                     ids.pages.push(p);
                     let p = crate::network::build(b, &mut ids.net);
+                    ids.pages.push(p);
+                    let p = crate::bluetooth::build(b, &mut ids.bt);
                     ids.pages.push(p);
                     let p = crate::remote::build(b, &mut ids.remote);
                     ids.pages.push(p);

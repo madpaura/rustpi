@@ -467,6 +467,22 @@ pub mod sys {
     /// `OP_JOIN`/`OP_LEAVE`/`OP_FORGET` need a resource with `MANAGE` or `NET_ADMIN`. Without a radio:
     /// `NET_DOWN` (status: `STATE_ABSENT`).
     pub const WIFI: u64 = 155;
+    /// `bt(resource_h, op, arg, len) -> n`: Bluetooth (the Raspberry Pi's BCM43430A1, with
+    /// `bt=on`), operations `bt::OP_*`:
+    /// - `OP_STATUS`: `arg` receives a `BtStatus`. No rights needed.
+    /// - `OP_LIST`: `arg` receives up to `len` `BtDevice`s (paired devices first, then those
+    ///   seen by the last scan); returns how many. No rights needed.
+    /// - `OP_SCAN`: `arg` 1 starts a 30 s scan for devices (results through `OP_LIST`), 0 stops.
+    /// - `OP_PAIR`: `arg` points to a `BtAddr`: connects, pairs (bonding: the keys are kept in
+    ///   the kernel's part of the secret store, `/data`) and, for a HID device, starts using it
+    ///   as a keyboard/mouse. Returns at once: progress (and the passkey to type on a keyboard)
+    ///   through `OP_STATUS`.
+    /// - `OP_FORGET`: `arg` points to a `BtAddr`: disconnects and deletes the pairing.
+    ///
+    /// `OP_SCAN`/`OP_PAIR`/`OP_FORGET` need a resource with `MANAGE` or `NET_ADMIN`. Without
+    /// Bluetooth: `NET_DOWN` (status: `STATE_ABSENT`). Errors: `INVALID`, `ACCESS`, `BUSY` (a
+    /// pairing in progress), `LIMIT` (too many paired devices).
+    pub const BT: u64 = 156;
     /// First and last numbers of the network range (`NOSYS` for unassigned ones).
     pub const NET_FIRST: u64 = 140;
     pub const NET_LAST: u64 = 159;
@@ -1208,6 +1224,117 @@ pub struct NetSocket {
 }
 
 /// `WIFI` operations, states and values.
+pub mod bt {
+    pub const OP_STATUS: u32 = 1;
+    pub const OP_LIST: u32 = 2;
+    pub const OP_SCAN: u32 = 3;
+    pub const OP_PAIR: u32 = 4;
+    pub const OP_FORGET: u32 = 5;
+
+    /// No Bluetooth (not booted with `bt=on`, or the chip did not answer).
+    pub const STATE_ABSENT: u32 = 0;
+    pub const STATE_READY: u32 = 1;
+    /// `BtStatus::flags`.
+    pub const STATUS_SCANNING: u32 = 1 << 0;
+
+    /// `BtStatus::pair_phase`: the last pairing asked for.
+    pub const PAIR_IDLE: u8 = 0;
+    pub const PAIR_CONNECTING: u8 = 1;
+    pub const PAIR_PAIRING: u8 = 2;
+    /// Type `BtStatus::passkey` on the device's keyboard, then Enter.
+    pub const PAIR_PASSKEY: u8 = 3;
+    /// Paired; reading what the device is.
+    pub const PAIR_DISCOVERING: u8 = 4;
+    pub const PAIR_DONE: u8 = 5;
+    /// Failed: `BtStatus::reason`.
+    pub const PAIR_FAILED: u8 = 6;
+
+    /// `BtStatus::reason` when `PAIR_FAILED`.
+    pub const REASON_NONE: u32 = 0;
+    pub const REASON_TIMEOUT: u32 = 1;
+    /// The device refused or the passkey was wrong.
+    pub const REASON_REFUSED: u32 = 2;
+    /// Connected and paired, but not a keyboard, mouse or other HID device.
+    pub const REASON_NOT_HID: u32 = 3;
+    pub const REASON_DISCONNECTED: u32 = 4;
+    pub const REASON_ERROR: u32 = 5;
+
+    /// `BtDevice::flags`.
+    pub const DEVICE_PAIRED: u8 = 1 << 0;
+    pub const DEVICE_CONNECTED: u8 = 1 << 1;
+    /// Connected and delivering input.
+    pub const DEVICE_INPUT: u8 = 1 << 2;
+
+    /// `BtDevice::kind`.
+    pub const KIND_UNKNOWN: u8 = 0;
+    pub const KIND_KEYBOARD: u8 = 1;
+    pub const KIND_MOUSE: u8 = 2;
+    pub const KIND_INPUT: u8 = 3;
+    pub const KIND_PHONE: u8 = 4;
+    pub const KIND_COMPUTER: u8 = 5;
+    pub const KIND_AUDIO: u8 = 6;
+    pub const KIND_OTHER: u8 = 7;
+
+    pub const NAME_MAX: usize = 32;
+    /// Paired devices kept.
+    pub const MAX_PAIRED: usize = 8;
+}
+
+/// A device address and its type (0 public, 1 random), 8 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BtAddr {
+    /// Least significant byte first, as on the air (shown reversed: `AA:BB:..`).
+    pub addr: [u8; 6],
+    pub addr_type: u8,
+    pub _pad: u8,
+}
+
+/// One device of `bt::OP_LIST` (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BtDevice {
+    pub addr: BtAddr,
+    /// `bt::DEVICE_*`.
+    pub flags: u8,
+    /// `bt::KIND_*`.
+    pub kind: u8,
+    /// Signal when last seen, dBm (0: unknown).
+    pub rssi: i8,
+    pub name_len: u8,
+    pub _pad: [u8; 4],
+    pub name: [u8; bt::NAME_MAX],
+}
+
+/// `bt::OP_STATUS` answer (40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BtStatus {
+    /// `bt::STATE_*`.
+    pub state: u32,
+    /// `bt::STATUS_*`.
+    pub flags: u32,
+    /// This controller's address.
+    pub addr: BtAddr,
+    /// The device of the last pairing asked for.
+    pub pair_addr: BtAddr,
+    /// `bt::PAIR_*`.
+    pub pair_phase: u8,
+    pub _pad: [u8; 3],
+    /// `bt::REASON_*` when `PAIR_FAILED`.
+    pub reason: u32,
+    /// `PAIR_PASSKEY`: the six digits to type on the device.
+    pub passkey: u32,
+    /// Devices connected now.
+    pub connected: u32,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<BtAddr>() == 8
+        && core::mem::size_of::<BtDevice>() == 48
+        && core::mem::size_of::<BtStatus>() == 40
+);
+
 pub mod wifi {
     pub const OP_SCAN: u32 = 1;
     pub const OP_JOIN: u32 = 2;

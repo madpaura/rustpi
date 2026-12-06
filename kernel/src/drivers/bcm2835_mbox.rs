@@ -271,6 +271,17 @@ fn find_any(msg: &[u32], tag: u32) -> Option<&[u32]> {
     None
 }
 
+/// The board's serial number (tag 0x10004).
+pub fn board_serial() -> Option<u64> {
+    const TAG_GET_BOARD_SERIAL: u32 = 0x0001_0004;
+    let mut msg = [0u32; 16];
+    let n = build(&mut msg, &[(TAG_GET_BOARD_SERIAL, &[0, 0])]).ok()?;
+    let msg = &mut msg[..n];
+    property(msg).ok()?;
+    let v = find(msg, TAG_GET_BOARD_SERIAL)?;
+    Some(*v.first()? as u64 | (*v.get(1)? as u64) << 32)
+}
+
 /// Sets line `pin` of the firmware's GPIO expander (Pi 3: 0 = BT_ON, 1 = WL_ON; numbered from 128
 /// in the firmware's interface). Thread context.
 pub fn set_expander_gpio(pin: u32, high: bool) -> Result<(), MboxError> {

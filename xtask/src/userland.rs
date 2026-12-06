@@ -238,6 +238,10 @@ pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// image: the firmware, its regulatory data (CLM) and the Pi 3 Model B's radio calibration
 /// (NVRAM). Binary-only and redistributable; never committed or downloaded (`.zst` files are
 /// decompressed with the host's `zstd`). Missing files: a warning, and no WiFi.
+///
+/// Also the Bluetooth half's patch, `BCM43430A1.hcd` (Debian/Ubuntu `bluez-firmware`, or the
+/// file from Raspberry Pi OS): optional, the chip runs its ROM firmware without it, but that
+/// one shares the antenna badly with WiFi (LE links fail with 0x3e while WiFi is up).
 fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
     let base = std::env::var_os("VIBEOS_WIFI_FIRMWARE")
         .map(PathBuf::from)
@@ -249,6 +253,7 @@ fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
             "brcmfmac43430-sdio.raspberrypi,3-model-b.txt",
             "brcmfmac43430-sdio.txt",
         ),
+        ("BCM43430A1.hcd", "BCM43430A1.hcd"),
     ];
     let mut got = Vec::new();
     for (src, dst) in wanted {
@@ -274,6 +279,12 @@ fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
                 got.push(format!("{dst} {} KiB", d.len().div_ceil(1024)));
                 files.push((format!("lib/firmware/brcm/{dst}"), d));
             }
+            _ if src.ends_with(".hcd") => eprintln!(
+                "xtask: warning: no {} under {} (Bluetooth runs its ROM firmware, which loses \
+                 LE links while WiFi is up: install bluez-firmware)",
+                src,
+                base.display()
+            ),
             _ => eprintln!(
                 "xtask: warning: no {} under {} (WiFi will not work)",
                 src,

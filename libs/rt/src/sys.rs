@@ -675,6 +675,18 @@ pub fn net_watch() -> Result<u32> {
 }
 
 /// `WIFI` (see `vibe_abi::sys::WIFI`).
+pub fn bt(resource: u32, op: u32, arg: u64, len: usize) -> Result<u64> {
+    ret(raw(
+        sys::BT,
+        resource as u64,
+        op as u64,
+        arg,
+        len as u64,
+        0,
+        0,
+    ))
+}
+
 pub fn wifi(resource: u32, op: u32, buf: *mut u8, len: usize) -> Result<u64> {
     ret(raw(
         sys::WIFI,

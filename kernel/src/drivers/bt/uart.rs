@@ -187,6 +187,11 @@ impl Uart {
         now < deadline && self.rx_ready.wait_timeout(deadline - now)
     }
 
+    /// Wakes a waiter in [`Uart::wait_rx`] without data (a request for the host thread).
+    pub fn kick(&self) {
+        self.rx_ready.set();
+    }
+
     /// Drops everything received so far.
     pub fn discard(&self) {
         self.st.lock().rx.clear();
@@ -201,7 +206,11 @@ impl Uart {
             self.regs.read32(IBRD),
             self.regs.read32(FBRD),
             self.regs.read32(FR),
-            if self.regs.read32(FR) & 1 != 0 { "asserted" } else { "off" },
+            if self.regs.read32(FR) & 1 != 0 {
+                "asserted"
+            } else {
+                "off"
+            },
             self.regs.read32(CR),
             st.received,
             st.errors,

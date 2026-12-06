@@ -369,6 +369,14 @@ impl NetPage {
         }
     }
 
+    /// A duplicate of the launcher's resource reduced to what network administration needs
+    /// (the Bluetooth page's scan, pair and forget take the same right).
+    pub fn admin(&self) -> Option<Handle> {
+        self.resource
+            .as_ref()
+            .and_then(|r| r.duplicate(vibe_rt::wifi::ADMIN_RIGHTS).ok())
+    }
+
     fn may_configure(&self) -> bool {
         self.resource.is_some()
             && self

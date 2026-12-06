@@ -5,15 +5,24 @@
 //! advertising reports, classic inquiry results, and the advertising/EIR data inside them),
 //! device addresses ([`BdAddr`]) and Broadcom's `.hcd` firmware patch files ([`hcd`]).
 //!
-//! Everything here is total: hostile or truncated input gives `Err`/`None`/ignored, never a panic,
-//! and nothing allocates, so it is safe to call from interrupt context.
+//! On a connection: L2CAP framing ([`l2cap`]), the attribute protocol ([`att`]), HID over GATT
+//! discovery ([`gatt`]) and legacy pairing ([`smp`]).
+//!
+//! Everything here is total: hostile or truncated input gives `Err`/`None`/ignored, never a panic.
+//! Only [`gatt`] allocates (what it discovers); the rest is safe in interrupt context.
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod att;
 pub mod cmd;
 pub mod event;
+pub mod gatt;
 pub mod h4;
 pub mod hcd;
+pub mod l2cap;
+pub mod smp;
 
 use core::fmt;
 

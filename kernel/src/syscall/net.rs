@@ -43,6 +43,12 @@ unsafe impl Pod for vibe_abi::WifiNetwork {}
 unsafe impl Pod for vibe_abi::WifiJoin {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::WifiStatus {}
+// SAFETY: as above.
+unsafe impl Pod for vibe_abi::BtAddr {}
+// SAFETY: as above.
+unsafe impl Pod for vibe_abi::BtDevice {}
+// SAFETY: as above.
+unsafe impl Pod for vibe_abi::BtStatus {}
 
 const SOCKET_RIGHTS: u32 = rights::BASIC | rights::READ | rights::WRITE;
 /// Bytes moved per stack call by send/recv (the TCP buffer size: more cannot fit anyway).
@@ -66,6 +72,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::NET_SOCKETS => net_sockets(a[0], a[1]),
         sys::NET_WATCH => net_watch(),
         sys::WIFI => wifi(a[0], a[1], a[2], a[3]),
+        sys::BT => bluetooth(a[0], a[1], a[2], a[3]),
         _ => Err(Error::NOSYS),
     }
 }
@@ -670,6 +677,55 @@ fn wifi(res: u64, op: u64, buf: u64, len: u64) -> SysResult {
             require_net_admin(hv(res)?)?;
             dev.ok_or(Error::NET_DOWN)?.leave();
             Ok(0)
+        }
+        _ => Err(Error::INVALID),
+    }
+}
+
+/// `BT`: Bluetooth's operations (`vibe_abi::sys::BT`).
+fn bluetooth(res: u64, op: u64, arg: u64, len: u64) -> SysResult {
+    use crate::drivers::bt::{self, Request};
+    use vibe_abi::{BtAddr, BtDevice, BtStatus, bt as b};
+    let op = u32::try_from(op).map_err(|_| Error::INVALID)?;
+    let addr = || -> KResult<BtAddr> {
+        let a: BtAddr = read_user(arg as usize)?;
+        if a.addr_type > 1 {
+            return Err(Error::INVALID);
+        }
+        Ok(a)
+    };
+    match op {
+        b::OP_STATUS => {
+            if (len as usize) < core::mem::size_of::<BtStatus>() {
+                return Err(Error::INVALID);
+            }
+            write_user(arg as usize, &bt::status())?;
+            Ok(0)
+        }
+        b::OP_LIST => {
+            let cap = len as usize;
+            check_range(
+                arg as usize,
+                cap.saturating_mul(core::mem::size_of::<BtDevice>()),
+            )?;
+            let v = bt::devices();
+            let n = v.len().min(cap);
+            for (i, d) in v.iter().take(n).enumerate() {
+                write_user(arg as usize + i * core::mem::size_of::<BtDevice>(), d)?;
+            }
+            Ok(n as u64)
+        }
+        b::OP_SCAN => {
+            require_net_admin(hv(res)?)?;
+            bt::submit(Request::Scan(arg != 0)).map(|_| 0)
+        }
+        b::OP_PAIR => {
+            require_net_admin(hv(res)?)?;
+            bt::submit(Request::Pair(addr()?)).map(|_| 0)
+        }
+        b::OP_FORGET => {
+            require_net_admin(hv(res)?)?;
+            bt::submit(Request::Forget(addr()?)).map(|_| 0)
         }
         _ => Err(Error::INVALID),
     }

@@ -25,6 +25,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "calc"
 version = "0.1.0"
 dependencies = [
@@ -413,6 +420,9 @@ dependencies = [
 [[package]]
 name = "vibe-bt"
 version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+]
 
 [[package]]
 name = "vibe-crypto"

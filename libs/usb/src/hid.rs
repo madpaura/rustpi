@@ -445,6 +445,12 @@ impl ReportDescriptor {
     }
 
     /// Device kind from the first top-level application collection.
+    /// Whether reports start with a report id byte (BLE HID reports arrive without it: the
+    /// host puts it back from the report's reference).
+    pub fn uses_ids(&self) -> bool {
+        self.uses_ids
+    }
+
     pub fn role(&self) -> Role {
         match self.top {
             Some((0x01, 0x06 | 0x07)) => Role::Keyboard,

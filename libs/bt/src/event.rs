@@ -90,10 +90,18 @@ pub fn status_name(st: u8) -> &'static str {
         0x03 => "hardware failure",
         0x04 => "page timeout",
         0x05 => "authentication failure",
+        0x06 => "key missing",
+        0x08 => "connection timeout (out of range or asleep)",
         0x0c => "command disallowed",
         0x11 => "unsupported",
         0x12 => "invalid parameters",
+        0x13 => "ended by the device",
+        0x15 => "ended by the device (powering off)",
+        0x16 => "ended by this side",
         0x1f => "unspecified error",
+        0x22 => "link-layer response timeout",
+        0x3b => "unacceptable connection parameters",
+        0x3e => "connection failed to be established",
         _ => "error",
     }
 }
