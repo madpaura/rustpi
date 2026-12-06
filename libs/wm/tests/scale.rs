@@ -263,6 +263,24 @@ fn resolution_round_trip_with_the_host() {
     );
 }
 
+#[test]
+fn a_smaller_screen_keeps_windows_whole() {
+    let mut r = Raw::new();
+    let c = r.client();
+    // Nearly the whole 1280x800 screen.
+    r.window(c, 1, 1200, 680);
+    r.wait(300);
+    let before = r.info(c, 1).frame;
+    assert!(before.w > 1024, "{:?}", before);
+    r.eng.resolution_changed(Size::new(1024, 768));
+    r.fb = vibe_gfx::Surface::new(1024, 768);
+    r.wait(300);
+    let work = r.eng.work_area();
+    let w = r.info(c, 1);
+    assert!(work.contains_rect(&w.frame), "window {:?} inside {:?}", w.frame, work);
+    assert!(w.frame.w <= 1024 && w.frame.w >= 1000, "{:?}", w.frame);
+}
+
 /// A scripted session at each scale with real toolkit apps, every frame checked against a
 /// full repaint; then live scale and resolution changes with the launcher open.
 #[test]

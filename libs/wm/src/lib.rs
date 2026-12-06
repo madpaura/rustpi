@@ -236,6 +236,8 @@ pub struct Config {
     pub boot_screen: Option<Size>,
     /// The display cannot change mode (firmware framebuffer): only `screen` is offered.
     pub fixed_resolution: bool,
+    /// The modes the display lists (empty: any of [`vibe_proto::MODES`]).
+    pub modes: Vec<vibe_proto::Resolution>,
     /// Minimum time between frames (ms); 16 ≈ 60 Hz.
     pub frame_interval_ms: u32,
     /// Show the clock (wakes the engine once a minute).
@@ -268,6 +270,7 @@ impl Default for Config {
             scale: 100,
             boot_screen: None,
             fixed_resolution: false,
+            modes: Vec::new(),
             frame_interval_ms: 16,
             clock: true,
             tz_minutes: 0,

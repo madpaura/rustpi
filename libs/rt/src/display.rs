@@ -134,6 +134,15 @@ impl Display {
         sys::display_track_cursor(self.0.raw(), on)
     }
 
+    /// The modes the display can switch to; empty: no list (any size within the limits, or a
+    /// fixed mode).
+    pub fn modes(&self) -> Result<alloc::vec::Vec<vibe_abi::DisplayMode>> {
+        let mut v = alloc::vec![vibe_abi::DisplayMode::default(); vibe_abi::display::MODES_MAX];
+        let n = sys::display_modes(self.0.raw(), &mut v)? as usize;
+        v.truncate(n);
+        Ok(v)
+    }
+
     /// Switches mode (needs `MANAGE`); map the framebuffer again afterwards.
     pub fn set_mode(&self, width: u32, height: u32) -> Result<()> {
         sys::display_set_mode(self.0.raw(), width, height).map(|_| ())

@@ -77,6 +77,7 @@ pub fn name(nr: u64) -> &'static str {
         sys::DISPLAY_HIDE_CURSOR => "display_hide_cursor",
         sys::DISPLAY_TRACK_CURSOR => "display_track_cursor",
         sys::DISPLAY_SET_MODE => "display_set_mode",
+        sys::DISPLAY_MODES => "display_modes",
         sys::INPUT_READ => "input_read",
         sys::INPUT_DEVICES => "input_devices",
         sys::INPUT_INFO => "input_info",

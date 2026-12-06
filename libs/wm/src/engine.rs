@@ -87,6 +87,8 @@ pub struct Engine {
     pub(crate) boot_screen: Size,
     /// [`Config::fixed_resolution`].
     pub(crate) fixed_resolution: bool,
+    /// [`Config::modes`].
+    pub(crate) modes: Vec<vibe_proto::Resolution>,
 
     /// Windows, bottom to top.
     pub(crate) wins: Vec<Window>,
@@ -223,6 +225,7 @@ impl Engine {
             cursor_base: cfg.cursor_size,
             boot_screen: cfg.boot_screen.unwrap_or(screen),
             fixed_resolution: cfg.fixed_resolution,
+            modes: cfg.modes.clone(),
             wins: Vec::new(),
             next_win: 1,
             next_seq: 0,
@@ -413,7 +416,7 @@ impl Engine {
                 self.wins[i].geo = None;
                 self.wins[i].title_dirty = true;
             } else {
-                let f = self.constrain(self.wins[i].frame);
+                let f = self.fit_frame(i);
                 self.wins[i].frame = f;
             }
             self.configure(i, false);
@@ -539,6 +542,7 @@ impl Engine {
             resolution: res_of(self.screen),
             boot_resolution: res_of(self.boot_screen),
             fixed_resolution: self.fixed_resolution,
+            modes: self.modes.clone(),
         }
     }
 
@@ -585,7 +589,7 @@ impl Engine {
             }
             Setting::Resolution { w, h } => {
                 let r = vibe_proto::Resolution::new(*w, *h);
-                if !vibe_proto::resolution_allowed(r, res_of(self.screen), res_of(self.boot_screen)) {
+                if !vibe_proto::display_resolution_allowed(r, res_of(self.screen), res_of(self.boot_screen), &self.modes) {
                     return false;
                 }
                 if self.fixed_resolution && r != res_of(self.screen) {

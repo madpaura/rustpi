@@ -9,7 +9,7 @@ use vibe_proto::{Event, WindowKind, WindowStates};
 use crate::engine::{Engine, Grab};
 use crate::look::{ease_out, lerp_rect, progress, scale_rect};
 use crate::shell::L_ANIM_MS;
-use crate::window::{decor_for, frame_for, Anim, AnimKind, GeoAnim, Mode, Window};
+use crate::window::{content_of, decor_for, frame_for, Anim, AnimKind, GeoAnim, Mode, Window};
 use crate::ClientId;
 
 /// Animation lengths (ms).
@@ -115,6 +115,24 @@ impl Engine {
         let keep = self.look.px(KEEP_VISIBLE);
         let x = f.x.clamp(keep - f.w, self.screen.w - keep);
         let y = f.y.clamp(work.y, (work.bottom() - title).max(work.y));
+        Rect::new(x, y, f.w, f.h)
+    }
+
+    /// A normal window's frame on a new screen size: wholly inside the work area when it fits
+    /// (moved in as little as possible), else shrunk to it (within the window's size limits)
+    /// and put at its top left. A smaller screen never leaves a window cut off.
+    pub(crate) fn fit_frame(&self, i: usize) -> Rect {
+        let w = &self.wins[i];
+        let work = self.work_area();
+        let mut f = w.frame;
+        if w.resizable && (f.w > work.w || f.h > work.h) {
+            let d = decor_for(Mode::Normal, &self.look);
+            let c = content_of(Rect::new(0, 0, f.w.min(work.w), f.h.min(work.h)), d);
+            let s = frame_for(w.clamp_content(Size::new(c.w, c.h)), d);
+            f = Rect::new(f.x, f.y, s.w, s.h);
+        }
+        let x = if f.w <= work.w { f.x.clamp(work.x, work.x + work.w - f.w) } else { work.x };
+        let y = if f.h <= work.h { f.y.clamp(work.y, work.y + work.h - f.h) } else { work.y };
         Rect::new(x, y, f.w, f.h)
     }
 

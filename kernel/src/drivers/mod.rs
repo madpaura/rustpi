@@ -31,6 +31,7 @@ pub mod bcm2835_rng;
 pub mod bcm2835_wdt;
 pub mod block;
 pub mod display;
+pub mod edid;
 pub mod entropy;
 pub mod fw_cfg;
 #[cfg(feature = "selftest")]

@@ -37,6 +37,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         }
         sys::DISPLAY_TRACK_CURSOR => display_track_cursor(hv(a[0])?, a[1]),
         sys::DISPLAY_SET_MODE => display_set_mode(hv(a[0])?, a[1], a[2]),
+        sys::DISPLAY_MODES => display_modes(hv(a[0])?, a[1], a[2]),
         sys::INPUT_READ => input_read(hv(a[0])?, a[1], a[2]),
         sys::INPUT_DEVICES => input_devices(hv(a[0])?, a[1], a[2]),
         sys::INPUT_INFO => input_info(hv(a[0])?, a[1], a[2]),
@@ -133,6 +134,23 @@ fn display_set_mode(h: u32, w: u64, hgt: u64) -> SysResult {
     );
     d.set_mode(w, hgt)?;
     Ok(0)
+}
+
+fn display_modes(h: u32, out: u64, cap: u64) -> SysResult {
+    let d = display(h, rights::READ)?;
+    let cap = cap as usize;
+    if cap > dabi::MODES_MAX {
+        return Err(Error::INVALID);
+    }
+    let modes = d.modes();
+    let n = modes.len().min(dabi::MODES_MAX);
+    for (i, m) in modes.iter().take(n.min(cap)).enumerate() {
+        write_user(
+            out as usize + i * core::mem::size_of::<vibe_abi::DisplayMode>(),
+            m,
+        )?;
+    }
+    Ok(n as u64)
 }
 
 fn input_queue(h: u32) -> KResult<alloc::sync::Arc<InputQueueObj>> {

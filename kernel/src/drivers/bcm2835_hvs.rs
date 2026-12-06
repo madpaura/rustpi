@@ -1,8 +1,8 @@
 //! The Raspberry Pi 3's display hardware, driven directly: tear-free page flips and a hardware
 //! cursor on the HVS (Hardware Video Scaler, the VideoCore's display compositor).
 //!
-//! The firmware still sets the HDMI mode and allocates the framebuffer ([`super::bcm2835_fb`]),
-//! twice the screen's height: two buffers. It shows the top one with a one-plane display list on
+//! The firmware sets the HDMI mode and allocates the framebuffer ([`super::bcm2835_fb`]) with
+//! room for two screens: two buffers (the second from a page-aligned row). It shows the top one with a one-plane display list on
 //! one HVS channel (channel 1, HDMI, through PixelValve 2). This driver takes over that channel's
 //! list pointer:
 //!
@@ -18,6 +18,12 @@
 //!   (two images, so a new shape never shows half-written). A move writes a new list at once
 //!   (IRQ-safe, no wait); the HVS takes it at the next frame.
 //!
+//! * **Modes**: the [`edid`] table's standard 60 Hz modes that the monitor names and the HDMI
+//!   link's pixel clock allows (162 MHz on a Pi 3 by default: up to 1920x1080 / 1920x1200),
+//!   offered through `DISPLAY_MODES`. A switch asks the firmware for the timing (the tag
+//!   Linux's firmware-KMS driver uses), checks it on PixelValve 2, takes a new pair of buffers
+//!   and the firmware's new list, and is undone if any step fails. No EDID: a fixed mode.
+//!
 //! Display lists: three slots in HVS list memory far from the firmware's (which sits near word
 //! 0x664); each update fills a slot that is neither the one the HVS is using nor the one already
 //! asked for, then points the channel at it. The plane words are the firmware's own, copied
@@ -32,7 +38,10 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
-use super::display::{self, CURSOR_SIZE, DisplayDevice, DisplayError, Framebuffer, ModeInfo, Rect};
+use super::display::{
+    self, CURSOR_SIZE, DisplayDevice, DisplayError, Framebuffer, ModeInfo, PixelFormat, Rect,
+};
+use super::edid::{self, Timing};
 use super::observer::{Observer, ObserverSlot};
 use crate::arch::cpu;
 use crate::dtb;
@@ -77,6 +86,9 @@ const PLANE_WORDS: usize = 7;
 const PV_INTEN: usize = 0x24;
 const PV_INTSTAT: usize = 0x28;
 const PV_INT_VFP_START: u32 = 1 << 7;
+/// PixelValve active width and height (low 16 bits): what the firmware programmed.
+const PV_HORZB: usize = 0x10;
+const PV_VERTB: usize = 0x18;
 
 /// How long a present waits for the previous flip (several frames: a missed interrupt is
 /// noticed, not fatal).
@@ -90,6 +102,14 @@ static HVS: Once<&'static Hvs> = Once::new();
 
 /// What the screen shows and what is in flight. Under a spinlock taken in IRQ context too.
 struct State {
+    /// The HVS channel, the firmware's plane words (pointer and contexts replaced when used),
+    /// the buffers' bus addresses and the mode: they change with the mode.
+    chan: usize,
+    plane: [u32; PLANE_WORDS],
+    bus: [u32; 2],
+    mode: ModeInfo,
+    /// A mode switch is under way: lists are left alone (the firmware owns the channel).
+    switching: bool,
     /// The buffer the HVS uses now.
     front: usize,
     /// A flip asked for and not yet taken by the HVS: buffer and present sequence number.
@@ -101,6 +121,9 @@ struct State {
     cursor: Cursor,
     /// The firmware's list pointer was found replaced (logged once).
     lost: bool,
+    /// The firmware's own list is on the channel (start-up, a mode switch): the next list we
+    /// write replaces it, which is no surprise.
+    adopting: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -118,20 +141,20 @@ struct Cursor {
 pub struct Hvs {
     hvs: MmioRegion,
     pv: MmioRegion,
-    chan: usize,
-    /// The firmware's plane words (pointer and contexts replaced when used).
-    plane: [u32; PLANE_WORDS],
-    mode: ModeInfo,
-    shadow: Arc<Framebuffer>,
-    scanout: [Framebuffer; 2],
-    /// Bus addresses of the two buffers and the two cursor images.
-    bus: [u32; 2],
+    /// What clients draw into (cacheable RAM); replaced by a mode switch (the old one stays
+    /// valid while mapped).
+    shadow: SpinLock<Arc<Framebuffer>>,
+    /// The two scanout buffers (firmware memory, write-combining). Held by a present (one copy
+    /// and one flip at a time) and by a mode switch.
+    scanout: Mutex<[Framebuffer; 2]>,
+    /// The modes [`DisplayDevice::set_mode`] takes (what the monitor and the link support), and
+    /// the one on screen (`None`: the firmware's boot mode is not in the table).
+    modes: Vec<Timing>,
+    timing: SpinLock<Option<Timing>>,
     cursor_img: [PhysPages; 2],
     cursor_bus: [u32; 2],
     st: SpinLock<State>,
     flipped: WaitQueue,
-    /// Serialises presents (one copy and one flip at a time).
-    present_lock: Mutex<()>,
     submitted: AtomicU64,
     presented: AtomicU64,
     observer: ObserverSlot,
@@ -165,6 +188,55 @@ pub fn register(base: u64, bus: u32, mode: ModeInfo) -> bool {
     }
 }
 
+/// The channel the firmware shows our buffer on: enabled, our size, a list whose one plane is
+/// the plain unscaled RGBA plane at `bus`. The firmware switches to a new buffer a frame or so
+/// after allocating it (the boot screen's, or the old mode's, until then): look for a while.
+fn find_firmware_list(
+    hvs: &MmioRegion,
+    bus: u32,
+    mode: ModeInfo,
+) -> Result<(usize, u32, [u32; PLANE_WORDS]), &'static str> {
+    let size = (mode.width << 12) | mode.height;
+    let mut last = (0, [0u32; PLANE_WORDS]);
+    for _ in 0..50 {
+        for (c, &list) in DISPLIST.iter().enumerate() {
+            let ctrl = hvs.read32(dispctrl(c));
+            if ctrl & DISPCTRL_ENABLE == 0 || ctrl & 0x00ff_ffff != size {
+                continue;
+            }
+            let at = hvs.read32(list);
+            if let Some(plane) = firmware_plane(hvs, at, bus, mode) {
+                return Ok((c, at, plane));
+            }
+            if at + PLANE_WORDS as u32 <= DLIST_WORDS {
+                let mut p = [0u32; PLANE_WORDS];
+                for (i, w) in p.iter_mut().enumerate() {
+                    *w = hvs.read32(DLIST_START + (at as usize + i) * 4);
+                }
+                last = (at, p);
+            }
+        }
+        crate::sched::sleep(Duration::from_millis(20));
+    }
+    warn!(
+        "hvs: after 1 s the firmware's list (at {:#x}) is still not one plane of our buffer: \
+         {:x?}",
+        last.0, last.1
+    );
+    Err("unexpected firmware display list")
+}
+
+/// The two halves of the firmware buffer at `base`, mapped.
+fn map_buffers(base: u64, mode: ModeInfo) -> Result<[Framebuffer; 2], DisplayError> {
+    let half = super::bcm2835_fb::second_offset(&mode);
+    // Mappings of firmware memory are kept when a buffer is dropped (address space only: a
+    // mode switch costs two screens' worth of the kernel's large mapping area).
+    Ok([
+        Framebuffer::firmware(base, mode, false)?,
+        Framebuffer::firmware(base + half, mode, false)?,
+    ])
+}
+
 impl Hvs {
     fn new(base: u64, bus: u32, mode: ModeInfo) -> Result<Hvs, &'static str> {
         let fdt = dtb::get();
@@ -188,54 +260,11 @@ impl Hvs {
         let hvs = crate::mm::ioremap(hvs_pa as usize, DLIST_START + DLIST_WORDS as usize * 4)
             .map_err(|_| "cannot map the HVS")?;
         let pv = crate::mm::ioremap(pv_pa as usize, 0x100).map_err(|_| "cannot map PixelValve")?;
+        let (chan, at, plane) = find_firmware_list(&hvs, bus, mode)?;
 
-        // The channel the firmware shows our buffer on: enabled, our size, a list whose one
-        // plane is the plain unscaled RGBA plane at our buffer. The firmware switches to a new
-        // buffer a frame or so after allocating it (the boot screen's scaled plane until then):
-        // look for a while.
-        let size = (mode.width << 12) | mode.height;
-        let mut found = None;
-        let mut last = (0, [0u32; PLANE_WORDS]);
-        for _ in 0..25 {
-            for (c, &list) in DISPLIST.iter().enumerate() {
-                let ctrl = hvs.read32(dispctrl(c));
-                if ctrl & DISPCTRL_ENABLE == 0 || ctrl & 0x00ff_ffff != size {
-                    continue;
-                }
-                let at = hvs.read32(list);
-                if let Some(plane) = firmware_plane(&hvs, at, bus, mode) {
-                    found = Some((c, at, plane));
-                    break;
-                }
-                if at + PLANE_WORDS as u32 <= DLIST_WORDS {
-                    let mut p = [0u32; PLANE_WORDS];
-                    for (i, w) in p.iter_mut().enumerate() {
-                        *w = hvs.read32(DLIST_START + (at as usize + i) * 4);
-                    }
-                    last = (at, p);
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-            crate::sched::sleep(Duration::from_millis(20));
-        }
-        let Some((chan, at, plane)) = found else {
-            warn!(
-                "hvs: after 0.5 s the firmware's list (at {:#x}) is still not one plane of our \
-                 buffer: {:x?}",
-                last.0, last.1
-            );
-            return Err("unexpected firmware display list");
-        };
-
-        let half = mode.stride as u64 * mode.height as u64;
         let shadow = Framebuffer::new(mode.width, mode.height, mode.format)
             .ok_or("no memory for the shadow framebuffer")?;
-        let scanout = [
-            Framebuffer::firmware(base, mode, false).map_err(|_| "cannot map buffer 0")?,
-            Framebuffer::firmware(base + half, mode, false).map_err(|_| "cannot map buffer 1")?,
-        ];
+        let scanout = map_buffers(base, mode).map_err(|_| "cannot map the buffers")?;
         let pages = CURSOR_BYTES.div_ceil(crate::mm::PAGE_SIZE);
         let cursor_img = [
             PhysPages::zeroed(pages).ok_or("no memory for the cursor")?,
@@ -253,18 +282,42 @@ impl Hvs {
         for c in &cursor_img {
             cpu::dcache_clean_poc(c.as_mut_ptr() as usize, CURSOR_BYTES);
         }
+
+        // What the monitor and the link take: the table's modes the EDID names, within the
+        // firmware's pixel clock limit, plus the boot mode (the monitor shows it).
+        let blocks = super::bcm2835_fb::edid_blocks();
+        let max_khz = super::bcm2835_fb::max_pixel_clock_khz();
+        let boot = edid::STANDARD
+            .iter()
+            .find(|t| (t.width as u32, t.height as u32) == (mode.width, mode.height))
+            .copied();
+        let mut modes = edid::parse(&blocks)
+            .map(|s| edid::modes(&s, max_khz))
+            .unwrap_or_default();
+        if let Some(b) = boot
+            && !modes.contains(&b)
+            && !modes.is_empty()
+        {
+            modes.push(b);
+            modes.sort_by_key(|t| (t.width as u32 * t.height as u32, t.width));
+        }
+
+        let half = super::bcm2835_fb::second_offset(&mode) as u32;
         let h = Hvs {
             hvs,
             pv,
-            chan,
-            plane,
-            mode,
-            shadow: Arc::new(shadow),
-            scanout,
-            bus: [bus, bus.wrapping_add(half as u32)],
+            shadow: SpinLock::new(Arc::new(shadow)),
+            scanout: Mutex::new(scanout),
+            modes,
+            timing: SpinLock::new(boot),
             cursor_img,
             cursor_bus,
             st: SpinLock::new(State {
+                chan,
+                plane,
+                bus: [bus, bus.wrapping_add(half)],
+                mode,
+                switching: false,
                 front: 0,
                 pending: None,
                 missed: [Vec::new(), Vec::new()],
@@ -278,9 +331,9 @@ impl Hvs {
                     img: 0,
                 },
                 lost: false,
+                adopting: true,
             }),
             flipped: WaitQueue::new(),
-            present_lock: Mutex::new(()),
             submitted: AtomicU64::new(0),
             presented: AtomicU64::new(0),
             observer: ObserverSlot::new(),
@@ -298,10 +351,31 @@ impl Hvs {
             let mut st = h.st.lock();
             h.write_list(&mut st, 0);
         }
+        let names: Vec<alloc::string::String> = h
+            .modes
+            .iter()
+            .map(|t| alloc::format!("{}x{}", t.width, t.height))
+            .collect();
         info!(
             "hvs: channel {} ({}x{}), two buffers at bus {:#x}/{:#x}, hardware cursor, vblank \
              interrupt {} (firmware list was at {:#x})",
-            chan, mode.width, mode.height, h.bus[0], h.bus[1], pv_irq.intid, at
+            chan,
+            mode.width,
+            mode.height,
+            bus,
+            bus.wrapping_add(half),
+            pv_irq.intid,
+            at
+        );
+        info!(
+            "hvs: modes (link up to {} MHz{}): {}",
+            max_khz / 1000,
+            if blocks.is_empty() { ", no EDID" } else { "" },
+            if names.is_empty() {
+                alloc::string::String::from("none: the boot mode is kept")
+            } else {
+                names.join(" ")
+            }
         );
         crate::hwinfo::set("display.engine", "HVS (page flips, hardware cursor)");
         Ok(h)
@@ -312,10 +386,14 @@ impl Hvs {
     }
 
     /// Writes a list showing buffer `buf` (and the cursor) into a free slot and points the
-    /// channel at it. Under the state lock.
+    /// channel at it. Under the state lock. Nothing during a mode switch.
     fn write_list(&self, st: &mut State, buf: usize) {
-        let active = self.hvs.read32(DISPLACT[self.chan]);
-        let asked = self.hvs.read32(DISPLIST[self.chan]);
+        if st.switching {
+            return;
+        }
+        let chan = st.chan;
+        let active = self.hvs.read32(DISPLACT[chan]);
+        let asked = self.hvs.read32(DISPLIST[chan]);
         let ours = (0..SLOTS).any(|s| Self::slot_offset(s) == asked);
         let Some(slot) =
             (0..SLOTS).find(|&s| Self::slot_offset(s) != active && Self::slot_offset(s) != asked)
@@ -328,15 +406,15 @@ impl Hvs {
             w[n] = v;
             n += 1;
         };
-        let p = &self.plane;
+        let p = st.plane;
         push(p[0]);
         push(p[1]);
         push(p[2]);
         push(CONTEXT);
-        push(self.bus[buf]);
+        push(st.bus[buf]);
         push(CONTEXT);
         push(p[6]);
-        if let Some(c) = cursor_plane(&st.cursor, self.mode.width, self.mode.height) {
+        if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height) {
             push(p[0]);
             push((0xff << 24) | (c.y << 12) | c.x);
             // Per-pixel alpha, premultiplied (the system's pixel format).
@@ -360,8 +438,9 @@ impl Hvs {
         }
         dsb_sy();
         st.slot_buf[slot] = buf;
-        self.hvs.write32(DISPLIST[self.chan], off);
-        if !ours && !st.lost && asked != 0 && self.submitted.load(Ordering::Relaxed) > 0 {
+        self.hvs.write32(DISPLIST[chan], off);
+        let adopting = core::mem::replace(&mut st.adopting, false);
+        if !ours && !adopting && !st.lost && asked != 0 {
             st.lost = true;
             warn!(
                 "hvs: the channel's list pointer was changed by someone else ({:#x})",
@@ -392,7 +471,7 @@ impl Hvs {
             self.pv.write32(PV_INTEN, 0);
             return false;
         };
-        let active = self.hvs.read32(DISPLACT[self.chan]);
+        let active = self.hvs.read32(DISPLACT[st.chan]);
         let Some(slot) = (0..SLOTS).find(|&s| Self::slot_offset(s) == active) else {
             return false;
         };
@@ -429,14 +508,68 @@ impl Hvs {
                 "hvs: flip to buffer {} not taken in {} ms (list in use {:#x}, asked {:#x})",
                 buf,
                 FLIP_WAIT.as_millis(),
-                self.hvs.read32(DISPLACT[self.chan]),
-                self.hvs.read32(DISPLIST[self.chan])
+                self.hvs.read32(DISPLACT[st.chan]),
+                self.hvs.read32(DISPLIST[st.chan])
             );
             st.front = buf;
             self.presented.store(seq, Ordering::Release);
         }
         drop(st);
         self.observer.notify();
+    }
+
+    /// Drives the display with `t`: the HDMI timing, a new pair of buffers of its size, our
+    /// lists on the channel showing it. Called with the scanout lock held and no flip pending;
+    /// the state says `switching`. An error says whether the old buffers were already given back
+    /// to the firmware (then nothing may be copied into them any more).
+    fn switch(
+        &self,
+        t: &Timing,
+        scanout: &mut [Framebuffer; 2],
+    ) -> Result<ModeInfo, (DisplayError, bool)> {
+        let (w, h) = (t.width as u32, t.height as u32);
+        // The shadow first: the one step that can fail for lack of RAM, before the screen
+        // changes.
+        let fresh =
+            Framebuffer::new(w, h, PixelFormat::Xrgb8888).ok_or((DisplayError::NoMemory, false))?;
+        super::bcm2835_fb::set_timing(t).map_err(|_| (DisplayError::Device, false))?;
+        super::bcm2835_fb::release_buffer();
+        let (base, bus, mode) =
+            super::bcm2835_fb::allocate(w, h, 2).map_err(|_| (DisplayError::NoMemory, true))?;
+        let (chan, _, plane) =
+            find_firmware_list(&self.hvs, bus, mode).map_err(|_| (DisplayError::Device, true))?;
+        // The firmware's timing on the display hardware (it answers without a status).
+        let pv_h = self.pv.read32(PV_HORZB) & 0xffff;
+        let pv_v = self.pv.read32(PV_VERTB) & 0xffff;
+        if (pv_h, pv_v) != (w, h) {
+            warn!(
+                "hvs: asked for {}x{}, the display runs {}x{}: the firmware refused the timing",
+                w, h, pv_h, pv_v
+            );
+            return Err((DisplayError::Device, true));
+        }
+        *scanout = map_buffers(base, mode).map_err(|e| (e, true))?;
+        *self.shadow.lock() = Arc::new(fresh);
+        *self.timing.lock() = Some(*t);
+        let mut st = self.st.lock();
+        st.chan = chan;
+        st.plane = plane;
+        st.bus = [
+            bus,
+            bus.wrapping_add(super::bcm2835_fb::second_offset(&mode) as u32),
+        ];
+        st.mode = mode;
+        st.front = 0;
+        st.pending = None;
+        // The new shadow is zeroed and both buffers are shown whole by the first present.
+        st.missed = [
+            alloc::vec![Rect::new(0, 0, w, h)],
+            alloc::vec![Rect::new(0, 0, w, h)],
+        ];
+        st.switching = false;
+        st.adopting = true;
+        self.write_list(&mut st, 0);
+        Ok(mode)
     }
 }
 
@@ -546,19 +679,22 @@ impl DisplayDevice for Hvs {
     }
 
     fn fixed_mode(&self) -> bool {
-        true
+        // Without a list (no EDID, or nothing in the table the monitor names), keep the
+        // firmware's mode.
+        self.modes.is_empty()
     }
 
     fn mode(&self) -> ModeInfo {
-        self.mode
+        self.st.lock().mode
     }
 
     fn framebuffer(&self) -> Arc<Framebuffer> {
-        self.shadow.clone()
+        self.shadow.lock().clone()
     }
 
     fn present(&self, damage: &[Rect]) -> Result<u64, DisplayError> {
-        let m = self.mode;
+        let scanout = self.scanout.lock();
+        let m = self.st.lock().mode;
         let rects: Vec<Rect> = damage
             .iter()
             .filter_map(|r| r.clip(m.width, m.height))
@@ -566,7 +702,12 @@ impl DisplayDevice for Hvs {
         if rects.is_empty() {
             return Ok(self.submitted.load(Ordering::Acquire));
         }
-        let _g = self.present_lock.lock();
+        let shadow = self.shadow.lock().clone();
+        // A client still drawing into the previous mode's shadow: nothing of it is shown. Nor
+        // anything once a failed switch left no buffers of ours.
+        if shadow.mode() != m || self.st.lock().switching {
+            return Ok(self.submitted.load(Ordering::Acquire));
+        }
         self.wait_flip();
         let (back, missed) = {
             let mut st = self.st.lock();
@@ -576,7 +717,7 @@ impl DisplayDevice for Hvs {
         // Nothing shows `back` now (no flip pending, the front is the other one): it can be
         // written while the HVS reads the front.
         for r in missed.iter().chain(rects.iter()) {
-            copy_rect(&self.shadow, &self.scanout[back], *r);
+            copy_rect(&shadow, &scanout[back], *r);
         }
         let seq = self.submitted.fetch_add(1, Ordering::AcqRel) + 1;
         let mut st = self.st.lock();
@@ -596,7 +737,7 @@ impl DisplayDevice for Hvs {
     }
 
     fn wait_presented(&self) {
-        let _g = self.present_lock.lock();
+        let _g = self.scanout.lock();
         self.wait_flip();
     }
 
@@ -647,8 +788,83 @@ impl DisplayDevice for Hvs {
         Ok(())
     }
 
-    fn set_mode(&self, _width: u32, _height: u32) -> Result<ModeInfo, DisplayError> {
-        Err(DisplayError::Unsupported)
+    fn modes(&self) -> Vec<vibe_abi::DisplayMode> {
+        self.modes
+            .iter()
+            .map(|t| vibe_abi::DisplayMode {
+                width: t.width as u32,
+                height: t.height as u32,
+                refresh_mhz: t.refresh_mhz(),
+                _reserved: 0,
+            })
+            .collect()
+    }
+
+    /// Changes the HDMI mode (the firmware reprograms the link), with a new pair of buffers of
+    /// that size; the screen is black for a moment while the monitor follows. A mode that does
+    /// not take is undone: back to the previous one.
+    fn set_mode(&self, width: u32, height: u32) -> Result<ModeInfo, DisplayError> {
+        let t = *self
+            .modes
+            .iter()
+            .find(|t| (t.width as u32, t.height as u32) == (width, height))
+            .ok_or(DisplayError::InvalidArgument)?;
+        let mut scanout = self.scanout.lock();
+        let cur = self.st.lock().mode;
+        if (cur.width, cur.height) == (width, height) {
+            return Ok(cur);
+        }
+        self.wait_flip();
+        self.pv.write32(PV_INTEN, 0);
+        self.st.lock().switching = true;
+        match self.switch(&t, &mut scanout) {
+            Ok(m) => {
+                info!(
+                    "hvs: mode {}x{} at {}.{:03} Hz ({} kHz)",
+                    m.width,
+                    m.height,
+                    t.refresh_mhz() / 1000,
+                    t.refresh_mhz() % 1000,
+                    t.clock_khz
+                );
+                display::update_screen_size(m);
+                Ok(m)
+            }
+            Err((e, released)) => {
+                warn!("hvs: switching to {}x{} failed: {:?}", width, height, e);
+                let back = *self.timing.lock();
+                let usable = if !released {
+                    // Nothing changed but perhaps the timing: put the old one back.
+                    if let Some(b) = back {
+                        let _ = super::bcm2835_fb::set_timing(&b);
+                    }
+                    true
+                } else {
+                    match back.map(|b| (b, self.switch(&b, &mut scanout))) {
+                        Some((_, Ok(_))) => true,
+                        Some((b, Err((e2, _)))) => {
+                            warn!(
+                                "hvs: and going back to {}x{} failed too: {:?}",
+                                b.width, b.height, e2
+                            );
+                            false
+                        }
+                        None => false,
+                    }
+                };
+                let mut st = self.st.lock();
+                if usable {
+                    st.switching = false;
+                    let buf = Self::newest(&st);
+                    self.write_list(&mut st, buf);
+                } else {
+                    // The old buffers are the firmware's again: nothing is copied any more
+                    // (`switching` stays), the firmware's own picture stays on screen.
+                    warn!("hvs: display stopped: restart to get it back");
+                }
+                Err(e)
+            }
+        }
     }
 
     fn preferred_mode(&self) -> Option<(u32, u32)> {

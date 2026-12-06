@@ -439,6 +439,14 @@ impl Display {
     }
 
     /// `DISPLAY_SET_MODE`.
+    /// The device's mode list (`DISPLAY_MODES`; empty: no list).
+    pub fn modes(&self) -> alloc::vec::Vec<vibe_abi::DisplayMode> {
+        if self.dev.fixed_mode() {
+            return alloc::vec::Vec::new();
+        }
+        self.dev.modes()
+    }
+
     pub fn set_mode(&self, width: u32, height: u32) -> KResult<ModeInfo> {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return Err(Error::INVALID);

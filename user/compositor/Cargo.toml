@@ -20,3 +20,6 @@ vibe-flate = { workspace = true, optional = true }
 [features]
 # Debug only: stream the screen over TCP to `cargo xtask capture` (no authentication).
 screencast = ["dep:vibe-flate"]
+# Debug only, on top of the capture server: mouse and keyboard input from `cargo xtask input`
+# over the network (no authentication: anyone who can reach port 7070 controls the desktop).
+remote-input = ["screencast"]

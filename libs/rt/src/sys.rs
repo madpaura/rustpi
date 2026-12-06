@@ -453,6 +453,18 @@ pub fn display_track_cursor(h: u32, enable: bool) -> Result<bool> {
     .map(|v| v != 0)
 }
 
+pub fn display_modes(h: u32, out: &mut [vibe_abi::DisplayMode]) -> Result<u64> {
+    ret(raw(
+        sys::DISPLAY_MODES,
+        h as u64,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
 pub fn display_set_mode(h: u32, width: u32, height: u32) -> Result<u64> {
     ret(raw(
         sys::DISPLAY_SET_MODE,

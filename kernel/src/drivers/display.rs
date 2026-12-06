@@ -450,6 +450,12 @@ pub trait DisplayDevice: Send + Sync {
     /// IRQ-safe.
     fn move_cursor(&self, x: u32, y: u32) -> Result<(), DisplayError>;
 
+    /// The modes [`set_mode`](Self::set_mode) takes, when the device has a list (a monitor
+    /// behind firmware: what it and the link support). Empty: any size within the limits.
+    fn modes(&self) -> Vec<vibe_abi::DisplayMode> {
+        Vec::new()
+    }
+
     /// Switches to a new framebuffer of `width x height` (the old `Arc<Framebuffer>` stays
     /// valid until dropped).
     fn set_mode(&self, width: u32, height: u32) -> Result<ModeInfo, DisplayError>;

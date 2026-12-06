@@ -326,6 +326,12 @@ pub mod sys {
     /// and bumps `DisplayInfo::mode_serial`. Errors: `INVALID` (0 or > 8192), `NO_MEMORY`,
     /// `IO`, `UNSUPPORTED` (`display::FLAG_FIXED_MODE`).
     pub const DISPLAY_SET_MODE: u64 = 107;
+    /// `display_modes(h, out: *mut DisplayMode, cap) -> total`. Needs `READ`. The modes the
+    /// display can switch to (`DISPLAY_SET_MODE`), up to `cap` of them into `out`; returns
+    /// how many there are. 0: no list (any size within the limits: virtio-gpu, ramfb; or a
+    /// fixed mode, `display::FLAG_FIXED_MODE`). At most `display::MODES_MAX`. Errors:
+    /// `INVALID` (`cap > display::MODES_MAX`).
+    pub const DISPLAY_MODES: u64 = 108;
 
     // ---- input (`obj::INPUT_QUEUE`) --------------------------------------------------------
     /// `input_read(h, events: *mut InputEvent, cap) -> n`. Needs `READ`. Dequeues up to `cap`
@@ -757,6 +763,8 @@ pub mod display {
     pub const CURSOR_SIZE: u32 = 64;
     /// Rectangles per `DISPLAY_PRESENT`.
     pub const RECTS_MAX: usize = 64;
+    /// Modes listed by `DISPLAY_MODES`.
+    pub const MODES_MAX: usize = 32;
     /// `DisplayInfo::flags`: the hardware cursor is shown.
     pub const FLAG_CURSOR_VISIBLE: u32 = 1 << 0;
     /// `DisplayInfo::flags`: the kernel moves the cursor from pointer input.
@@ -797,6 +805,17 @@ impl DisplayRect {
     pub const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
         Self { x, y, w, h }
     }
+}
+
+/// One mode of `DISPLAY_MODES` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    /// Refresh rate in millihertz (0: unknown).
+    pub refresh_mhz: u32,
+    pub _reserved: u32,
 }
 
 /// `DISPLAY_INFO`.
@@ -987,6 +1006,7 @@ pub struct InputQueueInfo {
 
 const _: () = assert!(
     core::mem::size_of::<DisplayInfo>() == 72
+        && core::mem::size_of::<DisplayMode>() == 16
         && core::mem::size_of::<InputEvent>() == 24
         && core::mem::size_of::<InputDeviceInfo>() == 104
         && core::mem::size_of::<InputQueueInfo>() == 24

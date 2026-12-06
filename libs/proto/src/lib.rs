@@ -165,6 +165,8 @@ pub const MODES: [Resolution; 11] = [
 pub const MAX_MODE_PIXELS: u32 = 3840 * 2160;
 /// Largest mode side accepted.
 pub const MAX_MODE_SIDE: u16 = 4096;
+/// Most modes a display may list ([`Settings::modes`]).
+pub const MAX_DISPLAY_MODES: usize = 32;
 
 /// True if `scale` (percent) is one of [`SCALES`] and leaves a logical screen of at least
 /// [`MIN_LOGICAL_W`] × [`MIN_LOGICAL_H`] on a `res` screen. 100 % is always allowed.
@@ -202,6 +204,35 @@ pub fn resolution_choices(current: Resolution, boot: Resolution) -> Vec<Resoluti
     }
     v.sort_by_key(|m| (m.pixels(), m.width));
     v
+}
+
+/// The modes offered for a display that lists its own (`modes`, not empty): those, plus the
+/// current and boot modes, smallest first. An empty list: [`resolution_choices`].
+pub fn display_resolution_choices(current: Resolution, boot: Resolution, modes: &[Resolution]) -> Vec<Resolution> {
+    if modes.is_empty() {
+        return resolution_choices(current, boot);
+    }
+    let mut v: Vec<Resolution> = Vec::new();
+    for &m in modes.iter().chain([current, boot].iter()) {
+        if m.width > 0 && m.height > 0 && !v.contains(&m) {
+            v.push(m);
+        }
+    }
+    v.sort_by_key(|m| (m.pixels(), m.width));
+    v
+}
+
+/// [`resolution_allowed`] for a display that lists its own modes (`modes`, not empty): one of
+/// them or the current or boot mode, within the size limits. An empty list: the standard rule.
+pub fn display_resolution_allowed(res: Resolution, current: Resolution, boot: Resolution, modes: &[Resolution]) -> bool {
+    if modes.is_empty() {
+        return resolution_allowed(res, current, boot);
+    }
+    res.width >= 320
+        && res.height >= 240
+        && res.width <= MAX_MODE_SIDE
+        && res.height <= MAX_MODE_SIDE
+        && (res == current || res == boot || modes.contains(&res))
 }
 
 /// True if `res` may be requested with [`Setting::Resolution`]: one of [`MODES`] or the
@@ -666,6 +697,9 @@ pub struct Settings {
     /// The display cannot change mode (a firmware framebuffer): only the current resolution
     /// is offered, and [`Setting::Resolution`] accepts nothing else.
     pub fixed_resolution: bool,
+    /// The modes the display lists (a monitor behind firmware: what it and the link support),
+    /// at most [`MAX_DISPLAY_MODES`]; empty: any of [`MODES`].
+    pub modes: Vec<Resolution>,
 }
 
 impl Default for Settings {
@@ -682,6 +716,7 @@ impl Default for Settings {
             resolution: Resolution::default(),
             boot_resolution: Resolution::default(),
             fixed_resolution: false,
+            modes: Vec::new(),
         }
     }
 }
@@ -705,7 +740,7 @@ impl Settings {
         if self.fixed_resolution {
             return alloc::vec![self.resolution];
         }
-        resolution_choices(self.resolution, self.boot_resolution)
+        display_resolution_choices(self.resolution, self.boot_resolution, &self.modes)
     }
 }
 
@@ -1673,6 +1708,14 @@ impl Event {
                 w.u16(settings.boot_resolution.width);
                 w.u16(settings.boot_resolution.height);
                 w.bool(settings.fixed_resolution);
+                if settings.modes.len() > MAX_DISPLAY_MODES {
+                    return Err(EncodeError::TooLong);
+                }
+                w.u8(settings.modes.len() as u8);
+                for m in &settings.modes {
+                    w.u16(m.width);
+                    w.u16(m.height);
+                }
             }
         }
         Ok(())
@@ -1743,6 +1786,17 @@ impl Event {
                     resolution: Resolution::new(r.u16()?, r.u16()?),
                     boot_resolution: Resolution::new(r.u16()?, r.u16()?),
                     fixed_resolution: r.bool()?,
+                    modes: {
+                        let n = r.u8()? as usize;
+                        if n > MAX_DISPLAY_MODES {
+                            return Err(DecodeError::TooLong);
+                        }
+                        let mut v = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            v.push(Resolution::new(r.u16()?, r.u16()?));
+                        }
+                        v
+                    },
                 },
             },
             op => return Err(DecodeError::UnknownOpcode(op)),

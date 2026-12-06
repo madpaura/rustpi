@@ -491,6 +491,9 @@ cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http:
 cargo xtask run --agent-key anthropic   # store the key from the host's ANTHROPIC_API_KEY in the data disk's secret
                              # store (the image then holds it in clear); the launcher's Agent calls the API directly
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
+cargo xtask capture --pi HOST --png F.png   # screenshot/video of a board built with --screencast (debug only)
+cargo xtask input --pi HOST "move 35 1047; click; type settings; key enter"   # mouse/keyboard for a board built
+                             # with --remote-input (compositor debug server, port 7070, no authentication)
 cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222) forwarded; authorizes FILE.pub
                              # in the data disk (target/vibeos/disk.img unless --disk)
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)

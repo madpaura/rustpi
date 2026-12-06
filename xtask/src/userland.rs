@@ -173,7 +173,13 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         for p in &progs {
             cmd.args(["-p", p]);
         }
-        if SCREENCAST.load(std::sync::atomic::Ordering::Relaxed) {
+        if REMOTE_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
+            cmd.args(["--features", "compositor/remote-input"]);
+            eprintln!(
+                "xtask: debug screencast and remote input in the compositor (port 7070, no \
+                 authentication: anyone on the network can watch and control the desktop)"
+            );
+        } else if SCREENCAST.load(std::sync::atomic::Ordering::Relaxed) {
             cmd.args(["--features", "compositor/screencast"]);
             eprintln!(
                 "xtask: debug screencast server in the compositor (port 7070, no authentication)"
@@ -229,6 +235,10 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
 
 /// `--screencast`: the compositor's debug capture server (`cargo xtask capture`).
 pub static SCREENCAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--remote-input`: the capture server also takes mouse and keyboard input
+/// (`cargo xtask input`).
+pub static REMOTE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Raspberry Pi builds: install the WiFi chip's firmware (see [`wifi_firmware`]).
 pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

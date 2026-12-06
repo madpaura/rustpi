@@ -46,6 +46,8 @@ options:
                    ARGS, patched into the firmware's device tree in RAM (it must fit there)
   --card-cmdline   boot: keep the card's cmdline.txt instead
   --screencast     boot: build with the compositor's debug capture server (cargo xtask capture)
+  --remote-input   boot: --screencast plus mouse and keyboard from the network (cargo xtask
+                   input; no authentication: anyone reaching port 7070 controls the desktop)
   --system         boot: also load this build's system.img over JTAG in place of the card's
                    (into the firmware's initrd area, which it must fit; ~45 s for 11 MiB)
   --follow SECS    boot/log: keep printing new log lines for SECS seconds (default: boot 30, log 0)
@@ -99,6 +101,10 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             "--system" => o.system = true,
             "--screencast" => {
                 crate::userland::SCREENCAST.store(true, std::sync::atomic::Ordering::Relaxed)
+            }
+            "--remote-input" => {
+                crate::userland::SCREENCAST.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::userland::REMOTE_INPUT.store(true, std::sync::atomic::Ordering::Relaxed)
             }
             "--cmdline" => o.cmdline = Some(val("--cmdline")?),
             "--card-cmdline" => o.card_cmdline = true,

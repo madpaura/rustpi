@@ -194,6 +194,15 @@ fn main() -> i32 {
     // A plain framebuffer has no hardware cursor (draw it) and may have a fixed mode.
     opts.sw_cursor |= info.flags & vibe_rt::abi::display::FLAG_NO_HW_CURSOR != 0;
     let fixed = info.flags & vibe_rt::abi::display::FLAG_FIXED_MODE != 0;
+    // The display's own list, when it has one (the Raspberry Pi: what the monitor and the HDMI
+    // link support); none: any of the standard modes.
+    let modes: Vec<vibe_proto::Resolution> = display
+        .modes()
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| m.width <= u16::MAX as u32 && m.height <= u16::MAX as u32)
+        .map(|m| vibe_proto::Resolution::new(m.width as u16, m.height as u16))
+        .collect();
     let fonts = match (
         load_font("/fonts/Lato-Regular.ttf"),
         load_font("/fonts/Lato-Light.ttf"),
@@ -218,7 +227,7 @@ fn main() -> i32 {
                 "compositor: resolution {} not offered (fixed mode), keeping {}",
                 want, boot
             );
-        } else if vibe_proto::resolution_allowed(want, boot, boot) {
+        } else if vibe_proto::display_resolution_allowed(want, boot, boot, &modes) {
             match display.set_mode(want.width as u32, want.height as u32) {
                 Ok(()) => screen = Size::new(want.width as i32, want.height as i32),
                 Err(e) => println!(
@@ -256,6 +265,7 @@ fn main() -> i32 {
         scale: settings.scale,
         boot_screen: Some(Size::new(info.width as i32, info.height as i32)),
         fixed_resolution: fixed,
+        modes: modes.clone(),
         dark: settings.dark,
         layout: vibe_wm::Layout::from_code(&settings.layout).unwrap_or_default(),
         reduce_motion: settings.reduce_motion,
@@ -295,7 +305,15 @@ fn main() -> i32 {
         } else {
             ""
         },
-        if fixed { ", fixed mode" } else { "" },
+        if fixed {
+            alloc::string::String::from(", fixed mode")
+        } else if !modes.is_empty() {
+            let list: Vec<alloc::string::String> =
+                modes.iter().map(|m| alloc::format!("{m}")).collect();
+            alloc::format!(", modes {}", list.join(" "))
+        } else {
+            alloc::string::String::new()
+        },
         if root.is_some() {
             ""
         } else {
@@ -409,7 +427,11 @@ impl Compositor {
             if t > END_S {
                 break;
             }
-            let (w, h, stride) = (self.fb.width() as i32, self.fb.height() as i32, self.fb.stride());
+            let (w, h, stride) = (
+                self.fb.width() as i32,
+                self.fb.height() as i32,
+                self.fb.stride(),
+            );
             let Some(mut canvas) = Canvas::new(self.fb.pixels(), w, h, stride) else {
                 return;
             };
@@ -428,7 +450,9 @@ impl Compositor {
             frames += 1;
             if self
                 .display
-                .present(&[display::Rect::new(r.x as u32, r.y as u32, r.w as u32, r.h as u32)])
+                .present(&[display::Rect::new(
+                    r.x as u32, r.y as u32, r.w as u32, r.h as u32,
+                )])
                 .is_ok()
             {
                 let mut done = [wait_item(&self.display, signals::PRESENT_DONE)];
@@ -620,7 +644,17 @@ impl Compositor {
             && self.items.len() == 5 + self.clients.len()
         {
             let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());
-            c.poked(self.fb.pixels(), w, h, stride);
+            let _evs = c.poked(self.fb.pixels(), w, h, stride);
+            #[cfg(feature = "remote-input")]
+            if !_evs.is_empty() {
+                let (_, now) = self.now();
+                self.decoder.feed(&mut self.eng, now, &_evs);
+                // The kernel moves the hardware cursor from real devices only.
+                if !self.opts.sw_cursor {
+                    let p = self.eng.pointer();
+                    let _ = self.display.move_cursor(p.x, p.y);
+                }
+            }
         }
         let (_, now) = self.now();
         if self.items[3].observed & signals::PRESENT_DONE != 0

@@ -24,6 +24,7 @@ mod fat;
 mod fstest;
 mod gpt;
 mod image;
+mod input;
 mod jtag;
 mod netserve;
 mod progress;
@@ -256,6 +257,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--release" => o.release = true,
             "--selftest" => SELFTEST.store(true, Ordering::Relaxed),
             "--screencast" => userland::SCREENCAST.store(true, Ordering::Relaxed),
+            "--remote-input" => {
+                userland::SCREENCAST.store(true, Ordering::Relaxed);
+                userland::REMOTE_INPUT.store(true, Ordering::Relaxed);
+            }
             "--tcg" => o.tcg = true,
             "--headless" => o.headless = true,
             "--smp" => {
@@ -1153,6 +1158,7 @@ fn main() -> ExitCode {
         "rpi3-sd" => Some(rpi3_sd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
         "capture" => Some(capture::main(&args[1..])),
+        "input" => Some(input::main(&args[1..])),
         _ => None,
     };
     if let Some(r) = own {

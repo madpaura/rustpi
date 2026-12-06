@@ -88,6 +88,7 @@ fn events() -> Vec<Event> {
                 resolution: Resolution::new(2560, 1600),
                 boot_resolution: Resolution::new(1280, 800),
                 fixed_resolution: true,
+                modes: vec![Resolution::new(1280, 720), Resolution::new(1920, 1080)],
             },
         },
     ]
@@ -309,6 +310,7 @@ fn settings_messages() {
             resolution: Resolution::new(1440, 900),
             boot_resolution: Resolution::default(),
             fixed_resolution: false,
+            modes: Vec::new(),
         }
     );
     // Settings events are not about a window.
@@ -338,6 +340,19 @@ fn display_settings() {
     let f = Settings { fixed_resolution: true, ..s.clone() };
     assert_eq!(f.resolution_choices(), [Resolution::new(2560, 1600)]);
     assert!(s.resolution_choices().len() > 1);
+    // A display with its own list offers exactly that (plus the current and boot modes),
+    // and it travels in FullSettings.
+    let r = Resolution::new;
+    let l = Settings { resolution: r(1920, 1080), boot_resolution: r(1920, 1080), modes: vec![r(1280, 720), r(1024, 768)], ..s.clone() };
+    assert_eq!(l.resolution_choices(), [r(1024, 768), r(1280, 720), r(1920, 1080)]);
+    Event::FullSettings { settings: l.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: l.clone() }));
+    assert!(display_resolution_allowed(r(1280, 720), r(1920, 1080), r(1920, 1080), &l.modes));
+    assert!(!display_resolution_allowed(r(2560, 1440), r(1920, 1080), r(1920, 1080), &l.modes));
+    assert!(display_resolution_allowed(r(2560, 1440), r(1920, 1080), r(1920, 1080), &[]));
+    // Too many modes: refused both ways.
+    let many = Settings { modes: vec![r(800, 600); MAX_DISPLAY_MODES + 1], ..s.clone() };
+    assert!(Event::FullSettings { settings: many }.encode(&mut b, &mut h).is_err());
 }
 
 #[test]

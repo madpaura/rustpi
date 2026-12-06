@@ -248,6 +248,8 @@ unsafe impl Pod for vibe_abi::DisplayRect {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::DisplayInfo {}
 // SAFETY: as above.
+unsafe impl Pod for vibe_abi::DisplayMode {}
+// SAFETY: as above.
 unsafe impl Pod for vibe_abi::InputEvent {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::InputDeviceInfo {}
