@@ -32,6 +32,10 @@ const CONNECT_USER: Duration = Duration::from_secs(10);
 const CONNECT_AUTO: Duration = Duration::from_secs(5);
 /// SMP's and ATT's transaction timeout.
 const TRANSACTION: Duration = Duration::from_secs(30);
+/// Our own service discovery: a HID device answers in well under a second, and a link whose
+/// answers stopped (seen once in a while on the first link after boot) is better dropped and
+/// made again (it reconnects in about 2 s) than waited on for ATT's full 30 s.
+const DISCOVERY_ANSWER: Duration = Duration::from_secs(5);
 /// Devices seen by a scan, kept for the list.
 const MAX_SEEN: usize = 32;
 const BUS_BLUETOOTH: u16 = 0x05;
@@ -88,6 +92,10 @@ struct Conn {
     /// An ATT request is outstanding until then.
     att_deadline: Option<Instant>,
     hid: Vec<Hid>,
+    /// ACL packets received on this link, and the opcode of our last ATT request
+    /// (diagnostics).
+    acl_in: u32,
+    last_att: u8,
 }
 
 struct SeenDevice {
@@ -493,6 +501,8 @@ impl Host {
             gatt: None,
             att_deadline: None,
             hid: Vec::new(),
+            acl_in: 0,
+            last_att: 0,
         };
         if let Some(i) = bond {
             let k = self.bonds[i].keys;
@@ -603,6 +613,7 @@ impl Host {
         let Some(i) = self.conns.iter().position(|c| c.handle == a.handle) else {
             return;
         };
+        self.conns[i].acl_in = self.conns[i].acl_in.wrapping_add(1);
         let Some((cid, payload)) = self.conns[i].reasm.push(&a) else {
             return;
         };
@@ -811,7 +822,13 @@ impl Host {
 
     fn send_att(&mut self, c: &mut Conn, p: &att::Pdu) {
         if self.hci.send_l2cap(c.handle, l2cap::CID_ATT, p.bytes()) {
-            c.att_deadline = Some(Instant::now() + TRANSACTION);
+            c.last_att = p.bytes().first().copied().unwrap_or(0);
+            let wait = if c.gatt.is_some() {
+                DISCOVERY_ANSWER
+            } else {
+                TRANSACTION
+            };
+            c.att_deadline = Some(Instant::now() + wait);
         }
     }
 
@@ -1033,8 +1050,9 @@ impl Host {
         for h in expired {
             if let Some(c) = self.conns.iter_mut().find(|c| c.handle == h) {
                 warn!(
-                    "bt: {}: no answer in time ({}, encrypted {}, ACL in {} out {}, {} buffers \
-                     free)",
+                    "bt: {}: no answer in time ({}, encrypted {}, ATT request {:#04x}, link ACL \
+                     in {}, not yet sent by the controller {}; all ACL in {} out {}, {} buffers \
+                     free; UART ring overflows {}, line errors {}, frames dropped {})",
                     addr_of(&c.peer),
                     if c.pairing.is_some() {
                         "pairing"
@@ -1042,9 +1060,15 @@ impl Host {
                         "reading its services"
                     },
                     c.encrypted,
+                    c.last_att,
+                    c.acl_in,
+                    self.hci.in_flight(h),
                     self.hci.acl_in,
                     self.hci.acl_out,
-                    self.hci.credits()
+                    self.hci.credits(),
+                    self.hci.u.stats().0,
+                    self.hci.u.stats().1,
+                    self.hci.dropped()
                 );
                 c.pairing = None;
                 c.att_deadline = None;

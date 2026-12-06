@@ -28,13 +28,11 @@ use crate::sync::{Once, SpinLock};
 use crate::time::Instant;
 use crate::{bootargs, dtb, info, irq, mm, sched, warn};
 
-use hci::Hci;
+use hci::{BOOT_BAUD, Hci};
 use uart::Uart;
 
 /// Firmware GPIO expander line of the Bluetooth chip's power/reset (Pi 3 Model B).
 const EXPANDER_BT_ON: u32 = 0;
-/// The chip's speed after reset.
-const BOOT_BAUD: u32 = 115_200;
 
 static UART: Once<Uart> = Once::new();
 

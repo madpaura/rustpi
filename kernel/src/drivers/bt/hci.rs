@@ -23,6 +23,13 @@ const CMD_TIMEOUT: Duration = Duration::from_millis(1000);
 const NUM_COMPLETED_PACKETS: u8 = 0x13;
 /// Broadcom: Write BD_ADDR.
 const BCM_WRITE_BD_ADDR: u16 = cmd::opcode(0x3f, 0x0001);
+/// Broadcom: Update UART Baud Rate (2 reserved bytes, then the rate, little-endian).
+const BCM_UPDATE_BAUD_RATE: u16 = cmd::opcode(0x3f, 0x0018);
+/// The chip's speed after a reset or power-up (and after a patch is launched).
+pub const BOOT_BAUD: u32 = 115_200;
+/// The working speed: Raspberry Pi OS's on the 3B. No flow control is wired there, so a faster
+/// line would lose bytes whenever the receive interrupt is late (32-byte FIFO: 350 us here).
+const FAST_BAUD: u32 = 921_600;
 
 /// A packet for the host: H4 type and bytes.
 pub struct Packet {
@@ -49,6 +56,8 @@ pub struct Hci {
     pub acl_out: u32,
     /// This controller's address.
     pub addr: BdAddr,
+    /// The line's speed now.
+    baud: u32,
 }
 
 impl Hci {
@@ -66,6 +75,7 @@ impl Hci {
             acl_in: 0,
             acl_out: 0,
             addr: BdAddr::default(),
+            baud: BOOT_BAUD,
         }
     }
 
@@ -78,6 +88,8 @@ impl Hci {
                 .map_err(|e| alloc::format!("no answer from the chip to HCI Reset ({e})"))?;
         }
         self.identify("ROM");
+        // Fast first: the patch then takes a tenth of the time.
+        self.speed_up();
         // The patch comes with the system image, which may not be mounted yet (as WiFi).
         let mut fw = None;
         for _ in 0..100 {
@@ -96,8 +108,7 @@ impl Hci {
                         e
                     );
                     sched::sleep(Duration::from_millis(250));
-                    self.flush_rx();
-                    self.command(cmd::RESET, &[])
+                    self.recover()
                         .map_err(|e| alloc::format!("HCI Reset after a failed patch: {e}"))?;
                     self.identify("ROM");
                 }
@@ -107,6 +118,8 @@ impl Hci {
                 FIRMWARE
             ),
         }
+        // Launching a patch restarted the chip at its boot speed.
+        self.speed_up();
         self.set_board_address();
         // The default events plus encryption key refresh (bit 47) and LE meta (bit 61); LE:
         // connection complete, advertising reports, connection update, remote features, LTK
@@ -190,6 +203,51 @@ impl Hci {
         crate::hwinfo::set("bluetooth.firmware", what);
     }
 
+    /// Reprograms our end of the line; drops what was received.
+    fn set_line(&mut self, baud: u32) {
+        self.u.configure(baud);
+        self.flush_rx();
+        self.baud = baud;
+    }
+
+    /// Moves the line to [`FAST_BAUD`] (no-op if there), checking the chip answers at the new
+    /// speed; stays at the boot speed (a warning) when it does not.
+    fn speed_up(&mut self) {
+        if self.baud == FAST_BAUD {
+            return;
+        }
+        let from = self.baud;
+        let mut p = [0u8; 6];
+        p[2..].copy_from_slice(&FAST_BAUD.to_le_bytes());
+        // Answered at the old speed; the chip switches right after.
+        if let Err(e) = self.command(BCM_UPDATE_BAUD_RATE, &p) {
+            warn!(
+                "bt: the chip refused {} baud ({}): staying at {}",
+                FAST_BAUD, e, from
+            );
+            return;
+        }
+        self.set_line(FAST_BAUD);
+        sched::sleep(Duration::from_millis(10));
+        if self.command(cmd::READ_LOCAL_VERSION, &[]).is_ok() {
+            info!("bt: UART at {} baud", FAST_BAUD);
+            return;
+        }
+        warn!("bt: no answer at {} baud: back to {}", FAST_BAUD, from);
+        self.set_line(from);
+        let _ = self.recover();
+    }
+
+    /// HCI Reset at the current speed, else at the boot speed (a chip that restarted).
+    fn recover(&mut self) -> Result<(), String> {
+        self.flush_rx();
+        if self.command(cmd::RESET, &[]).is_ok() {
+            return Ok(());
+        }
+        self.set_line(BOOT_BAUD);
+        self.command(cmd::RESET, &[]).map(|_| ())
+    }
+
     /// Downloads a `.hcd` patch, then resets into it.
     fn patch(&mut self, fw: &[u8]) -> Result<(), String> {
         let records = hcd::validate(fw)
@@ -205,7 +263,7 @@ impl Hci {
         }
         // Launch RAM restarts the chip at its boot speed.
         sched::sleep(Duration::from_millis(250));
-        self.flush_rx();
+        self.set_line(BOOT_BAUD);
         self.command(cmd::RESET, &[])
             .map_err(|e| alloc::format!("HCI Reset after the patch: {e}"))?;
         info!(
@@ -287,6 +345,14 @@ impl Hci {
     /// Free controller buffers for ACL data now.
     pub fn credits(&self) -> u16 {
         self.credits
+    }
+
+    /// Packets sent on `handle` that the controller has not reported done.
+    pub fn in_flight(&self, handle: u16) -> u16 {
+        self.outstanding
+            .iter()
+            .find(|(h, _)| *h == handle)
+            .map_or(0, |o| o.1)
     }
 
     /// A connection ended: its packets still in the controller are gone, credits come back.
