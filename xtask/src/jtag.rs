@@ -11,11 +11,18 @@
 //! Every step is one short OpenOCD run (`init`, commands, `shutdown`); a core halted by one run
 //! stays halted for the next.
 
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::progress::{Bar, Steps};
 use crate::rpi3;
+
+/// `boot` loads files in windows of this size (one `load_image` each), so the progress bar
+/// moves: OpenOCD reports nothing while one command runs.
+const LOAD_CHUNK: u64 = 512 << 10;
 
 const HELP: &str = "\
 usage: cargo xtask rpi3-jtag CMD [options]
@@ -121,6 +128,16 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
 
 /// Runs OpenOCD with `cmds` between `init` and `shutdown`; returns everything it printed.
 fn openocd(o: &Opts, cmds: &[String], timeout: Duration) -> Result<String, String> {
+    openocd_lines(o, cmds, timeout, |_| {})
+}
+
+/// [`openocd`], calling `line` with each output line (stdout and stderr) as it arrives.
+fn openocd_lines(
+    o: &Opts,
+    cmds: &[String],
+    timeout: Duration,
+    mut line: impl FnMut(&str),
+) -> Result<String, String> {
     let mut c = Command::new("openocd");
     c.arg("-f")
         .arg(&o.cfg)
@@ -143,21 +160,66 @@ fn openocd(o: &Opts, cmds: &[String], timeout: Duration) -> Result<String, Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("openocd: {e}"))?;
+    let (tx, rx) = mpsc::channel::<String>();
+    fn reader(
+        r: impl Read + Send + 'static,
+        tx: mpsc::Sender<String>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            for l in BufReader::new(r).lines().map_while(Result::ok) {
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+    let readers = [
+        reader(child.stdout.take().ok_or("openocd: no stdout")?, tx.clone()),
+        reader(child.stderr.take().ok_or("openocd: no stderr")?, tx),
+    ];
     let deadline = Instant::now() + timeout;
+    let mut s = String::new();
+    let mut take = |l: String, s: &mut String| {
+        line(&l);
+        s.push_str(&l);
+        s.push('\n');
+    };
     loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(l) => take(l, &mut s),
+            // Both readers ended: the process closed its output.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if Instant::now() > deadline {
             let _ = child.kill();
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    let _ = child.wait();
+    for r in readers {
+        let _ = r.join();
+    }
+    while let Ok(l) = rx.try_recv() {
+        take(l, &mut s);
+    }
     Ok(s)
+}
+
+/// `load_image` commands for `file` (`len` bytes) at `addr`, one window of [`LOAD_CHUNK`] each,
+/// each followed by `echo LOADED=<bytes so far>` (counting from `before`).
+fn load_chunks(file: &Path, addr: u64, len: u64, before: u64, cmds: &mut Vec<String>) {
+    let mut off = 0;
+    while off < len {
+        let n = LOAD_CHUNK.min(len - off);
+        cmds.push(format!(
+            "load_image {} {addr:#x} bin {:#x} {n:#x}",
+            file.display(),
+            addr + off
+        ));
+        off += n;
+        cmds.push(format!("echo LOADED={}", before + off));
+    }
 }
 
 /// The value after `KEY=` on a line OpenOCD echoed.
@@ -440,10 +502,20 @@ fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<Layout, Stri
 }
 
 fn boot(o: &Opts) -> Result<ExitCode, String> {
+    let mut steps = Steps::new(if o.no_reset { 4 } else { 5 });
     let mut flags = vec!["--board".to_string(), "rpi3".to_string()];
     if o.release {
         flags.push("--release".into());
     }
+    steps.next(&format!(
+        "Building the kernel{} ({})",
+        if o.system {
+            ", the programs and the system image"
+        } else {
+            ""
+        },
+        if o.release { "release" } else { "dev" }
+    ));
     let kernel = crate::build(&crate::parse(&flags)?)?;
     let image = std::fs::read(&kernel).map_err(|e| format!("{}: {e}", kernel.display()))?;
     // Linux arm64 Image header: image_size (`.bss` included) at offset 16.
@@ -452,10 +524,13 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
         .filter(|&s| s >= image.len() as u64)
         .ok_or("kernel.bin has no arm64 Image header")?;
+    steps.done(&format!("built: kernel {} KiB", image.len() / 1024));
     if !o.no_reset {
+        steps.next("Resetting the board");
         reset(o)?;
         std::thread::sleep(Duration::from_secs(2));
     }
+    steps.next("Waiting for core 0 in the JTAG stub (the firmware boots the card)");
     let dtb = wait_parked(o)?;
     let layout = check_layout(o, dtb, size)?;
     let mut cmds: Vec<String> = vec!["targets bcm2837.cpu0".into(), "halt".into()];
@@ -492,7 +567,7 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
             (new_end as u32).to_be_bytes().to_vec()
         };
         let list: Vec<String> = bytes.iter().map(|b| format!("{b:#x}")).collect();
-        cmds.push(format!("load_image {} {start:#x} bin", sys.display()));
+        load_chunks(&sys, start, len, 0, &mut cmds);
         cmds.push(format!("write_memory {at:#x} 8 {{{}}}", list.join(" ")));
         eprintln!(
             "xtask: loading {} ({} KiB) at {start:#x}, initrd end -> {new_end:#x}",
@@ -542,17 +617,27 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
         }
         eprintln!("xtask: kernel command line: \"{args}\"");
     }
+    let before = (loaded - image.len()) as u64;
+    load_chunks(
+        &kernel,
+        rpi3::JTAG_KERNEL_ADDR,
+        image.len() as u64,
+        before,
+        &mut cmds,
+    );
+    steps.next(&format!(
+        "Loading over JTAG: {}kernel ({} KiB)",
+        if o.system { "system image + " } else { "" },
+        loaded / 1024
+    ));
     let t0 = Instant::now();
-    let out = openocd(
+    let mut bar = Bar::new(loaded as u64);
+    let mut downloaded = 0u64;
+    let out = openocd_lines(
         o,
         &[
             cmds,
             vec![
-                format!(
-                    "load_image {} {:#x} bin",
-                    kernel.display(),
-                    rpi3::JTAG_KERNEL_ADDR
-                ),
                 format!("reg x0 {dtb:#x}"),
                 "reg x1 0".into(),
                 "reg x2 0".into(),
@@ -564,19 +649,48 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
         ]
         .concat(),
         Duration::from_secs(600),
+        |l| {
+            if let Some(v) = l
+                .strip_prefix("LOADED=")
+                .and_then(|v| v.trim().parse().ok())
+            {
+                bar.set(v);
+            }
+            // "downloaded 524288 bytes in 2.211s (231.6 KiB/s)"
+            if let Some(n) = l
+                .strip_prefix("downloaded ")
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                downloaded += n;
+            }
+        },
     )?;
+    bar.finish();
     if field(&out, "STARTED") != Some("yes") {
         return Err(format!("loading the kernel failed:\n{}", tail(&out, 20)));
     }
+    // The windows must add up to the files: a wrong split would start a half-loaded kernel.
+    if downloaded != loaded as u64 {
+        return Err(format!(
+            "OpenOCD reported {downloaded} bytes downloaded, the files have {loaded}: not \
+             trusting this load (the kernel was started anyway; boot again)"
+        ));
+    }
     let secs = t0.elapsed().as_secs_f64();
-    eprintln!(
-        "xtask: kernel loaded at {:#x} and started ({} KiB in {:.1} s, {:.0} KiB/s)",
+    steps.done(&format!(
+        "kernel loaded at {:#x} and started ({} KiB in {:.1} s, {:.0} KiB/s)",
         rpi3::JTAG_KERNEL_ADDR,
         loaded / 1024,
         secs,
         loaded as f64 / 1024.0 / secs
-    );
-    follow_log(o, o.follow.unwrap_or(30))
+    ));
+    let follow = o.follow.unwrap_or(30);
+    steps.next(&format!(
+        "Kernel log for {follow} s (total so far {:.0} s)",
+        steps.elapsed_secs()
+    ));
+    follow_log(o, follow)
 }
 
 /// The kernel ELF matching `o.release`, and (VA of `VIBEOS_LOG`).

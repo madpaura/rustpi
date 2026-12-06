@@ -26,6 +26,7 @@ mod gpt;
 mod image;
 mod jtag;
 mod netserve;
+mod progress;
 mod qemu;
 mod qmp;
 mod relay;
