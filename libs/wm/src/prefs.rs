@@ -12,6 +12,8 @@
 //! | `clock_24h` | the same booleans | `true` |
 //! | `scale` | UI scale in percent: `100`, `125`, `150`, `175`, `200` | `100` |
 //! | `resolution` | screen mode `WIDTHxHEIGHT` (`1920x1200`) | the mode the display booted in |
+//! | `sound_output` | `auto`, `headphones`, `hdmi` | `auto` |
+//! | `volume` | percent, `0`..`100` (an optional `%`) | `100` |
 //!
 //! Parsing is total and tolerant: garbage (binary bytes, lines without `=`, bad values, a file
 //! larger than [`MAX_FILE`]) is skipped with a warning and the setting keeps its default, so
@@ -52,6 +54,13 @@ pub const KEY_CLOCK_24H: &str = "clock_24h";
 pub const KEY_SCALE: &str = "scale";
 /// Key of the screen resolution.
 pub const KEY_RESOLUTION: &str = "resolution";
+/// Key of the sound output.
+pub const KEY_SOUND_OUTPUT: &str = "sound_output";
+/// Key of the sound volume.
+pub const KEY_VOLUME: &str = "volume";
+
+/// The file's names for the sound outputs, by [`Settings::sound_output`] value.
+pub const SOUND_OUTPUT_NAMES: [&str; 3] = ["auto", "headphones", "hdmi"];
 
 const HEADER: &str =
     "# vibeOS desktop preferences (written by the Settings app; edits are kept).\n";
@@ -282,6 +291,11 @@ pub fn entry(s: &Setting) -> (&'static str, String) {
         Setting::Clock24h(v) => (KEY_CLOCK_24H, b(*v)),
         Setting::Scale(v) => (KEY_SCALE, format!("{}", v)),
         Setting::Resolution { w, h } => (KEY_RESOLUTION, format!("{}x{}", w, h)),
+        Setting::SoundOutput(v) => (
+            KEY_SOUND_OUTPUT,
+            String::from(SOUND_OUTPUT_NAMES.get(*v as usize).copied().unwrap_or("auto")),
+        ),
+        Setting::Volume(v) => (KEY_VOLUME, format!("{}", v)),
     }
 }
 
@@ -336,6 +350,20 @@ pub fn apply_file(p: &Prefs, s: &mut Settings, warnings: &mut Vec<String>) {
         match parse_resolution(v) {
             Some(r) => s.resolution = r,
             None => bad(KEY_RESOLUTION, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_SOUND_OUTPUT) {
+        let low = v.to_ascii_lowercase();
+        match SOUND_OUTPUT_NAMES.iter().position(|n| *n == low) {
+            Some(k) => s.sound_output = k as u8,
+            None => bad(KEY_SOUND_OUTPUT, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_VOLUME) {
+        let t = v.trim();
+        match parse_int(t.strip_suffix('%').unwrap_or(t).trim_end()) {
+            Some(n) if (0..=100).contains(&n) => s.volume = n as u8,
+            _ => bad(KEY_VOLUME, v),
         }
     }
 }
@@ -594,6 +622,21 @@ mod tests {
         );
         assert_eq!(o, Overrides::default());
         assert_eq!(w.len(), 4);
+    }
+
+    #[test]
+    fn sound_keys() {
+        let r = resolve(Some(b"sound_output = Headphones\nvolume = 35%\n"), &Overrides::default());
+        assert!(r.file_warnings.is_empty(), "{:?}", r.file_warnings);
+        assert_eq!((r.settings.sound_output, r.settings.volume), (vibe_proto::SOUND_HEADPHONES, 35));
+        let r = resolve(Some(b"sound_output = spdif\nvolume = 101\n"), &Overrides::default());
+        assert_eq!(r.file_warnings.len(), 2);
+        assert_eq!((r.settings.sound_output, r.settings.volume), (vibe_proto::SOUND_AUTO, 100));
+        let mut p = Prefs::default();
+        store(&mut p, &Setting::SoundOutput(vibe_proto::SOUND_HDMI));
+        store(&mut p, &Setting::Volume(0));
+        let r = resolve(Some(p.to_text().as_bytes()), &Overrides::default());
+        assert_eq!((r.settings.sound_output, r.settings.volume), (vibe_proto::SOUND_HDMI, 0));
     }
 
     #[test]

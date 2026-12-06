@@ -1,5 +1,5 @@
-//! settings: the vibeOS Settings app — appearance, display, network, keyboard, date & time,
-//! storage, about.
+//! settings: the vibeOS Settings app — appearance, display, sound, network, bluetooth, remote
+//! login, keyboard, date & time, storage, about.
 //!
 //! Every control talks to the compositor through `vibe_app`'s settings API: a change is a
 //! `SetSetting` request, applied to the whole desktop at once and saved by the compositor in
@@ -12,6 +12,7 @@
 //! not the compositor, and a half-typed address must not be applied (see its module docs).
 //! The Remote Login page (`remote`) manages the SSH server through init (see its module docs).
 //! The Bluetooth page (`bluetooth`) scans, pairs and forgets devices through the kernel.
+//! The Sound page (`sound`) picks the output and volume (desktop settings the Video app follows).
 
 #![no_std]
 #![no_main]
@@ -24,6 +25,7 @@ mod network;
 mod pages;
 mod preview;
 mod remote;
+mod sound;
 mod wifi;
 
 use alloc::format;
@@ -40,9 +42,10 @@ use pages::Ids;
 vibe_rt::entry!(main);
 
 /// Sidebar sections, in order.
-pub const SECTIONS: [(&str, Icon); 9] = [
+pub const SECTIONS: [(&str, Icon); 10] = [
     ("Appearance", Icon::Sun),
     ("Display", Icon::Grid),
+    ("Sound", Icon::Volume),
     ("Network", Icon::Network),
     ("Bluetooth", Icon::Bluetooth),
     ("Remote Login", Icon::Terminal),
@@ -51,11 +54,11 @@ pub const SECTIONS: [(&str, Icon); 9] = [
     ("Storage", Icon::Folder),
     ("About", Icon::Info),
 ];
-const NETWORK: usize = 2;
-const BLUETOOTH: usize = 3;
-const REMOTE: usize = 4;
-const DATE_TIME: usize = 6;
-const STORAGE: usize = 7;
+const NETWORK: usize = 3;
+const BLUETOOTH: usize = 4;
+const REMOTE: usize = 5;
+const DATE_TIME: usize = 7;
+const STORAGE: usize = 8;
 
 #[derive(Clone)]
 pub enum Msg {
@@ -74,6 +77,8 @@ pub enum Msg {
     OpenAbout,
     Resolution(usize),
     Scale(usize),
+    SoundOutput(usize),
+    Volume(f32),
     Net(network::NetMsg),
     Remote(remote::RemoteMsg),
     Bt(bluetooth::BtMsg),
@@ -244,6 +249,7 @@ impl SettingsApp {
         ui.set_text(self.ids.offset_value, &clock::offset_text(s.tz_minutes));
         ui.set_text(self.ids.zone_caption, &clock::zone_caption(s.tz_minutes));
         ui.set_checked(self.ids.clock24, s.clock_24h);
+        sound::apply(ui, &self.ids.sound, s);
         self.apply_display(ui);
         let s = &self.settings;
         let (tz, h24) = (s.tz_minutes, s.clock_24h);
@@ -547,6 +553,18 @@ impl App for SettingsApp {
                 {
                     vibe_rt::println!("settings: scale {} requested", p);
                     self.set(Setting::Scale(p));
+                }
+            }
+            Msg::SoundOutput(i) => {
+                if i <= vibe_app::SOUND_HDMI as usize && i as u8 != self.settings.sound_output {
+                    vibe_rt::println!("settings: sound output {} requested", i);
+                    self.set(Setting::SoundOutput(i as u8));
+                }
+            }
+            Msg::Volume(v) => {
+                let v = (v.max(0.0) as u8).min(100);
+                if v != self.settings.volume {
+                    self.set(Setting::Volume(v));
                 }
             }
             Msg::Net(m) => {

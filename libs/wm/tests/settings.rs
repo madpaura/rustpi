@@ -140,6 +140,8 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             boot_resolution: vibe_proto::Resolution::new(1280, 800),
             fixed_resolution: false,
             modes: Vec::new(),
+            sound_output: vibe_proto::SOUND_AUTO,
+            volume: 100,
         }
     );
 

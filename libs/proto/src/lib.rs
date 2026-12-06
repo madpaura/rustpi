@@ -98,7 +98,8 @@
 //! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
 //! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
 //! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle), `VideoShow` (22), `VideoStop`
-//! (23).
+//! (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
+//! end of `FullSettings`.
 //!
 //! ## Display: resolution and UI scale
 //!
@@ -702,7 +703,18 @@ pub struct Settings {
     /// The modes the display lists (a monitor behind firmware: what it and the link support),
     /// at most [`MAX_DISPLAY_MODES`]; empty: any of [`MODES`].
     pub modes: Vec<Resolution>,
+    /// Where sound goes: one of [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`].
+    pub sound_output: u8,
+    /// Sound volume in percent, `0..=100` (0: silent).
+    pub volume: u8,
 }
+
+/// [`Settings::sound_output`]: the firmware chooses (HDMI when the monitor takes sound).
+pub const SOUND_AUTO: u8 = 0;
+/// [`Settings::sound_output`]: the headphone jack.
+pub const SOUND_HEADPHONES: u8 = 1;
+/// [`Settings::sound_output`]: HDMI.
+pub const SOUND_HDMI: u8 = 2;
 
 impl Default for Settings {
     /// The built-in defaults: light, US layout, UTC, animations on, 24-hour clock, 100 %,
@@ -719,6 +731,8 @@ impl Default for Settings {
             boot_resolution: Resolution::default(),
             fixed_resolution: false,
             modes: Vec::new(),
+            sound_output: SOUND_AUTO,
+            volume: 100,
         }
     }
 }
@@ -734,6 +748,8 @@ impl Settings {
             Setting::Clock24h(v) => self.clock_24h = *v,
             Setting::Scale(v) => self.scale = *v,
             Setting::Resolution { w, h } => self.resolution = Resolution::new(*w, *h),
+            Setting::SoundOutput(v) => self.sound_output = *v,
+            Setting::Volume(v) => self.volume = *v,
         }
     }
 
@@ -771,6 +787,11 @@ pub enum Setting {
         /// Height.
         h: u16,
     },
+    /// Where sound goes: [`SOUND_AUTO`], [`SOUND_HEADPHONES`] or [`SOUND_HDMI`] (others are
+    /// rejected).
+    SoundOutput(u8),
+    /// Sound volume in percent, `0..=100` (more is rejected).
+    Volume(u8),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1383,6 +1404,14 @@ impl Setting {
                 w.u16(*width);
                 w.u16(*h);
             }
+            Setting::SoundOutput(v) => {
+                w.u8(7);
+                w.u8(*v);
+            }
+            Setting::Volume(v) => {
+                w.u8(8);
+                w.u8(*v);
+            }
         }
         Ok(())
     }
@@ -1396,6 +1425,8 @@ impl Setting {
             4 => Setting::Clock24h(r.bool()?),
             5 => Setting::Scale(r.u16()?),
             6 => Setting::Resolution { w: r.u16()?, h: r.u16()? },
+            7 => Setting::SoundOutput(r.u8()?),
+            8 => Setting::Volume(r.u8()?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1823,6 +1854,8 @@ impl Event {
                     w.u16(m.width);
                     w.u16(m.height);
                 }
+                w.u8(settings.sound_output);
+                w.u8(settings.volume);
             }
             Event::VideoSupport { ok } => {
                 w.u8(18);
@@ -1908,6 +1941,8 @@ impl Event {
                         }
                         v
                     },
+                    sound_output: r.u8()?,
+                    volume: r.u8()?,
                 },
             },
             18 => Event::VideoSupport { ok: r.bool()? },

@@ -10,6 +10,10 @@
 //! touches the CPU: the decoder writes it into shared memory and the compositor has the display
 //! scale and convert it under a transparent hole in the window. Elsewhere it is converted from
 //! I420 into the canvas. Space plays/pauses, left/right seek 10 s.
+//!
+//! Sound ([`sound`]: the movie's AAC track, or a WAV file) follows the desktop's sound settings
+//! (Settings -> Sound), live: O cycles the output (automatic, headphone jack, HDMI) and up/down
+//! change the volume in 10 % steps, for the whole desktop. The window's clock is the sound's.
 
 #![no_std]
 #![no_main]
@@ -19,13 +23,14 @@ extern crate alloc;
 mod decoder;
 mod gpumem;
 mod player;
+mod sound;
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use vibe_app::dialogs::{DialogMsg, Dialogs, FileDialog};
-use vibe_app::{Context, WindowOptions};
+use vibe_app::{Context, SOUND_HDMI, SOUND_HEADPHONES, Setting, Settings, WindowOptions};
 use vibe_gfx::yuv::{I420, draw_i420};
 use vibe_rt::abi::obj;
 use vibe_rt::time::{Duration, Instant};
@@ -47,6 +52,8 @@ enum Msg {
     Canvas(CanvasEvent),
     /// The compositor's answer: the display has a video plane.
     VideoSupport(bool),
+    /// The desktop settings (sound output and volume).
+    Settings(Settings),
 }
 
 impl From<DialogMsg> for Msg {
@@ -68,15 +75,18 @@ struct Player {
     /// Pictures go to the display's video plane (`None`: the compositor did not answer yet).
     zero_copy: Option<bool>,
     shared: Option<Arc<Shared>>,
-    /// The decode thread (joined when it is replaced and when the window closes: it gives the
-    /// hardware decoder back on its way out).
-    thread: Option<thread::JoinHandle<()>>,
+    /// The decode threads, pictures and sound (joined when they are replaced and when the
+    /// window closes: they give the hardware back on their way out).
+    threads: Vec<thread::JoinHandle<()>>,
     /// The picture on screen, and (zero copy) the one before it: its buffer may still be read
     /// until the display takes the new one.
     current: Option<Frame>,
     previous: Option<Frame>,
     /// Show the next picture at once (a start, a seek).
     first: bool,
+    /// The desktop's sound output and volume (`None` until the compositor reports them);
+    /// O and the Up/Down keys change them for the whole desktop, as Settings -> Sound does.
+    sound: Option<(u8, u8)>,
     /// Zero copy: the window area the picture was last shown in.
     video_area: Option<vibe_gfx::Rect>,
     playing: bool,
@@ -105,8 +115,18 @@ fn fmt_time(us: i64) -> String {
 }
 
 impl Player {
+    /// The sound threads' form of the desktop's sound settings.
+    fn sound_state(&self) -> (vibe_rt::audio::Dest, i32) {
+        let (out, vol) = self.sound.unwrap_or((vibe_app::SOUND_AUTO, 100));
+        (
+            vibe_rt::audio::Dest::from_setting(out),
+            vibe_rt::audio::volume_centi_db(vol),
+        )
+    }
+
     fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> Player {
         cx.video_query(Msg::VideoSupport);
+        cx.watch_settings(|s| Msg::Settings(s.clone()));
         let mut ids = [WidgetId::default(); 6];
         ui.build(|b| {
             b.column().fill().children(|b| {
@@ -149,11 +169,12 @@ impl Player {
             cx: cx.clone(),
             zero_copy: None,
             shared: None,
-            thread: None,
+            threads: Vec::new(),
             current: None,
             previous: None,
             first: true,
             video_area: None,
+            sound: None,
             playing: false,
             base_us: 0,
             started: Instant::now(),
@@ -185,12 +206,28 @@ impl Player {
             FileDialog::open()
                 .title("Open a Video")
                 .dir("/data/videos")
-                .filter("Videos", &["mp4", "m4v", "mov"]),
+                .filter("Videos and sound", &["mp4", "m4v", "mov", "wav"]),
             Msg::Opened,
         );
     }
 
+    /// The playback position: the sound being heard when there is sound (interpolated since it
+    /// was measured), else the wall clock since play was pressed.
     fn position(&self) -> i64 {
+        if let Some(s) = &self.shared
+            && let Some((us, at)) = s.state.lock().audio_clock
+        {
+            let us = if self.playing {
+                us + at.elapsed().as_micros() as i64
+            } else {
+                us
+            };
+            return if self.duration_us > 0 {
+                us.min(self.duration_us)
+            } else {
+                us
+            };
+        }
         if self.playing {
             self.base_us + self.started.elapsed().as_micros() as i64
         } else {
@@ -198,11 +235,18 @@ impl Player {
         }
     }
 
+    fn set_paused(&self, paused: bool) {
+        if let Some(s) = &self.shared {
+            s.state.lock().paused = paused;
+            s.cv.notify_all();
+        }
+    }
+
     fn stop_thread(&mut self) {
         if let Some(s) = self.shared.take() {
             s.stop();
         }
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -227,14 +271,36 @@ impl Player {
             return;
         };
         let shared = Shared::new();
-        shared.state.lock().zero_copy = self.zero_copy;
+        {
+            let mut s = shared.state.lock();
+            s.zero_copy = self.zero_copy;
+            s.sound = self.sound_state();
+        }
         let s2 = shared.clone();
         let p2 = path.clone();
-        match thread::spawn(move || player::run(s2, res, p2)) {
-            Ok(t) => self.thread = Some(t),
+        let wav = path.to_ascii_lowercase().ends_with(".wav");
+        let sound_res = if wav {
+            None
+        } else {
+            res.duplicate(vibe_rt::abi::rights::SAME).ok()
+        };
+        match thread::spawn(move || {
+            if wav {
+                sound::run_wav(s2, res, p2)
+            } else {
+                player::run(s2, res, p2)
+            }
+        }) {
+            Ok(t) => self.threads.push(t),
             Err(_) => {
                 ui.set_text(self.status, "Cannot start the decoder thread");
                 return;
+            }
+        }
+        if let Some(r) = sound_res {
+            let (s3, p3) = (shared.clone(), path.clone());
+            if let Ok(t) = thread::spawn(move || sound::run_movie(s3, r, p3)) {
+                self.threads.push(t);
             }
         }
         println!("video: playing {}", path);
@@ -266,8 +332,10 @@ impl Player {
         if self.playing {
             self.base_us = self.position();
             self.playing = false;
+            self.set_paused(true);
             self.tick_gen = self.tick_gen.wrapping_add(1);
         } else {
+            self.set_paused(false);
             if self.base_us >= self.duration_us && self.duration_us > 0 {
                 // At the end: play again from the start.
                 self.seek_to(ui, 0);
@@ -400,8 +468,11 @@ impl Player {
             self.set_play_icon(ui);
             return;
         }
+        let sound_only = shared.state.lock().info.as_ref().is_some_and(|i| !i.video);
         let wait_ms = match next_pts {
             Some(p) => ((p - self.position()) / 1000).clamp(1, 40) as u64,
+            // Sound only: the clock and the slider, a few times a second.
+            None if sound_only => 200,
             None => 10,
         };
         self.schedule(ui, wait_ms);
@@ -496,6 +567,21 @@ impl App for Player {
             Msg::Canvas(CanvasEvent::PointerUp { .. }) => self.toggle(ui),
             Msg::Canvas(CanvasEvent::KeyDown { key, .. }) => match key {
                 Key::Char(' ') => self.toggle(ui),
+                Key::Char('o') | Key::Char('O') => {
+                    if let Some((out, _)) = self.sound {
+                        self.cx.set_setting(Setting::SoundOutput((out + 1) % 3));
+                    }
+                }
+                Key::Up | Key::Down => {
+                    if let Some((_, vol)) = self.sound {
+                        let v = if key == Key::Up {
+                            (vol + 10).min(100) / 10 * 10
+                        } else {
+                            vol.saturating_sub(1) / 10 * 10
+                        };
+                        self.cx.set_setting(Setting::Volume(v));
+                    }
+                }
                 Key::Left => {
                     let p = self.position();
                     self.seek_to(ui, p - 10_000_000);
@@ -507,7 +593,34 @@ impl App for Player {
                 _ => {}
             },
             Msg::Canvas(_) => {}
+            Msg::Settings(st) => {
+                let new = (st.sound_output, st.volume);
+                let old = self.sound.replace(new);
+                if old.is_some_and(|o| o != new) {
+                    let text = sound_text(new);
+                    println!("video: sound: {}", text);
+                    ui.set_text(self.status, &alloc::format!("Sound: {text}"));
+                }
+                if let Some(s) = &self.shared {
+                    s.state.lock().sound = self.sound_state();
+                    s.cv.notify_all();
+                }
+            }
         }
+    }
+}
+
+/// "headphone jack, 70 %".
+fn sound_text((out, vol): (u8, u8)) -> String {
+    let name = match out {
+        SOUND_HEADPHONES => "headphone jack",
+        SOUND_HDMI => "HDMI",
+        _ => "automatic (HDMI if the monitor takes sound)",
+    };
+    if vol == 0 {
+        alloc::format!("{name}, muted")
+    } else {
+        alloc::format!("{name}, {vol} %")
     }
 }
 

@@ -76,12 +76,18 @@ libs/mp4/      vibe-mp4      MP4 (ISO BMFF) reading: the movie box, tracks, samp
                              Annex B conversion, AAC `esds`/AudioSpecificConfig (pure library; checked against ffprobe)
 libs/mmal/     vibe-mmal     the Raspberry Pi firmware's MMAL message protocol (components, ports, formats, buffers,
                              events) over its `mmal` VCHIQ service (pure library)
+libs/aac/      vibe-aac      AAC-LC decoder (ISO/IEC 14496-3; pure library, f32): raw frames from MP4 to 16-bit PCM,
+                             mono or stereo (more channels mixed down); M/S and intensity stereo, noise substitution,
+                             TNS, pulses, both window shapes; Main/SSR/LTP refused, HE-AAC decodes its AAC-LC core.
+                             Its tables are the standard's numbers; `cargo test -p vibe-aac -- --ignored` compares it
+                             with the host's ffmpeg on encoded test signals
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
                              std-like sockets and the DNS resolver (`net`), TLS streams and the trust store
                              (`tls`), command-line plumbing (`cli`),
                              working directory and variables (`env`), terminal sessions and `capture`
                              (`session`), the line editor (`lineedit`), service control with init
-                             (`initctl`: client, sshd's reporter, and the manager init runs)
+                             (`initctl`: client, sshd's reporter, and the manager init runs), sound output on the
+                             Pi (`audio`: the firmware's `AUDS` VCHIQ service, paced by its completions)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
@@ -91,7 +97,8 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and installed
                              as /bin/<name> in the system image; `video` plays H.264 MP4 on the Pi's hardware
-                             decoder (launcher "Video", capability `media`)
+                             decoder with its AAC sound (or a WAV file), the pictures timed by the sound's clock
+                             (launcher "Video", capability `media`)
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
@@ -260,9 +267,15 @@ userspace).
   a client registers `VC_BUFFER` pictures and shows one per frame in an area of its window; the compositor
   leaves that area transparent while the window is whole and still, and puts the topmost videos on the
   display's video planes. The Video app decodes into them (zero copy, no CPU per picture) and falls back to
-  converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default) holds
-  one 1080p and one 720p decoder: the app asks it (`GCMD` `get_mem reloc`) and refuses a video that
-  would not fit, since a starved decoder blocks the firmware's media service until a reboot.
+  converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default, 128 on
+  the RustPi card: 1080p takes ~30 MiB, 720p ~16) limits the decoders: the app asks it (`GCMD`
+  `get_mem reloc`) and refuses a video that would not fit, since a starved decoder blocks the
+  firmware's media service until a reboot.
+- **Sound** settings (`Settings::sound_output`: automatic/headphone jack/HDMI, `Settings::volume` in
+  percent; `Setting::SoundOutput`/`Setting::Volume`, keys `sound_output`/`volume` in desktop.conf) are
+  desktop settings like the theme: Settings -> Sound sets them, the Video app follows them live (and
+  changes them: O cycles the output, up/down the volume). `vibe_rt::audio::volume_centi_db` is the curve
+  (60 log10(p/100) dB).
 - `vibe-gfx` is pure computation (no syscalls, no globals) so it is unit-tested and benchmarked on the host.
 - **UI scale** (100/125/150/175/200 %, a desktop setting like the resolution): sizes given to the toolkit
   (builder widths, paddings, icon sizes, `WindowOptions`) are *logical* units; `vibe_ui::Scale::px` turns

@@ -47,6 +47,7 @@ pub struct Ids {
     pub net: crate::network::NetIds,
     pub remote: crate::remote::RemoteIds,
     pub bt: crate::bluetooth::BtIds,
+    pub sound: crate::sound::SoundIds,
 }
 
 /// The UI scales offered, as on the segmented control.
@@ -137,6 +138,8 @@ pub fn build(ui: &mut Ui<Msg>, s: &Settings) -> Ids {
                     let p = appearance(b, &mut ids, s);
                     ids.pages.push(p);
                     let p = display(b, &mut ids, s);
+                    ids.pages.push(p);
+                    let p = crate::sound::build(b, &mut ids.sound, s, is_pi());
                     ids.pages.push(p);
                     let p = crate::network::build(b, &mut ids.net);
                     ids.pages.push(p);
@@ -436,6 +439,14 @@ fn storage(b: &mut Builder<'_, Msg>, ids: &mut Ids) -> WidgetId {
             });
         },
     )
+}
+
+/// Running on a Raspberry Pi (the only board with a sound output so far).
+fn is_pi() -> bool {
+    sysinfo::hardware()
+        .unwrap_or_default()
+        .iter()
+        .any(|(k, v)| k == "board.model" && v.contains("Raspberry Pi"))
 }
 
 fn about(b: &mut Builder<'_, Msg>, logo: &mut WidgetId) -> WidgetId {

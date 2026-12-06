@@ -103,6 +103,8 @@ fn events() -> Vec<Event> {
                 boot_resolution: Resolution::new(1280, 800),
                 fixed_resolution: true,
                 modes: vec![Resolution::new(1280, 720), Resolution::new(1920, 1080)],
+                sound_output: SOUND_HDMI,
+                volume: 0,
             },
         },
     ]
@@ -289,7 +291,7 @@ fn settings_messages() {
     Request::GetSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [16]);
     // Unknown setting tag, bad bool, over-long layout name.
-    assert_eq!(Request::decode(&[17, 7, 0], &[]), Err(DecodeError::BadValue));
+    assert_eq!(Request::decode(&[17, 9, 0], &[]), Err(DecodeError::BadValue));
     assert_eq!(Request::decode(&[17, 0, 2], &[]), Err(DecodeError::BadValue));
     let long = Request::SetSetting { setting: Setting::Layout("x".repeat(MAX_LAYOUT_NAME + 1)) };
     assert_eq!(long.encode(&mut b, &mut h), Err(EncodeError::TooLong));
@@ -309,6 +311,8 @@ fn settings_messages() {
         Setting::Clock24h(false),
         Setting::Scale(125),
         Setting::Resolution { w: 1440, h: 900 },
+        Setting::SoundOutput(SOUND_HEADPHONES),
+        Setting::Volume(70),
     ] {
         s.apply(&c);
     }
@@ -325,6 +329,8 @@ fn settings_messages() {
             boot_resolution: Resolution::default(),
             fixed_resolution: false,
             modes: Vec::new(),
+            sound_output: SOUND_HEADPHONES,
+            volume: 70,
         }
     );
     // Settings events are not about a window.
@@ -364,6 +370,15 @@ fn display_settings() {
     assert!(display_resolution_allowed(r(1280, 720), r(1920, 1080), r(1920, 1080), &l.modes));
     assert!(!display_resolution_allowed(r(2560, 1440), r(1920, 1080), r(1920, 1080), &l.modes));
     assert!(display_resolution_allowed(r(2560, 1440), r(1920, 1080), r(1920, 1080), &[]));
+    // Sound settings: tags 7 and 8, the last two bytes of FullSettings.
+    Request::SetSetting { setting: Setting::SoundOutput(SOUND_HEADPHONES) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 7, 1]);
+    Request::SetSetting { setting: Setting::Volume(40) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 8, 40]);
+    let snd = Settings { sound_output: SOUND_HDMI, volume: 55, ..s.clone() };
+    Event::FullSettings { settings: snd.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b[b.len() - 2..], [2, 55]);
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: snd }));
     // Too many modes: refused both ways.
     let many = Settings { modes: vec![r(800, 600); MAX_DISPLAY_MODES + 1], ..s.clone() };
     assert!(Event::FullSettings { settings: many }.encode(&mut b, &mut h).is_err());

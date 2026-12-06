@@ -120,7 +120,7 @@ fn launch(s: &mut Session, query: &str, shown: &str) -> Result<(), String> {
 }
 
 // Settings → Network at 100 %, relative to the content origin.
-const SIDEBAR_NETWORK: (i32, i32) = (80, 71 + 38 * 2);
+const SIDEBAR_NETWORK: (i32, i32) = (80, 71 + 38 * 3);
 const SEG_AUTO: (i32, i32) = (370, 367);
 const SEG_MANUAL: (i32, i32) = (626, 367);
 const ADDR_FIELD: (i32, i32) = (476, 411);

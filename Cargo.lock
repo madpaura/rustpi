@@ -381,6 +381,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-aac"
+version = "0.1.0"
+dependencies = [
+ "vibe-mp4",
+]
+
+[[package]]
 name = "vibe-abi"
 version = "0.1.0"
 
@@ -563,6 +570,7 @@ dependencies = [
 name = "video"
 version = "0.1.0"
 dependencies = [
+ "vibe-aac",
  "vibe-app",
  "vibe-gfx",
  "vibe-mmal",

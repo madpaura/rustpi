@@ -247,6 +247,11 @@ pub struct Config {
     pub tz_minutes: i32,
     /// 24-hour panel clock (`false`: 12-hour with AM/PM).
     pub clock_24h: bool,
+    /// Where sound goes ([`vibe_proto::Settings::sound_output`]; the engine only keeps and
+    /// reports it).
+    pub sound_output: u8,
+    /// Sound volume in percent ([`vibe_proto::Settings::volume`]).
+    pub volume: u8,
     /// Delay before key auto-repeat (ms).
     pub repeat_delay_ms: u16,
     /// Auto-repeat interval (ms).
@@ -275,6 +280,8 @@ impl Default for Config {
             clock: true,
             tz_minutes: 0,
             clock_24h: true,
+            sound_output: vibe_proto::SOUND_AUTO,
+            volume: 100,
             repeat_delay_ms: 500,
             repeat_interval_ms: 33,
             apps: Vec::new(),

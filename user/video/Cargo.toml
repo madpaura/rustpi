@@ -11,6 +11,7 @@ bench = false
 [dependencies]
 vibe-rt = { workspace = true }
 vibe-mp4 = { workspace = true }
+vibe-aac = { workspace = true }
 vibe-mmal = { workspace = true }
 vibe-app = { workspace = true }
 vibe-ui = { workspace = true }

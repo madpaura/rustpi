@@ -54,13 +54,15 @@ pub struct NewBuffer {
 pub struct Info {
     pub duration_us: i64,
     pub description: String,
+    /// There are pictures (else sound only).
+    pub video: bool,
 }
 
-#[derive(Default)]
 pub struct State {
     pub frames: VecDeque<Frame>,
-    /// A seek asked for (microseconds), and its generation.
+    /// A seek asked for (microseconds), and its generation; the sound thread's copy.
     pub seek: Option<i64>,
+    pub audio_seek: Option<i64>,
     pub generation: u32,
     pub quit: bool,
     /// Every picture up to the end is queued (or was shown).
@@ -72,6 +74,35 @@ pub struct State {
     /// Zero copy: buffers to register, and buffers the window no longer shows.
     pub new_buffers: Vec<NewBuffer>,
     pub released: Vec<usize>,
+    /// The window paused playback (the sound stops; pictures wait).
+    pub paused: bool,
+    /// The sound being heard: its position (microseconds) and when that was measured. The
+    /// window's clock follows it when there is sound.
+    pub audio_clock: Option<(i64, Instant)>,
+    /// Where the sound goes and its attenuation (hundredths of a dB): the desktop's sound
+    /// settings, applied while playing.
+    pub sound: (vibe_rt::audio::Dest, i32),
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            frames: VecDeque::new(),
+            seek: None,
+            audio_seek: None,
+            generation: 0,
+            quit: false,
+            ended: false,
+            error: None,
+            info: None,
+            zero_copy: None,
+            new_buffers: Vec::new(),
+            released: Vec::new(),
+            paused: false,
+            audio_clock: None,
+            sound: (vibe_rt::audio::Dest::Auto, 0),
+        }
+    }
 }
 
 impl State {
@@ -101,6 +132,7 @@ impl Shared {
         let mut s = self.state.lock();
         s.generation = s.generation.wrapping_add(1);
         s.seek = Some(us);
+        s.audio_seek = Some(us);
         let old: Vec<Frame> = s.frames.drain(..).collect();
         for f in &old {
             s.release(f);
@@ -117,7 +149,7 @@ impl Shared {
         self.cv.notify_all();
     }
 
-    fn fail(&self, e: String) {
+    pub fn fail(&self, e: String) {
         vibe_rt::println!("video: {}", e);
         self.state.lock().error = Some(e);
     }
@@ -188,6 +220,7 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
         .next_multiple_of(64 << 10);
     shared.state.lock().info = Some(Info {
         duration_us,
+        video: true,
         description: alloc::format!(
             "{}x{} H.264 {}, {} fps",
             avc.width,

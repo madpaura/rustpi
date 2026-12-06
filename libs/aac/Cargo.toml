@@ -1,0 +1,13 @@
+[package]
+name = "vibe-aac"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+
+[dev-dependencies]
+vibe-mp4 = { workspace = true }

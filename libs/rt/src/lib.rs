@@ -75,6 +75,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod audio;
 pub mod bt;
 pub mod vc;
 pub mod channel;

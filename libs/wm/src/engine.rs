@@ -70,6 +70,8 @@ pub struct Engine {
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
+    pub(crate) sound_output: u8,
+    pub(crate) volume: u8,
 
     pub(crate) fonts: Fonts,
     pub(crate) look: Look,
@@ -215,6 +217,8 @@ impl Engine {
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
+            sound_output: cfg.sound_output,
+            volume: cfg.volume.min(100),
             fonts,
             look,
             glyphs: GlyphCache::new(glyph_budget(scale)),
@@ -546,6 +550,8 @@ impl Engine {
             boot_resolution: res_of(self.boot_screen),
             fixed_resolution: self.fixed_resolution,
             modes: self.modes.clone(),
+            sound_output: self.sound_output,
+            volume: self.volume,
         }
     }
 
@@ -588,6 +594,28 @@ impl Engine {
                 let Some(k) = Scale::new(*v).filter(|_| vibe_proto::scale_allowed(res_of(self.screen), *v)) else { return false };
                 let c = k != self.look.s;
                 self.set_scale(k);
+                c
+            }
+            Setting::SoundOutput(v) => {
+                if *v > vibe_proto::SOUND_HDMI {
+                    return false;
+                }
+                let c = *v != self.sound_output;
+                self.sound_output = *v;
+                if c {
+                    self.broadcast_settings();
+                }
+                c
+            }
+            Setting::Volume(v) => {
+                if *v > 100 {
+                    return false;
+                }
+                let c = *v != self.volume;
+                self.volume = *v;
+                if c {
+                    self.broadcast_settings();
+                }
                 c
             }
             Setting::Resolution { w, h } => {

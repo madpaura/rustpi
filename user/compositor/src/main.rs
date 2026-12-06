@@ -275,6 +275,8 @@ fn main() -> i32 {
         software_cursor: opts.sw_cursor,
         tz_minutes: settings.tz_minutes,
         clock_24h: settings.clock_24h,
+        sound_output: settings.sound_output,
+        volume: settings.volume,
         apps: if opts.rustpi {
             // The About entry opens "About RustPi" there.
             apps.into_iter()
