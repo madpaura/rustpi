@@ -850,11 +850,19 @@ fn gdb(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
     let _ = server.wait();
     // gdb leaves the cores as it last saw them: halted, when it attached and quit (a `-batch`
     // run does). Put them back to work, so a quick look does not freeze the board.
-    let resume: Vec<String> = (0..4)
-        .flat_map(|c| [format!("targets bcm2837.cpu{c}"), "catch resume".into()])
+    // A new OpenOCD session does not know yet that a core is halted, and refuses a bare
+    // `resume` ("target not halted"): `halt` first makes the state known (a running core
+    // stops for an instant), as `peek` does.
+    let mut resume: Vec<String> = (0..4)
+        .flat_map(|c| [format!("targets bcm2837.cpu{c}"), "catch halt".into(), "catch resume".into()])
         .collect();
-    if let Err(e) = openocd(o, &resume, Duration::from_secs(20)) {
-        eprintln!("xtask: gdb: could not resume the cores: {e}");
+    resume.extend((0..4).map(|c| format!("echo \"STATE cpu{c} [bcm2837.cpu{c} curstate]\"")));
+    match openocd(o, &resume, Duration::from_secs(20)) {
+        Ok(out) if out.lines().any(|l| l.starts_with("STATE") && l.ends_with("halted")) => {
+            eprintln!("xtask: gdb: a core is still halted after resuming:\n{}", tail(&out, 4));
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("xtask: gdb: could not resume the cores: {e}"),
     }
     match st {
         Ok(s) if s.success() => Ok(ExitCode::SUCCESS),
