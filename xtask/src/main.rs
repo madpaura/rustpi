@@ -98,7 +98,9 @@ commands:
                         `--dev` for the dev one): target/vibeos/<profile>/rustpi-rpi3b.img and .img.gz
                         (boot partition with the firmware from firmware/rpi3, data partition that
                         fills the card at first boot); `-o FILE` to write it elsewhere, `--firmware
-                        DIR` for other boot firmware files
+                        DIR` for other boot firmware files, `--jtag` to keep the JTAG pins on
+                        (`rpi3-jtag log`/`gdb` on a card boot), `--remote-input` for `xtask input`,
+                        `capture` and `demo` (debug cards only: no authentication)
   rpi3-flash DEVICE     build that image and write it to an SD card (Linux: /dev/sdX or
                         /dev/mmcblkN, removable and unmounted; asks before erasing; `--image FILE`
                         writes an existing image, `--yes` skips the question)
@@ -719,16 +721,18 @@ fn check_rpi3(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
-/// `cargo xtask rpi3-image [--dev] [-o FILE] [build options]`: builds the card image; returns
-/// its path.
+/// `cargo xtask rpi3-image [--dev] [--jtag] [-o FILE] [build options]`: builds the card image;
+/// returns its path.
 fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
     let mut dev = false;
+    let mut jtag = false;
     let mut out = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
+            "--jtag" => jtag = true,
             "-o" | "--output" => {
                 out = Some(PathBuf::from(it.next().ok_or("-o needs a file name")?));
             }
@@ -747,7 +751,7 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
         .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
-    let img = rpi3card::image(&read(&kernel)?, &read(&system)?, &cmd, &boot_fw)?;
+    let img = rpi3card::image(&read(&kernel)?, &read(&system)?, &cmd, &boot_fw, jtag)?;
     let out = out.unwrap_or_else(|| {
         root()
             .join("target")
@@ -768,7 +772,7 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
         gz.display(),
         gz_len.div_ceil(1 << 20)
     );
-    eprintln!("xtask: command line \"{cmd}\"");
+    eprintln!("xtask: command line \"{cmd}\"{}", if jtag { ", JTAG pins on" } else { "" });
     eprintln!(
         "xtask: next: `cargo xtask rpi3-flash /dev/sdX` (Linux), or write the .img.gz with Raspberry Pi Imager / balenaEtcher"
     );

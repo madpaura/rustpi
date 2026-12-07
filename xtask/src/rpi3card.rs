@@ -58,6 +58,7 @@ pub fn image(
     system: &[u8],
     cmdline: &str,
     boot_firmware: &Path,
+    jtag: bool,
 ) -> Result<Vec<u8>, String> {
     let boot_sectors = BOOT_MIB << 11;
     let data_start = BOOT_START + boot_sectors;
@@ -73,7 +74,13 @@ pub fn image(
         })?;
         fat.add(f, d)?;
     }
-    fat.add("config.txt", crate::rpi3::CONFIG_TXT.as_bytes().to_vec())?;
+    // `--jtag`: the JTAG pins (GPIO 22-27) on, for `rpi3-jtag log`/`gdb` on a card boot.
+    let config = if jtag {
+        crate::rpi3::CONFIG_TXT.replace("arm_64bit=1\n", "arm_64bit=1\nenable_jtag_gpio=1\n")
+    } else {
+        String::from(crate::rpi3::CONFIG_TXT)
+    };
+    fat.add("config.txt", config.into_bytes())?;
     fat.add("cmdline.txt", format!("{cmdline}\n").into_bytes())?;
     fat.add("kernel8.img", kernel.to_vec())?;
     fat.add("system.img", system.to_vec())?;
@@ -290,7 +297,8 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, f.as_bytes()).unwrap();
         }
-        let img = image(b"KERNEL", &[7u8; 5000], CMDLINE, &dir).unwrap();
+        let img = image(b"KERNEL", &[7u8; 5000], CMDLINE, &dir, false).unwrap();
+        let jtag = image(b"KERNEL", &[7u8; 5000], CMDLINE, &dir, true).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(img.len(), (4 + BOOT_MIB as usize + DATA_MIB as usize) << 20);
         assert_eq!(img[510..512], [0x55, 0xaa]);
@@ -319,6 +327,14 @@ mod tests {
         );
         let cmd = String::from_utf8(r.read("/cmdline.txt").unwrap()).unwrap();
         assert!(cmd.contains("data=mmc0p2"), "{cmd}");
+        // JTAG pins: off on a release card, on with `--jtag`.
+        let config = |img: &[u8]| {
+            let r = crate::fat::Reader::new(&img[BOOT_START as usize * 512..data]).unwrap();
+            String::from_utf8(r.read("/config.txt").unwrap()).unwrap()
+        };
+        assert!(!config(&img).contains("enable_jtag_gpio"));
+        let c = config(&jtag);
+        assert!(c.starts_with("arm_64bit=1\nenable_jtag_gpio=1\n"), "{c}");
     }
 
     #[test]
