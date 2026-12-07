@@ -676,21 +676,26 @@ impl Dwc2 {
                 && o.target.ep == t.ep
                 && (t.ep_type == EpType::Control || o.dir_in == job.dir_in)
         };
-        let mut free = None;
-        for (c, ch) in self.channels.iter().enumerate() {
-            match ch.job.lock().as_ref() {
-                Some(o) if same(o) => return None,
-                Some(_) => {}
-                None => free = free.or(Some(c)),
+        loop {
+            let mut free = None;
+            for (c, ch) in self.channels.iter().enumerate() {
+                match ch.job.lock().as_ref() {
+                    Some(o) if same(o) => return None,
+                    Some(_) => {}
+                    None => free = free.or(Some(c)),
+                }
             }
+            let c = free?;
+            let mut g = self.channels[c].job.lock();
+            if g.is_none() {
+                *g = Some(job);
+                return Some(c);
+            }
+            // Taken between the look and the claim (the Ethernet receive thread re-arms all
+            // the time): look again now. Giving up here made the caller wait for the next
+            // channel to be freed (up to a second when traffic is light: a stalled sender, TCP
+            // retransmitting, uploads at half speed).
         }
-        let c = free?;
-        let mut g = self.channels[c].job.lock();
-        if g.is_some() {
-            return None; // taken meanwhile
-        }
-        *g = Some(job);
-        Some(c)
     }
 
     /// One synchronous transfer: `data` is sent (OUT) or filled (IN, returns the length

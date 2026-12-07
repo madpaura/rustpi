@@ -792,9 +792,19 @@ pub fn clock_wall() -> Result<u64> {
     ret(raw(sys::CLOCK_WALL, 0, 0, 0, 0, 0, 0))
 }
 
-/// Returns the step taken (ns, two's complement).
-pub fn clock_set(resource: u32, unix_ns: u64) -> Result<u64> {
-    ret(raw(sys::CLOCK_SET, resource as u64, unix_ns, 0, 0, 0, 0))
+/// Returns the step taken (ns; negative: the clock went back).
+pub fn clock_set(resource: u32, unix_ns: u64) -> Result<i64> {
+    let mut step = 0i64;
+    ret(raw(
+        sys::CLOCK_SET,
+        resource as u64,
+        unix_ns,
+        &mut step as *mut i64 as u64,
+        0,
+        0,
+        0,
+    ))?;
+    Ok(step)
 }
 
 #[cold]

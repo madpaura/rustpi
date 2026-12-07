@@ -167,8 +167,11 @@ pub struct Counters {
     pub rx_bytes: u64,
     pub tx_frames: u64,
     pub tx_bytes: u64,
-    /// Frames/packets discarded: malformed, bad checksum, not for us, queue overflow.
+    /// Frames/packets discarded that were for us: queue overflow, no memory, a forged source.
     pub rx_dropped: u64,
+    /// Frames/packets that were not for us, or in a protocol we do not speak (another host's
+    /// unicast, multicast we did not join, IPv6, LLDP...): ordinary LAN traffic, not losses.
+    pub rx_ignored: u64,
     pub tx_dropped: u64,
     pub rx_errors: u64,
     pub fragments_dropped: u64,
@@ -1766,13 +1769,13 @@ impl Stack {
             return;
         };
         if f.dst != mac && !f.dst.is_broadcast() {
-            self.counters.rx_dropped += 1;
+            self.counters.rx_ignored += 1;
             return;
         }
         match f.ethertype {
             eth::TYPE_ARP => self.arp_input(f.payload, now),
             eth::TYPE_IPV4 => self.ip_input(f.payload, false, now),
-            _ => self.counters.rx_dropped += 1,
+            _ => self.counters.rx_ignored += 1,
         }
     }
 
@@ -1855,7 +1858,11 @@ impl Stack {
             self.is_local_dst(h.dst)
                 || (self.addr.is_none() && h.proto == ipv4::PROTO_UDP && !h.dst.is_multicast())
         };
-        if !for_us || (!from_loopback && (h.src.is_loopback() || h.src.is_broadcast())) {
+        if !for_us {
+            self.counters.rx_ignored += 1;
+            return;
+        }
+        if !from_loopback && (h.src.is_loopback() || h.src.is_broadcast()) {
             self.counters.rx_dropped += 1;
             return;
         }
@@ -1864,7 +1871,7 @@ impl Stack {
             ipv4::PROTO_UDP => self.udp_input(&h, payload, now),
             ipv4::PROTO_TCP => self.tcp_input(&h, payload, now),
             _ => {
-                self.counters.rx_dropped += 1;
+                self.counters.rx_ignored += 1;
                 if !h.dst.is_broadcast() {
                     self.icmp_error(&h, b, icmp::CODE_PROTO_UNREACHABLE);
                 }

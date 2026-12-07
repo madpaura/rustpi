@@ -47,8 +47,13 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
             let p = proc::current();
             p.get::<crate::object::Resource>(hv(a[0])?, vibe_abi::rights::MANAGE)?;
             drop(p);
-            // The step, in ns (two's complement), for the caller's log.
-            rtc::set_wall(a[1]).map(|step| step as u64)
+            // The step goes out through a pointer: a clock set back gives a negative step, which
+            // as the result would read as an error code (`ntp` then gave up its hourly checks).
+            let step = rtc::set_wall(a[1])?;
+            if a[2] != 0 {
+                write_user(a[2] as usize, &(step as u64))?;
+            }
+            Ok(0)
         }
         _ => Err(Error::NOSYS),
     }

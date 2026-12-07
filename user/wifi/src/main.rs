@@ -183,10 +183,18 @@ impl App {
     }
 
     fn scan(&mut self) -> Vec<WifiNetwork> {
-        let _ = write!(self.io.out, "Scanning...");
-        self.flush();
+        // "Scanning..." then erased with `\r`: in a terminal only (a terminal session has a
+        // control channel); in a pipe or over SSH without a pty the rows would follow it on
+        // the same line.
+        let interactive = self.io.interrupt_handle().is_some();
+        if interactive {
+            let _ = write!(self.io.out, "Scanning...");
+            self.flush();
+        }
         let r = wifi::scan();
-        self.io.out.write_bytes(b"\r           \r");
+        if interactive {
+            self.io.out.write_bytes(b"\r           \r");
+        }
         match r {
             Ok(v) => {
                 for (i, n) in v.iter().enumerate() {

@@ -363,10 +363,12 @@ pub mod sys {
     /// the RTC (second resolution, interpolated with the monotonic clock). Errors:
     /// `UNSUPPORTED` (no RTC).
     pub const CLOCK_WALL: u64 = 120;
-    /// `clock_set(resource_h, unix_ns) -> 0`. Sets wall-clock time on a machine without a
-    /// hardware real-time clock (the Raspberry Pi: `/bin/ntp` calls it); the clock then runs on
-    /// the monotonic clock. Needs `rights::MANAGE` on a resource. Errors: `ACCESS`,
-    /// `UNSUPPORTED` (a hardware RTC keeps the time), `INVALID` (before 2020).
+    /// `clock_set(resource_h, unix_ns, step_out) -> 0`. Sets wall-clock time on a machine
+    /// without a hardware real-time clock (the Raspberry Pi: `/bin/ntp` calls it); the clock then
+    /// runs on the monotonic clock. `step_out` (0: none) receives the correction made, an `i64`
+    /// in ns (negative: the clock went back; 0 the first time). Needs `rights::MANAGE` on a
+    /// resource. Errors: `ACCESS`, `UNSUPPORTED` (a hardware RTC keeps the time), `INVALID`
+    /// (before 2020), `FAULT` (`step_out`).
     pub const CLOCK_SET: u64 = 121;
 
     /// Numbers up to here are reserved for more display/input/clock calls (`NOSYS` today).

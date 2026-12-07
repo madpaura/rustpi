@@ -106,6 +106,8 @@ pub struct Stats {
     pub tx: u64,
     /// Sends that had to wait for the firmware's credit, and the longest wait (us).
     pub credit_waits: u64,
+    /// Headers whose credit window made no sense (more than 0x40 ahead): two frames assumed.
+    pub bad_credit: u64,
     pub credit_wait_max_us: u64,
     /// Reads with no frame (empty FIFO at the first tag).
     pub empty: u64,
@@ -208,9 +210,15 @@ impl Bus {
             return Err(BusError::Protocol);
         }
         let max = f[9];
-        // A credit window wider than 0x40 is a firmware glitch: ignore it.
         if max.wrapping_sub(self.tx_seq) <= 0x40 {
             self.tx_max = max;
+        } else {
+            // A window wider than 0x40 is not a credit the firmware means (its counter went
+            // elsewhere). Ignoring it kept the old maximum: out of credit then, every send
+            // waited its 2 s and failed ("send failed: Timeout", over and over). Linux's
+            // brcmfmac assumes two frames instead and lets the next header correct it.
+            self.stats.bad_credit += 1;
+            self.tx_max = self.tx_seq.wrapping_add(2);
         }
         let doff = f[7] as usize;
         if doff < SW_HEADER || doff > len {

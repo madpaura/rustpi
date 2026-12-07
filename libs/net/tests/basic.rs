@@ -390,3 +390,48 @@ fn interface_replaced() {
     let (k, _) = n.s(1).recv_from(b, &mut buf).unwrap();
     assert_eq!(&buf[..k], b"moved");
 }
+
+/// Ordinary LAN traffic that is not ours (another host's unicast, IPv6, IPv4 multicast) is
+/// counted as ignored, not as dropped: `dropped` stays a count of losses.
+#[test]
+fn traffic_not_for_us_is_ignored_not_dropped() {
+    let mut s = Stack::new(Config::default(), &common::seed(3), 0);
+    let me = MacAddr([2, 0, 0, 0, 0, 1]);
+    assert!(s.attach_interface(me, 1500));
+    s.configure_static(Some((ip(1), 24)), None, &[]).unwrap();
+    let frame = |dst: [u8; 6], ethertype: u16, payload: &[u8]| {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&[2, 0, 0, 0, 0, 9]);
+        f.extend_from_slice(&ethertype.to_be_bytes());
+        f.extend_from_slice(payload);
+        f.resize(f.len().max(60), 0);
+        f
+    };
+    // Another host's unicast; an IPv6 multicast (neighbour discovery's kind).
+    s.ingest(&frame([2, 0, 0, 0, 0, 7], 0x0800, &[0x45; 40]), 0);
+    s.ingest(&frame([0x33, 0x33, 0, 0, 0, 1], 0x86dd, &[0x60; 40]), 0);
+    // An IPv6 frame broadcast, then an IPv4 UDP datagram to 239.255.255.250 (SSDP), broadcast.
+    s.ingest(&frame([0xff; 6], 0x86dd, &[0x60; 40]), 0);
+    let mut ip4 = vec![
+        0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 9, 239, 255, 255, 250,
+    ];
+    let sum = !ipv4_checksum(&ip4);
+    ip4[10..12].copy_from_slice(&sum.to_be_bytes());
+    ip4.extend_from_slice(&[0x07, 0x6c, 0x07, 0x6c, 0, 8, 0, 0]);
+    s.ingest(&frame([0xff; 6], 0x0800, &ip4), 0);
+    let c = s.info().counters;
+    assert_eq!(c.rx_ignored, 4, "{c:?}");
+    assert_eq!(c.rx_dropped, 0, "{c:?}");
+}
+
+fn ipv4_checksum(h: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for w in h.chunks(2) {
+        sum += u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)]));
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}

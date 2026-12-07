@@ -76,7 +76,7 @@ pub fn wall_clock_ns() -> crate::Result<u64> {
 /// Sets wall-clock time (machines without a hardware RTC; `resource` needs `MANAGE`).
 /// Returns the step taken in ns (0 the first time). `UNSUPPORTED`: a hardware RTC keeps it.
 pub fn set_wall_clock(resource: &crate::handle::Handle, unix_ns: u64) -> crate::Result<i64> {
-    sys::clock_set(resource.raw(), unix_ns).map(|v| v as i64)
+    sys::clock_set(resource.raw(), unix_ns)
 }
 
 /// A broken-down UTC date and time.

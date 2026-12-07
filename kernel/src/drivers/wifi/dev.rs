@@ -231,6 +231,12 @@ impl Wlan {
                 if bus.stats != shown && shown_at.elapsed() >= Duration::from_secs(10) {
                     let s = bus.stats;
                     let irqs = self.irqs.load(Ordering::Relaxed);
+                    if s.bad_credit != shown.bad_credit {
+                        warn!(
+                            "wifi: {} header(s) with a credit window that made no sense: two frames assumed",
+                            s.bad_credit - shown.bad_credit
+                        );
+                    }
                     crate::debug!(
                         "wifi: stats rx ctl {} ev {} data {} glom {} other {} rxfail {} | tx {} credit-waits {} (max {} us) | irqs {} missed {} rx-dropped {}",
                         s.rx[0] - shown.rx[0],
