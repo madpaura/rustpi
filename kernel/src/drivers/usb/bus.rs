@@ -18,7 +18,7 @@ use core::time::Duration;
 
 use super::dwc2::{Dwc2, EpType, Pid, Target, XferError};
 use super::{hid, smsc95xx, storage};
-use crate::sync::Event;
+use crate::sync::{Event, Mutex};
 use crate::{info, sched, warn};
 use vibe_usb::desc::{
     Configuration, DeviceDescriptor, HubDescriptor, PortStatus, Speed, TransferType, class,
@@ -121,8 +121,20 @@ pub fn run(hc: &'static Dwc2) -> ! {
     }
 }
 
-/// One control transfer: setup, optional data stage, status stage.
+/// Control transfers in progress, by device address modulo the array's length (two devices
+/// sharing a slot only wait for each other).
+///
+/// A control transfer is three transfers (setup, data, status) on a device's endpoint 0, and a
+/// device follows the last SETUP it received: two threads talking to one device at once (the
+/// LAN95xx's link thread reading the PHY while the `usb` thread reads its ID) cross their
+/// stages. The loser then waits on NAKs until its timeout, and the device could stop
+/// answering altogether (a dead Ethernet chip after a JTAG boot).
+static CONTROL: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+
+/// One control transfer: setup, optional data stage, status stage. Thread context: it sleeps,
+/// waiting for any other control transfer to the same device to finish first.
 pub fn control(hc: &Dwc2, t: Target, setup: Setup, data: &mut [u8]) -> Result<usize, XferError> {
+    let _one_at_a_time = CONTROL[t.addr as usize % CONTROL.len()].lock();
     let mut s = setup.to_bytes();
     hc.transfer(t, false, Pid::Setup, &mut s, CONTROL_TIMEOUT)?;
     let len = (setup.length as usize).min(data.len());
