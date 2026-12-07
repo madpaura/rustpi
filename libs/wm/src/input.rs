@@ -11,7 +11,7 @@ use crate::keymap::KeyEvent;
 use crate::look::dist2;
 use crate::shell::{LauncherHit, Menu, MenuItem, PanelHit};
 use crate::window::{Ctl, Mode, Zone};
-use crate::HostAction;
+use crate::{ClientId, HostAction};
 
 /// A pressed shell item (activated on release over the same item).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub(crate) enum Hit {
     Desktop,
 }
 
+/// The app the panel's CPU and memory meters open ([`Engine::open_monitor`]).
+const MONITOR_COMMAND: &str = "/bin/monitor";
 /// Double-click on a title bar: two presses within this time and distance.
 const DOUBLE_CLICK_MS: u64 = 400;
 const DOUBLE_CLICK_DIST: i32 = 4;
@@ -649,7 +651,8 @@ impl Engine {
                     self.open_calendar();
                 }
             }
-            ShellTarget::Panel(PanelHit::Status | PanelHit::Bar) => {}
+            ShellTarget::Panel(PanelHit::Status) => self.open_monitor(),
+            ShellTarget::Panel(PanelHit::Bar) => {}
             ShellTarget::Calendar(h) => {
                 match h {
                     CalHit::Prev => self.calendar.page(-1),
@@ -674,11 +677,47 @@ impl Engine {
         }
     }
 
-    fn launch(&mut self, k: usize) {
-        if let Some(&app) = self.launcher.matches.get(k)
-            && let Some(a) = self.apps.get(app) {
-                self.actions.push_back(HostAction::Launch { command: a.command.clone() });
+    /// The CPU and memory meters stand for the System Monitor (the apps-list entry whose
+    /// command is [`MONITOR_COMMAND`], started as the launcher does).
+    fn open_monitor(&mut self) {
+        if let Some(k) = self.apps.iter().position(|a| a.command == MONITOR_COMMAND) {
+            self.start_app(k);
+        }
+    }
+
+    /// Starts apps-list entry `k` — unless it is `single` and has a window (brought forward,
+    /// restored if minimized) or is still starting (nothing: a second click must not open a
+    /// second copy before the first one shows).
+    fn start_app(&mut self, k: usize) {
+        let Some(a) = self.apps.get(k) else { return };
+        if a.single {
+            if let Some(id) = self.app_window(&a.command) {
+                self.activate(id);
+                return;
             }
+            let now = self.now;
+            let starting = self.launches.iter().any(|l| {
+                l.command == a.command
+                    && now.saturating_sub(l.at) < crate::engine::LAUNCH_WAIT_MS
+                    && l.client.is_none_or(|c| self.clients.iter().any(|x| x.id == c))
+            });
+            if starting {
+                return;
+            }
+        }
+        self.actions.push_back(HostAction::Launch { command: a.command.clone() });
+    }
+
+    /// The top window of a client launched as `command`.
+    fn app_window(&self, command: &str) -> Option<u32> {
+        let ours = |c: ClientId| self.clients.iter().any(|x| x.id == c && x.app.as_deref() == Some(command));
+        self.wins.iter().rev().find(|w| w.in_taskbar() && ours(w.client)).map(|w| w.id)
+    }
+
+    fn launch(&mut self, k: usize) {
+        if let Some(&app) = self.launcher.matches.get(k) {
+            self.start_app(app);
+        }
         self.close_launcher();
     }
 
@@ -699,8 +738,8 @@ impl Engine {
             Some(MenuItem::Settings) => {
                 self.close_menu();
                 // The launcher's app with the settings icon (none: the item does nothing).
-                if let Some(a) = self.apps.iter().find(|a| a.icon == vibe_ui::Icon::Settings) {
-                    self.actions.push_back(HostAction::Launch { command: a.command.clone() });
+                if let Some(k) = self.apps.iter().position(|a| a.icon == vibe_ui::Icon::Settings) {
+                    self.start_app(k);
                 }
             }
             Some(MenuItem::Restart) => {

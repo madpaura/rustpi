@@ -1,9 +1,10 @@
 //! The launcher's app list (`/etc/apps.conf`) and the capabilities it grants.
 //!
-//! One app per line: `name, icon, command[, capabilities]`; `#` starts a comment, blank lines
-//! are ignored. Capabilities are space-separated names; the compositor turns each into a
-//! startup handle for that command only (see [`caps`]). Bad lines are reported and skipped;
-//! an unknown icon falls back to `grid`, an unknown capability is reported and ignored.
+//! One app per line: `name, icon, command[, flags]`; `#` starts a comment, blank lines are
+//! ignored. Flags are space-separated names: capabilities, which the compositor turns into a
+//! startup handle for that command only (see [`caps`]), and `single` (one window at a time:
+//! starting it again brings the open one forward; it grants nothing). Bad lines are reported
+//! and skipped; an unknown icon falls back to `grid`, an unknown flag is reported and ignored.
 
 use alloc::format;
 use alloc::string::String;
@@ -99,9 +100,11 @@ pub fn parse(text: &str) -> Apps {
             Icon::Grid
         });
         let mut c = 0;
+        let mut single = false;
         for cap in f.next().unwrap_or("").split_whitespace() {
             match caps::from_name(cap) {
                 Some(v) => c |= v,
+                None if cap == "single" => single = true,
                 None => a.problems.push(format!("{n}: unknown capability {cap:?}")),
             }
         }
@@ -111,7 +114,8 @@ pub fn parse(text: &str) -> Apps {
                 caps: c,
             });
         }
-        a.entries.push(AppEntry::new(name, icon, cmd));
+        let e = AppEntry::new(name, icon, cmd);
+        a.entries.push(if single { e.single() } else { e });
     }
     a
 }
@@ -174,6 +178,23 @@ mod tests {
         assert_eq!(Apps::caps_of(&a.grants, "/bin/agent"), 0);
         assert_eq!(Apps::caps_of(&a.grants, "/bin/terminal /bin/agent "), 0);
         assert_eq!(Apps::caps_of(&a.grants, "/bin/terminal /bin/sh"), 0);
+    }
+
+    #[test]
+    fn single_is_a_flag_not_a_capability() {
+        let a = parse("A, info, /bin/a, single\nM, cpu, /bin/m, process single\nT, terminal, /bin/t\n");
+        assert!(a.problems.is_empty(), "{:?}", a.problems);
+        let single: Vec<bool> = a.entries.iter().map(|e| e.single).collect();
+        assert_eq!(single, [true, true, false]);
+        assert_eq!(Apps::caps_of(&a.grants, "/bin/a"), 0);
+        assert_eq!(Apps::caps_of(&a.grants, "/bin/m"), caps::PROCESS);
+    }
+
+    #[test]
+    fn the_shipped_list_keeps_system_apps_single() {
+        let a = parse(include_str!("../../../assets/etc/apps.conf"));
+        let single: Vec<&str> = a.entries.iter().filter(|e| e.single).map(|e| e.command.as_str()).collect();
+        assert_eq!(single, ["/bin/about", "/bin/monitor", "/bin/settings", "/bin/terminal /bin/wifi", "/bin/terminal /bin/bt"]);
     }
 
     #[test]

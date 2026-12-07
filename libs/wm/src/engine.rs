@@ -44,7 +44,21 @@ pub(crate) struct Client {
     /// Settings subscription: 0 none, 1 `GetSettings` (gets `Settings` events), 2
     /// `GetFullSettings` (gets `FullSettings` events).
     pub settings_sub: u8,
+    /// The launcher command this client's process was started with ([`Engine::client_pid`]).
+    pub app: Option<String>,
 }
+
+/// A process the host started for a launcher entry ([`Engine::app_launched`]).
+pub(crate) struct Launch {
+    pub pid: u64,
+    pub command: String,
+    pub at: u64,
+    /// The client it became, once it connected.
+    pub client: Option<ClientId>,
+}
+
+/// A launch counts as starting (a `single` app is not started again) this long at most.
+pub(crate) const LAUNCH_WAIT_MS: u64 = 10_000;
 
 /// Counters for tests and benchmarks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +117,8 @@ pub struct Engine {
     /// Most recently focused first.
     pub(crate) mru: Vec<u32>,
     pub(crate) clients: Vec<Client>,
+    /// Recent launches, to tie their processes to clients (bounded, newest last).
+    pub(crate) launches: Vec<Launch>,
     pub(crate) next_client: u32,
 
     pub(crate) kbd: Keyboard,
@@ -241,6 +257,7 @@ impl Engine {
             focus: None,
             mru: Vec::new(),
             clients: Vec::new(),
+            launches: Vec::new(),
             next_client: 1,
             kbd,
             pointer: Point::new(screen.w / 2, screen.h / 2),
@@ -1006,8 +1023,31 @@ impl Engine {
         }
         let id = ClientId(self.next_client);
         self.next_client = self.next_client.wrapping_add(1).max(1);
-        self.clients.push(Client { id, greeted: false, name: String::new(), icon: vibe_ui::Icon::Grid, windows: 0, queued: 0, errors: 0, settings_sub: 0 });
+        self.clients.push(Client { id, greeted: false, name: String::new(), icon: vibe_ui::Icon::Grid, windows: 0, queued: 0, errors: 0, settings_sub: 0, app: None });
         Some(id)
+    }
+
+    /// The host started `command` (a [`HostAction::Launch`]) as process `pid`: when that
+    /// process connects ([`Engine::client_pid`]) its windows belong to that launcher entry,
+    /// so a `single` entry brings them forward instead of starting another copy.
+    pub fn app_launched(&mut self, now: u64, pid: u64, command: &str) {
+        self.now = self.now.max(now);
+        let now = self.now;
+        self.launches.retain(|l| now.saturating_sub(l.at) < LAUNCH_WAIT_MS);
+        if self.launches.len() >= 16 {
+            self.launches.remove(0);
+        }
+        self.launches.push(Launch { pid, command: String::from(command), at: now, client: None });
+    }
+
+    /// Client `client` is process `pid` (the kernel says so when it connects).
+    pub fn client_pid(&mut self, client: ClientId, pid: u64) {
+        let Some(l) = self.launches.iter_mut().find(|l| l.pid == pid && l.client.is_none()) else { return };
+        l.client = Some(client);
+        let command = l.command.clone();
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client) {
+            c.app = Some(command);
+        }
     }
 
     /// Decodes and handles one message from a client. A message that does not decode is

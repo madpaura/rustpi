@@ -262,6 +262,7 @@ impl<M: Clone + 'static> Looper<M> {
                     self.cx.set_visible(visible, now);
                     let mut i = self.cx.inner.borrow_mut();
                     i.focused = states.has(WindowStates::FOCUSED);
+                    i.fullscreen = states.has(WindowStates::FULLSCREEN);
                     if was != visible
                         && let Some(f) = i.on_visibility.as_mut()
                     {

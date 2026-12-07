@@ -9,7 +9,10 @@
 //! letterboxed. Where the display has a video plane (the Raspberry Pi's HVS) the picture never
 //! touches the CPU: the decoder writes it into shared memory and the compositor has the display
 //! scale and convert it under a transparent hole in the window. Elsewhere it is converted from
-//! I420 into the canvas. Space plays/pauses, left/right seek 10 s.
+//! I420 into the canvas. A click or Space plays/pauses, left/right seek 10 s; a double click or
+//! F fills the screen (the controls hide), Escape comes back. The folder button opens another
+//! file: the picture pauses and hides while the dialog is up (on a video plane it would cover
+//! the dialog, which is drawn in the window).
 //!
 //! Sound ([`sound`]: the movie's AAC track, or a WAV file) follows the desktop's sound settings
 //! (Settings -> Sound), live: O cycles the output (automatic, headphone jack, HDMI) and up/down
@@ -44,6 +47,8 @@ vibe_rt::entry!(main);
 #[derive(Clone)]
 enum Msg {
     Tick(u32),
+    /// The double-click interval after a click ended with no second one (its generation).
+    Click(u32),
     PlayPause,
     Seek(f32),
     Open,
@@ -62,9 +67,21 @@ impl From<DialogMsg> for Msg {
     }
 }
 
+/// Two clicks on the picture within this time and distance are a double click.
+const DOUBLE_CLICK_MS: u64 = 400;
+const DOUBLE_CLICK_PX: i32 = 8;
+
 struct Player {
     dialogs: Dialogs<Msg>,
     canvas: WidgetId,
+    /// The row of controls (hidden while fullscreen).
+    controls: WidgetId,
+    /// A click on the picture waiting to see whether a second one makes it a double click:
+    /// when and where, and its generation.
+    click: Option<(u64, Point)>,
+    click_gen: u32,
+    /// Playback was paused for the open dialog: it resumes if the dialog is cancelled.
+    resume_after_dialog: bool,
     play: WidgetId,
     pause: WidgetId,
     time: WidgetId,
@@ -127,7 +144,7 @@ impl Player {
     fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> Player {
         cx.video_query(Msg::VideoSupport);
         cx.watch_settings(|s| Msg::Settings(s.clone()));
-        let mut ids = [WidgetId::default(); 6];
+        let mut ids = [WidgetId::default(); 7];
         ui.build(|b| {
             b.column().fill().children(|b| {
                 b.canvas(Color::BLACK)
@@ -139,6 +156,7 @@ impl Player {
                     .spacing(10)
                     .insets(Insets::new(12, 8, 12, 8))
                     .align_items(Align::Center)
+                    .bind(&mut ids[6])
                     .children(|b| {
                         b.icon_button(Icon::Play)
                             .on_click(Msg::PlayPause)
@@ -160,6 +178,10 @@ impl Player {
         let mut p = Player {
             dialogs: Dialogs::new(),
             canvas: ids[0],
+            controls: ids[6],
+            click: None,
+            click_gen: 0,
+            resume_after_dialog: false,
             play: ids[1],
             pause: ids[5],
             time: ids[2],
@@ -201,6 +223,19 @@ impl Player {
     }
 
     fn ask(&mut self, ui: &mut Ui<Msg>) {
+        if self.dialogs.is_open() {
+            return;
+        }
+        // The dialog is drawn in the window, over the picture: the display's video plane
+        // would cover it. Hide the picture (the buffers stay) and pause until it closes.
+        if self.video_area.take().is_some() {
+            self.cx.video_hide();
+            ui.draw_canvas(self.canvas, |d| d.canvas.clear(Color::BLACK));
+        }
+        if self.playing {
+            self.toggle(ui);
+            self.resume_after_dialog = true;
+        }
         self.dialogs.file(
             ui,
             FileDialog::open()
@@ -478,10 +513,34 @@ impl Player {
         self.schedule(ui, wait_ms);
     }
 
+    /// A click on the picture: play/pause, unless a second one follows soon enough, which
+    /// makes it a double click (fullscreen). The first one waits, so a double click never
+    /// pauses.
+    fn clicked(&mut self, ui: &mut Ui<Msg>, pos: Point) {
+        let now = self.cx.now_ms();
+        match self.click.take() {
+            Some((t, p))
+                if now.saturating_sub(t) <= DOUBLE_CLICK_MS
+                    && (p.x - pos.x).abs() <= DOUBLE_CLICK_PX
+                    && (p.y - pos.y).abs() <= DOUBLE_CLICK_PX =>
+            {
+                self.cx.set_fullscreen(!self.cx.fullscreen());
+            }
+            _ => {
+                self.click = Some((now, pos));
+                self.click_gen = self.click_gen.wrapping_add(1);
+                ui.after(DOUBLE_CLICK_MS, Msg::Click(self.click_gen));
+            }
+        }
+    }
+
     fn draw(&mut self, ui: &mut Ui<Msg>) {
         let Some(f) = &self.current else { return };
         let l = f.layout;
         if let Some(index) = f.buffer {
+            if self.dialogs.is_open() {
+                return; // shown again when the dialog closes
+            }
             // Zero copy: the display shows the buffer under the window, scaled into the
             // letterboxed area; the canvas around it is black.
             let c = ui.rect(self.canvas);
@@ -537,11 +596,25 @@ impl App for Player {
                 let us = (v as f64 * self.duration_us as f64) as i64;
                 self.seek_to(ui, us);
             }
+            Msg::Click(g) => {
+                if g == self.click_gen && self.click.take().is_some() {
+                    self.toggle(ui);
+                }
+            }
             Msg::Open => self.ask(ui),
-            Msg::Opened(Some(p)) => self.start(ui, p),
-            Msg::Opened(None) => {}
+            Msg::Opened(Some(p)) => {
+                self.resume_after_dialog = false;
+                self.start(ui, p);
+            }
+            Msg::Opened(None) => {
+                if core::mem::take(&mut self.resume_after_dialog) && !self.playing {
+                    self.toggle(ui);
+                }
+                self.draw(ui);
+            }
             Msg::Dialog(m) => self.dialogs.update(ui, m),
             Msg::Canvas(CanvasEvent::Resized(_)) => {
+                ui.set_visible(self.controls, !self.cx.fullscreen());
                 self.video_area = None;
                 self.draw(ui);
             }
@@ -564,9 +637,14 @@ impl App for Player {
                     s.cv.notify_all();
                 }
             }
-            Msg::Canvas(CanvasEvent::PointerUp { .. }) => self.toggle(ui),
+            Msg::Canvas(CanvasEvent::PointerUp {
+                pos,
+                button: MouseButton::Left,
+            }) => self.clicked(ui, pos),
             Msg::Canvas(CanvasEvent::KeyDown { key, .. }) => match key {
                 Key::Char(' ') => self.toggle(ui),
+                Key::Char('f') | Key::Char('F') => self.cx.set_fullscreen(!self.cx.fullscreen()),
+                Key::Escape if self.cx.fullscreen() => self.cx.set_fullscreen(false),
                 Key::Char('o') | Key::Char('O') => {
                     if let Some((out, _)) = self.sound {
                         self.cx.set_setting(Setting::SoundOutput((out + 1) % 3));

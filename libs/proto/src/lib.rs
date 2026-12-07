@@ -980,7 +980,9 @@ pub enum Request {
     },
     /// Shows buffer `index` scaled into `area` (content coordinates): `crop` is the part of
     /// the picture shown. The compositor makes that area of the window transparent while the
-    /// window is shown whole and still; the client draws nothing there that matters.
+    /// window is shown whole and still; the client draws nothing there that matters. An `area`
+    /// that is empty once clipped to the content hides the video and keeps the buffers
+    /// (`VideoStop` forgets them).
     VideoShow {
         /// Window id.
         window: u32,

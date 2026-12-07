@@ -951,7 +951,11 @@ impl Compositor {
                 continue;
             }
             match self.eng.client_connected() {
-                Some(id) => self.clients.push(Client::new(id, ch, pid)),
+                Some(id) => {
+                    // The kernel stamps the connecting process: not something a client can claim.
+                    self.eng.client_pid(id, pid);
+                    self.clients.push(Client::new(id, ch, pid));
+                }
                 None => println!("compositor: engine refused pid {}", pid),
             }
         }
@@ -998,7 +1002,10 @@ impl Compositor {
                 }
                 HostAction::Launch { command } => {
                     let hs = self.grant(&command);
-                    launch(&command, hs)
+                    if let Some(pid) = launch(&command, hs) {
+                        // Its windows then belong to that launcher entry (`single` apps).
+                        self.eng.app_launched(now, pid, &command);
+                    }
                 }
                 HostAction::SettingChanged { setting } => {
                     if matches!(setting, vibe_proto::Setting::Scale(_)) {
@@ -1269,9 +1276,10 @@ impl Compositor {
 
 /// Starts an app: `command` is a path followed by whitespace-separated arguments; `caps` are
 /// passed as startup handles.
-fn launch(command: &str, caps: Vec<Handle>) {
+/// Starts `command`; returns its process id.
+fn launch(command: &str, caps: Vec<Handle>) -> Option<u64> {
     let mut it = command.split_whitespace();
-    let Some(path) = it.next() else { return };
+    let Some(path) = it.next() else { return None };
     let t = Instant::now().as_nanos();
     let mut cmd = Command::new(path).args(it);
     for h in caps {
@@ -1279,12 +1287,18 @@ fn launch(command: &str, caps: Vec<Handle>) {
     }
     match cmd.spawn() {
         // The child runs on its own; dropping our handle does not stop it.
-        Ok(p) => println!(
-            "compositor: launched {} (pid {}) at {} ms",
-            command,
-            p.pid(),
-            t / 1_000_000
-        ),
-        Err(e) => println!("compositor: cannot launch {}: {:?}", command, e),
+        Ok(p) => {
+            println!(
+                "compositor: launched {} (pid {}) at {} ms",
+                command,
+                p.pid(),
+                t / 1_000_000
+            );
+            Some(p.pid())
+        }
+        Err(e) => {
+            println!("compositor: cannot launch {}: {:?}", command, e);
+            None
+        }
     }
 }

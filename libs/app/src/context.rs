@@ -45,6 +45,8 @@ pub(crate) struct Inner<M> {
     pub(crate) now: u64,
     pub(crate) visible: bool,
     pub(crate) focused: bool,
+    /// The window is fullscreen (its last `Configure`).
+    pub(crate) fullscreen: bool,
     pub(crate) dark: bool,
     pub(crate) screen: Size,
     pub(crate) scale: vibe_ui::Scale,
@@ -113,6 +115,7 @@ impl<M: Clone + 'static> Context<M> {
                 now,
                 visible: true,
                 focused: false,
+                fullscreen: false,
                 dark,
                 screen,
                 scale: vibe_ui::Scale::ONE,
@@ -221,6 +224,20 @@ impl<M: Clone + 'static> Context<M> {
         self.inner.borrow().focused
     }
 
+    /// True while the window is fullscreen (as the compositor last configured it).
+    pub fn fullscreen(&self) -> bool {
+        self.inner.borrow().fullscreen
+    }
+
+    /// Asks for the window to fill the screen without decorations (`on`), or to go back. The
+    /// new size arrives as usual (`Event::Resize`, canvas `Resized`), and [`Context::fullscreen`]
+    /// says which it is by then. The user can also toggle it (Alt+F11).
+    pub fn set_fullscreen(&self, on: bool) {
+        let mut i = self.inner.borrow_mut();
+        let window = i.window;
+        i.outbox.push(Request::SetFullscreen { window, on });
+    }
+
     /// True when the desktop uses the dark theme (the toolkit theme follows automatically).
     pub fn dark(&self) -> bool {
         self.inner.borrow().dark
@@ -305,6 +322,21 @@ impl<M: Clone + 'static> Context<M> {
             index,
             area: p(area),
             crop: p(crop),
+        });
+    }
+
+    /// Hides the window's video but keeps its buffers registered (a `VideoShow` with an empty
+    /// area): the window's own pixels show there again, for instance a dialog drawn over the
+    /// picture. The next [`Context::video_show`] brings the picture back.
+    pub fn video_hide(&self) {
+        let mut i = self.inner.borrow_mut();
+        let window = i.window;
+        let r = vibe_proto::Rect::new(0, 0, 0, 0);
+        i.outbox.push(Request::VideoShow {
+            window,
+            index: 0,
+            area: r,
+            crop: vibe_proto::Rect::new(0, 0, 1, 1),
         });
     }
 

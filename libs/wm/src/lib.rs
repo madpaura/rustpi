@@ -194,12 +194,21 @@ pub struct AppEntry {
     pub icon: Icon,
     /// What the host runs ([`HostAction::Launch`]), e.g. a path in the initramfs.
     pub command: String,
+    /// One window at a time (`apps.conf`'s `single`): starting it again brings the open one
+    /// forward ([`Engine::app_launched`] tells which client a launch became).
+    pub single: bool,
 }
 
 impl AppEntry {
     /// Convenience constructor.
     pub fn new(name: &str, icon: Icon, command: &str) -> AppEntry {
-        AppEntry { name: String::from(name), icon, command: String::from(command) }
+        AppEntry { name: String::from(name), icon, command: String::from(command), single: false }
+    }
+
+    /// The same entry, one window at a time.
+    pub fn single(mut self) -> AppEntry {
+        self.single = true;
+        self
     }
 }
 

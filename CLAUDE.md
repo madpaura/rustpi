@@ -117,7 +117,10 @@ That keeps them testable on the host with pixel-exact damage harnesses — keep 
 ```
 assets/                      fonts (OFL-licensed) and other data baked into the image (same paths,
                              e.g. assets/etc/apps.conf -> /etc/apps.conf, the launcher's app list;
-                             its optional 4th field lists capabilities: `process` opens processes
+                             its optional 4th field lists flags: `single` (one window at a time:
+                             starting it again brings the open one forward; the compositor ties
+                             each launched pid to its entry, `Engine::app_launched`/`client_pid`)
+                             and capabilities: `process` opens processes
                              by pid — the System Monitor's "End process"; `network` reconfigures
                              the network — Settings -> Network (each a resource handle reduced to
                              that one right); `services` asks init to apply service settings now —
@@ -284,6 +287,12 @@ userspace).
   desktop settings like the theme: Settings -> Sound sets them, the Video app follows them live (and
   changes them: O cycles the output, up/down the volume). `vibe_rt::audio::volume_centi_db` is the curve
   (60 log10(p/100) dB).
+- **Panel meters**: clicking the CPU/memory gauges starts the System Monitor as the launcher does (the
+  apps-list entry for `/bin/monitor`: `single`, so an open one comes forward).
+- **Video app**: a click plays/pauses (after the double-click interval), a double click or F toggles
+  fullscreen (`Context::set_fullscreen`; the controls hide), Escape leaves it; while the open dialog is up
+  the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty area keeps the
+  buffers), since a video plane would cover a dialog drawn in the window.
 - **Calendar**: clicking the panel clock opens a month calendar (`libs/wm/src/calendar.rs`; weeks from
   Monday, today from the wall clock, "the date is not set" without one); the arrows, the wheel, Left/Right
   (month), Up/Down (year) page it, the month's title or Home go back to today; it follows midnight.

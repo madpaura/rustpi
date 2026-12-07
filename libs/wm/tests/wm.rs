@@ -509,6 +509,78 @@ fn clock_opens_a_calendar() {
 }
 
 #[test]
+fn status_meters_open_the_system_monitor() {
+    let monitor = AppEntry::new("System Monitor", Icon::Cpu, "/bin/monitor").single();
+    let mut r = Raw::with(Config { apps: vec![monitor], ..Config::default() });
+    r.wait(300);
+    let s = r.eng.screen_size();
+    // The CPU and memory meters: 64 px wide, left of the layout button.
+    let meters = (s.w - 220, s.h - 32);
+    r.click(meters.0, meters.1);
+    assert_eq!(r.actions, vec![HostAction::Launch { command: "/bin/monitor".into() }]);
+    r.actions.clear();
+    // The host started it as pid 77; once its window is open, the meters bring it back.
+    r.eng.app_launched(r.now, 77, "/bin/monitor");
+    let c = r.client();
+    r.eng.client_pid(c, 77);
+    r.window(c, 1, 400, 300);
+    r.req(c, Request::Minimize { window: 1 });
+    r.wait(400);
+    assert!(r.info(c, 1).minimized);
+    r.click(meters.0, meters.1);
+    r.wait(400);
+    assert!(r.actions.is_empty(), "{:?}", r.actions);
+    assert!(!r.info(c, 1).minimized && r.info(c, 1).focused);
+}
+
+#[test]
+fn single_apps_come_forward_instead_of_starting_again() {
+    let apps = vec![
+        AppEntry::new("About", Icon::Info, "/bin/about").single(),
+        AppEntry::new("Terminal", Icon::Terminal, "/bin/term"),
+    ];
+    let mut r = Raw::with(Config { apps, ..Config::default() });
+    let start = |r: &mut Raw, keys: &[u16]| {
+        r.tap(KEY_LEFTMETA);
+        for &k in keys {
+            r.tap(k);
+        }
+        r.tap(KEY_ENTER);
+        r.wait(300);
+    };
+    let about = HostAction::Launch { command: "/bin/about".into() };
+    start(&mut r, &[30]); // a
+    assert_eq!(r.actions, vec![about.clone()]);
+    r.actions.clear();
+    // Started (pid 5) but not connected yet: a second start does nothing.
+    r.eng.app_launched(r.now, 5, "/bin/about");
+    start(&mut r, &[30]);
+    assert!(r.actions.is_empty(), "{:?}", r.actions);
+    // Connected with a window: it comes forward over another app's window.
+    let a = r.client();
+    r.eng.client_pid(a, 5);
+    r.window(a, 1, 300, 200);
+    let t = r.client();
+    r.window(t, 1, 300, 200);
+    r.wait(300);
+    assert!(r.info(t, 1).focused);
+    start(&mut r, &[30]);
+    assert!(r.actions.is_empty(), "{:?}", r.actions);
+    assert!(r.info(a, 1).focused);
+    // Apps without `single` start again every time.
+    start(&mut r, &[20, 18]); // te
+    start(&mut r, &[20, 18]);
+    assert_eq!(r.actions.len(), 2);
+    r.actions.clear();
+    // Once it is gone, it starts again.
+    r.eng.client_disconnected(r.now, a);
+    r.wait(400);
+    start(&mut r, &[30]);
+    let launches: Vec<&HostAction> = r.actions.iter().filter(|a| matches!(a, HostAction::Launch { .. })).collect();
+    assert_eq!(launches, vec![&about]);
+}
+
+#[test]
 fn dialogs_center_on_parent_and_follow_it() {
     let mut r = Raw::new();
     let c = r.client();
