@@ -33,6 +33,7 @@ mod clients;
 mod input;
 mod options;
 mod prefs;
+mod wallload;
 #[cfg(feature = "screencast")]
 mod screencast;
 
@@ -61,8 +62,9 @@ vibe_rt::entry!(main);
 const STATUS_PERIOD_MS: u64 = 2000;
 /// Fixed wait items before the client channels: input, listener, timer, display.
 const FIXED_ITEMS: usize = 4;
-/// Clients the glue serves: one wait slot each, within the kernel's `wait_many` limit.
-const MAX_CLIENTS: usize = limits::WAIT_MANY_MAX - FIXED_ITEMS;
+/// Clients the glue serves: one wait slot each, within the kernel's `wait_many` limit (less
+/// the wallpaper loader's and the screencast's slots, after them).
+const MAX_CLIENTS: usize = limits::WAIT_MANY_MAX - FIXED_ITEMS - 2;
 
 fn ms(ns: u64) -> u64 {
     ns / 1_000_000
@@ -179,6 +181,13 @@ struct Compositor {
     /// Debug builds with `--screencast`: the capture server ([`screencast`]).
     #[cfg(feature = "screencast")]
     cast: Option<screencast::Cast>,
+    /// Where the screencast's channel is in `items` (after the clients and the loader).
+    #[cfg(feature = "screencast")]
+    cast_item: Option<usize>,
+    /// Wallpaper pictures, decoded on a thread.
+    wall: wallload::Loader,
+    /// Where the loader's thread is in `items`, while it runs.
+    wall_item: Option<usize>,
 }
 
 fn main() -> i32 {
@@ -281,6 +290,8 @@ fn main() -> i32 {
         clock_24h: settings.clock_24h,
         sound_output: settings.sound_output,
         volume: settings.volume,
+        wallpaper: settings.wallpaper.clone(),
+        wallpaper_minutes: settings.wallpaper_minutes,
         apps: if opts.rustpi {
             // The About entry opens "About RustPi" there.
             apps.into_iter()
@@ -372,6 +383,10 @@ fn main() -> i32 {
         wm_seen: (Vec::new(), false, false),
         #[cfg(feature = "screencast")]
         cast: screencast::Cast::start(),
+        #[cfg(feature = "screencast")]
+        cast_item: None,
+        wall: wallload::Loader::default(),
+        wall_item: None,
     };
     c.setup_cursor();
     c.run()
@@ -427,6 +442,9 @@ impl Compositor {
 
     fn run(&mut self) -> i32 {
         if self.opts.boot_anim {
+            // A wallpaper picture starts loading now: the animation hides the wait.
+            let (_, now) = self.now();
+            self.flush_outputs(now);
             self.boot_animation();
         }
         loop {
@@ -723,10 +741,17 @@ impl Compositor {
             }
             self.items.push(wait_item(&c.ch, s));
         }
-        // Last, so the clients' indices stay 4.. .
+        // After the clients, so their indices stay 4.. .
+        self.wall_item = self.wall.handle().map(|h| {
+            self.items.push(wait_item(h, signals::TERMINATED));
+            self.items.len() - 1
+        });
         #[cfg(feature = "screencast")]
-        if let Some(c) = &self.cast {
-            self.items.push(wait_item(c.channel(), screencast::SIGNALS));
+        {
+            self.cast_item = self.cast.as_ref().map(|c| {
+                self.items.push(wait_item(c.channel(), screencast::SIGNALS));
+                self.items.len() - 1
+            });
         }
         wait_many(&mut self.items, None)
     }
@@ -736,10 +761,9 @@ impl Compositor {
         #[cfg(feature = "screencast")]
         if let Some(c) = &mut self.cast
             && self
-                .items
-                .last()
+                .cast_item
+                .and_then(|k| self.items.get(k))
                 .is_some_and(|i| i.observed & screencast::SIGNALS != 0)
-            && self.items.len() == 5 + self.clients.len()
         {
             let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());
             let _evs = c.poked(self.fb.pixels(), w, h, stride);
@@ -814,7 +838,40 @@ impl Compositor {
         if self.items[1].observed & signals::READABLE != 0 {
             self.accept();
         }
+        if self
+            .wall_item
+            .and_then(|k| self.items.get(k))
+            .is_some_and(|i| i.observed & signals::TERMINATED != 0)
+        {
+            let (done, next) = self.wall.take_done();
+            for d in done.into_iter().chain(next) {
+                self.wallpaper_done(d, now);
+            }
+        }
         self.reap(now);
+    }
+
+    /// A wallpaper picture finished loading (or failed): to the engine, and to the log.
+    fn wallpaper_done(&mut self, d: wallload::Done, now: u64) {
+        let name = vibe_proto::wallpaper_picture(&d.path).unwrap_or(&d.path);
+        match d.picture {
+            Ok(s) => {
+                let used = self.eng.wallpaper_loaded(now, &d.path, d.size, Some(s));
+                println!(
+                    "compositor: wallpaper {} ({} KiB) at {}x{} in {} ms{}",
+                    name,
+                    d.bytes / 1024,
+                    d.size.w,
+                    d.size.h,
+                    d.ms,
+                    if used { "" } else { ", no longer wanted" }
+                );
+            }
+            Err(e) => {
+                println!("compositor: warning: wallpaper {}: {}; showing the default", name, e);
+                self.eng.wallpaper_loaded(now, &d.path, d.size, None);
+            }
+        }
     }
 
     fn read_client(&mut self, k: usize, now: u64) {
@@ -1012,6 +1069,16 @@ impl Compositor {
                         self.log_display();
                     }
                     self.store.changed(&setting, now)
+                }
+                HostAction::LoadWallpaper { path, size } => {
+                    if let Some(d) = self.wall.request(path, size) {
+                        self.wallpaper_done(d, now);
+                    }
+                }
+                HostAction::NextWallpaper { current } => {
+                    if let Some(next) = wallload::next_after(&current) {
+                        self.eng.rotate_wallpaper(&next);
+                    }
                 }
                 HostAction::SetResolution { width, height } => {
                     self.switch_mode(width, height, now);
@@ -1279,7 +1346,7 @@ impl Compositor {
 /// Starts `command`; returns its process id.
 fn launch(command: &str, caps: Vec<Handle>) -> Option<u64> {
     let mut it = command.split_whitespace();
-    let Some(path) = it.next() else { return None };
+    let path = it.next()?;
     let t = Instant::now().as_nanos();
     let mut cmd = Command::new(path).args(it);
     for h in caps {

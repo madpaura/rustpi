@@ -151,6 +151,7 @@ mod look;
 pub mod prefs;
 mod render;
 mod shell;
+mod wallpaper;
 mod window;
 mod wm;
 
@@ -268,9 +269,13 @@ pub struct Config {
     pub repeat_interval_ms: u16,
     /// Apps offered by the launcher.
     pub apps: Vec<AppEntry>,
-    /// The RustPi wallpaper (the Raspberry Pi's identity, `vibe_brand`) instead of "Lagoon";
-    /// it is dark in both themes.
+    /// The Raspberry Pi's identity (`vibe_brand`): RustPi is the default wallpaper (shown when
+    /// a picture cannot be read) and the launcher's footer names it.
     pub rustpi: bool,
+    /// The wallpaper ([`vibe_proto::Settings::wallpaper`]; an invalid name means the default).
+    pub wallpaper: alloc::string::String,
+    /// The slideshow interval in minutes (0: never).
+    pub wallpaper_minutes: u16,
 }
 
 impl Default for Config {
@@ -296,6 +301,8 @@ impl Default for Config {
             repeat_interval_ms: 33,
             apps: Vec::new(),
             rustpi: false,
+            wallpaper: alloc::string::String::from(vibe_proto::BUILTIN_WALLPAPERS[0]),
+            wallpaper_minutes: 0,
         }
     }
 }
@@ -345,6 +352,21 @@ pub enum HostAction {
     SettingChanged {
         /// The new value.
         setting: vibe_proto::Setting,
+    },
+    /// Load the wallpaper picture `path` (a PNG in [`vibe_proto::WALLPAPER_DIR`]) scaled to
+    /// cover `size`, off the frame loop (it takes a while), then call
+    /// [`Engine::wallpaper_loaded`] with it, or with `None` if it cannot be read.
+    LoadWallpaper {
+        /// The picture's path.
+        path: alloc::string::String,
+        /// The screen size it is for.
+        size: Size,
+    },
+    /// The slideshow's time has come: choose the wallpaper after `current` (built-in ones
+    /// first, then the pictures by name, round) and call [`Engine::rotate_wallpaper`].
+    NextWallpaper {
+        /// The wallpaper shown now.
+        current: alloc::string::String,
     },
     /// The user asked for another screen mode (validated): switch the display to it, then
     /// call [`Engine::resolution_changed`] with the mode the display is in afterwards

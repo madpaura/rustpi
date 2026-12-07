@@ -11,7 +11,7 @@ use vibe_ui::{Fonts, IconCache, Scale};
 use crate::calendar::Calendar;
 use crate::cursor::{CursorImage, CursorKind, CursorSet};
 use crate::keymap::{Keyboard, Layout};
-use crate::look::{wallpaper, Look};
+use crate::look::Look;
 use crate::shell::{ClockFace, Launcher, Menu, Panel, Switcher};
 use crate::window::{Ctl, Window};
 use crate::{AppEntry, ClientId, ClientMemory, Config, HostAction, Status};
@@ -94,8 +94,8 @@ pub struct Engine {
     pub(crate) icons: IconCache,
     pub(crate) shadows: ShadowCache,
     pub(crate) wallpaper: Surface<'static>,
-    /// [`Config::rustpi`].
-    rustpi: bool,
+    /// Which wallpaper, the picture being loaded, the fade, the slideshow.
+    pub(crate) wall: crate::wallpaper::Wall,
     /// Coverage of a bottom-left content corner (`corner_r²`).
     pub(crate) corner: Vec<u8>,
     pub(crate) corner_r: i32,
@@ -242,8 +242,8 @@ impl Engine {
             glyphs: GlyphCache::new(glyph_budget(scale)),
             icons: IconCache::new(),
             shadows: ShadowCache::new(6),
-            wallpaper: make_wallpaper(screen, cfg.dark, cfg.rustpi, fonts),
-            rustpi: cfg.rustpi,
+            wallpaper: Surface::new(0, 0),
+            wall: crate::wallpaper::Wall::new(&cfg.wallpaper, cfg.wallpaper_minutes, cfg.rustpi),
             corner: corner_mask(corner_r),
             corner_r,
             cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
@@ -299,6 +299,7 @@ impl Engine {
         let apps = core::mem::take(&mut e.apps);
         e.launcher.filter(&apps);
         e.apps = apps;
+        e.initial_wallpaper();
         e.damage_all();
         e
     }
@@ -425,7 +426,7 @@ impl Engine {
             return;
         }
         self.screen = size;
-        self.wallpaper = make_wallpaper(size, self.look.dark, self.rustpi, self.fonts);
+        self.wallpaper_resized();
         let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);
         if s != self.look.s {
             // The new screen is too small for the scale: lower it first (it re-lays out).
@@ -468,9 +469,7 @@ impl Engine {
             return;
         }
         self.look = Look::new(self.fonts, dark, self.look.s);
-        if !self.rustpi {
-            self.wallpaper = wallpaper(self.screen, dark);
-        }
+        self.wallpaper_theme_changed();
         for w in &mut self.wins {
             w.title_dirty = true;
             w.snap_dirty = true;
@@ -576,6 +575,8 @@ impl Engine {
             modes: self.modes.clone(),
             sound_output: self.sound_output,
             volume: self.volume,
+            wallpaper: self.wall.name.clone(),
+            wallpaper_minutes: self.wall.minutes,
         }
     }
 
@@ -641,6 +642,18 @@ impl Engine {
                     self.broadcast_settings();
                 }
                 c
+            }
+            Setting::Wallpaper(name) => {
+                if !vibe_proto::wallpaper_ok(name) {
+                    return false;
+                }
+                self.set_wallpaper(name)
+            }
+            Setting::WallpaperMinutes(m) => {
+                if *m > vibe_proto::MAX_WALLPAPER_MINUTES {
+                    return false;
+                }
+                self.set_wallpaper_minutes(*m)
             }
             Setting::Resolution { w, h } => {
                 let r = vibe_proto::Resolution::new(*w, *h);
@@ -735,6 +748,9 @@ impl Engine {
         if let Some(t) = self.kbd.next_repeat() {
             min(t);
         }
+        if let Some(t) = self.wall.next_change() {
+            min(t);
+        }
         if self.show_clock {
             let wall = self.now as i64 + self.wall_offset.unwrap_or(0);
             let next = 60_000 - wall.rem_euclid(60_000);
@@ -754,6 +770,7 @@ impl Engine {
             }
         }
         self.update_clock(self.now);
+        self.tick_wallpaper();
     }
 
     fn update_clock(&mut self, now: u64) {
@@ -775,7 +792,9 @@ impl Engine {
     }
 
     pub(crate) fn anims_active(&self) -> bool {
-        self.launcher.anim.is_some() || self.wins.iter().any(|w| w.anim.is_some() || w.geo.is_some())
+        self.launcher.anim.is_some()
+            || self.wall.fading()
+            || self.wins.iter().any(|w| w.anim.is_some() || w.geo.is_some())
     }
 
     /// True if a frame should be rendered (damage, animation or owed frame callbacks).
@@ -795,6 +814,7 @@ impl Engine {
     pub fn render(&mut self, now: u64, target: &mut Canvas<'_>) -> Region {
         self.now = self.now.max(now);
         self.step_anims();
+        self.step_wallpaper(self.now);
         let hidden = self.panel_hidden();
         if hidden != self.panel_was_hidden {
             self.panel_was_hidden = hidden;
@@ -1065,20 +1085,4 @@ impl Engine {
             }
         }
     }
-}
-
-/// The desktop's wallpaper: RustPi's (the same in both themes) or "Lagoon".
-fn make_wallpaper(size: Size, dark: bool, rustpi: bool, fonts: Fonts) -> Surface<'static> {
-    if !rustpi {
-        return wallpaper(size, dark);
-    }
-    let mut s = Surface::new(size.w, size.h);
-    let mut cache = GlyphCache::new(1 << 20);
-    let mut f = vibe_brand::Fonts {
-        sans: fonts.ui,
-        mono: fonts.mono,
-        cache: &mut cache,
-    };
-    vibe_brand::draw_wallpaper(&mut s.canvas(), &mut vibe_gfx::Rasterizer::new(), &mut f);
-    s
 }

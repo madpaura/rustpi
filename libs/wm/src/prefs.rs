@@ -14,6 +14,8 @@
 //! | `resolution` | screen mode `WIDTHxHEIGHT` (`1920x1200`) | the mode the display booted in |
 //! | `sound_output` | `auto`, `headphones`, `hdmi` | `auto` |
 //! | `volume` | percent, `0`..`100` (an optional `%`) | `100` |
+//! | `wallpaper` | a built-in id (`lagoon`, `rustpi`) or a picture `/data/wallpapers/NAME.png` | `lagoon` (a board's `wallpaper=` boot option) |
+//! | `wallpaper_minutes` | slideshow interval in minutes, `0` (never) .. `1440` | `0` |
 //!
 //! Parsing is total and tolerant: garbage (binary bytes, lines without `=`, bad values, a file
 //! larger than [`MAX_FILE`]) is skipped with a warning and the setting keeps its default, so
@@ -21,7 +23,7 @@
 //! keeps comments, blank lines and unknown keys in place and drops only unreadable lines.
 //!
 //! **Precedence** ([`resolve`]): built-in defaults < `hosttz=` and `deftheme=` on the command
-//! line (the host's zone, a board's default theme: defaults only) < the file < explicit command-line options (`theme=`, `kbd=`, `tz=`,
+//! line (the host's zone, a board's default theme, `wallpaper=` a board's default wallpaper: defaults only) < the file < explicit command-line options (`theme=`, `kbd=`, `tz=`,
 //! `reducemotion`, `clock=`, `scale=`, `res=`). Command-line values apply to that boot only: the host persists
 //! only settings the user changes ([`crate::HostAction::SettingChanged`] → [`store`]).
 
@@ -58,6 +60,10 @@ pub const KEY_RESOLUTION: &str = "resolution";
 pub const KEY_SOUND_OUTPUT: &str = "sound_output";
 /// Key of the sound volume.
 pub const KEY_VOLUME: &str = "volume";
+/// Key of the wallpaper.
+pub const KEY_WALLPAPER: &str = "wallpaper";
+/// Key of the slideshow interval.
+pub const KEY_WALLPAPER_MINUTES: &str = "wallpaper_minutes";
 
 /// The file's names for the sound outputs, by [`Settings::sound_output`] value.
 pub const SOUND_OUTPUT_NAMES: [&str; 3] = ["auto", "headphones", "hdmi"];
@@ -296,6 +302,8 @@ pub fn entry(s: &Setting) -> (&'static str, String) {
             String::from(SOUND_OUTPUT_NAMES.get(*v as usize).copied().unwrap_or("auto")),
         ),
         Setting::Volume(v) => (KEY_VOLUME, format!("{}", v)),
+        Setting::Wallpaper(v) => (KEY_WALLPAPER, v.clone()),
+        Setting::WallpaperMinutes(v) => (KEY_WALLPAPER_MINUTES, format!("{}", v)),
     }
 }
 
@@ -366,6 +374,19 @@ pub fn apply_file(p: &Prefs, s: &mut Settings, warnings: &mut Vec<String>) {
             _ => bad(KEY_VOLUME, v),
         }
     }
+    if let Some(v) = p.get(KEY_WALLPAPER) {
+        if vibe_proto::wallpaper_ok(v) {
+            s.wallpaper = v.to_string();
+        } else {
+            bad(KEY_WALLPAPER, v);
+        }
+    }
+    if let Some(v) = p.get(KEY_WALLPAPER_MINUTES) {
+        match parse_int(v.trim()) {
+            Some(n) if (0..=vibe_proto::MAX_WALLPAPER_MINUTES as i32).contains(&n) => s.wallpaper_minutes = n as u16,
+            _ => bad(KEY_WALLPAPER_MINUTES, v),
+        }
+    }
 }
 
 /// Parses a UI scale: one of [`vibe_proto::SCALES`], with an optional `%`.
@@ -406,6 +427,8 @@ pub struct Overrides {
     pub scale: Option<u16>,
     /// `res=1920x1200`.
     pub resolution: Option<Resolution>,
+    /// `wallpaper=rustpi`: the wallpaper when the file names none (a board's default).
+    pub default_wallpaper: Option<String>,
 }
 
 impl Overrides {
@@ -457,6 +480,13 @@ impl Overrides {
                     Some(r) => o.resolution = Some(r),
                     None => warnings.push(format!("bad res={} (WIDTHxHEIGHT)", v)),
                 },
+                Some(("wallpaper", v)) => {
+                    if vibe_proto::wallpaper_ok(v) {
+                        o.default_wallpaper = Some(v.to_string());
+                    } else {
+                        warnings.push(format!("unknown wallpaper '{}'", v));
+                    }
+                }
                 _ if a == "reducemotion" || a == "reduce_motion" => o.reduce_motion = Some(true),
                 _ => {}
             }
@@ -485,6 +515,9 @@ pub fn resolve(file: Option<&[u8]>, o: &Overrides) -> Resolved {
     }
     if let Some(d) = o.default_dark {
         s.dark = d;
+    }
+    if let Some(w) = &o.default_wallpaper {
+        s.wallpaper = w.clone();
     }
     let mut warnings = Vec::new();
     let prefs = file
@@ -765,6 +798,28 @@ mod tests {
         assert!(!resolve(Some(file), &o).settings.dark, "the file wins");
         let both = Overrides::parse(["deftheme=dark", "theme=light"].into_iter(), &mut w);
         assert!(!resolve(None, &both).settings.dark, "theme= wins over everything");
+    }
+
+    #[test]
+    fn wallpaper_keys() {
+        let r = resolve(Some(b"wallpaper = /data/wallpapers/Beach.png\nwallpaper_minutes = 15\n"), &Overrides::default());
+        assert!(r.file_warnings.is_empty(), "{:?}", r.file_warnings);
+        assert_eq!((r.settings.wallpaper.as_str(), r.settings.wallpaper_minutes), ("/data/wallpapers/Beach.png", 15));
+        let r = resolve(Some(b"wallpaper = /etc/passwd\nwallpaper_minutes = 1441\n"), &Overrides::default());
+        assert_eq!(r.file_warnings.len(), 2);
+        assert_eq!((r.settings.wallpaper.as_str(), r.settings.wallpaper_minutes), ("lagoon", 0));
+        // A board's default sits below the file.
+        let mut w = Vec::new();
+        let o = Overrides::parse(["wallpaper=rustpi", "wallpaper=nope"].into_iter(), &mut w);
+        assert_eq!(w.len(), 1);
+        assert_eq!(resolve(None, &o).settings.wallpaper, "rustpi");
+        assert_eq!(resolve(Some(b"wallpaper = lagoon\n"), &o).settings.wallpaper, "lagoon");
+        let mut p = Prefs::default();
+        store(&mut p, &Setting::Wallpaper("/data/wallpapers/a b.png".into()));
+        store(&mut p, &Setting::WallpaperMinutes(60));
+        assert!(p.to_text().contains("wallpaper = /data/wallpapers/a b.png\nwallpaper_minutes = 60\n"));
+        let r = resolve(Some(p.to_text().as_bytes()), &Overrides::default());
+        assert_eq!((r.settings.wallpaper.as_str(), r.settings.wallpaper_minutes), ("/data/wallpapers/a b.png", 60));
     }
 
 }

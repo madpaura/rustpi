@@ -105,6 +105,8 @@ fn events() -> Vec<Event> {
                 modes: vec![Resolution::new(1280, 720), Resolution::new(1920, 1080)],
                 sound_output: SOUND_HDMI,
                 volume: 0,
+                wallpaper: String::from("/data/wallpapers/beach.png"),
+                wallpaper_minutes: 15,
             },
         },
     ]
@@ -291,7 +293,7 @@ fn settings_messages() {
     Request::GetSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [16]);
     // Unknown setting tag, bad bool, over-long layout name.
-    assert_eq!(Request::decode(&[17, 9, 0], &[]), Err(DecodeError::BadValue));
+    assert_eq!(Request::decode(&[17, 11, 0], &[]), Err(DecodeError::BadValue));
     assert_eq!(Request::decode(&[17, 0, 2], &[]), Err(DecodeError::BadValue));
     let long = Request::SetSetting { setting: Setting::Layout("x".repeat(MAX_LAYOUT_NAME + 1)) };
     assert_eq!(long.encode(&mut b, &mut h), Err(EncodeError::TooLong));
@@ -313,6 +315,8 @@ fn settings_messages() {
         Setting::Resolution { w: 1440, h: 900 },
         Setting::SoundOutput(SOUND_HEADPHONES),
         Setting::Volume(70),
+        Setting::Wallpaper(String::from("rustpi")),
+        Setting::WallpaperMinutes(5),
     ] {
         s.apply(&c);
     }
@@ -331,6 +335,8 @@ fn settings_messages() {
             modes: Vec::new(),
             sound_output: SOUND_HEADPHONES,
             volume: 70,
+            wallpaper: String::from("rustpi"),
+            wallpaper_minutes: 5,
         }
     );
     // Settings events are not about a window.
@@ -377,8 +383,19 @@ fn display_settings() {
     assert_eq!(b, [17, 8, 40]);
     let snd = Settings { sound_output: SOUND_HDMI, volume: 55, ..s.clone() };
     Event::FullSettings { settings: snd.clone() }.encode(&mut b, &mut h).unwrap();
-    assert_eq!(b[b.len() - 2..], [2, 55]);
+    // Then the wallpaper: its name (u16 length + bytes) and the interval (u16).
+    let tail = 2 + snd.wallpaper.len() + 2;
+    assert_eq!(b[b.len() - tail - 2..b.len() - tail], [2, 55]);
+    assert_eq!(b[b.len() - tail..b.len() - tail + 2], (snd.wallpaper.len() as u16).to_le_bytes());
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: snd }));
+    // Wallpaper settings: tags 9 and 10, after the sound bytes in FullSettings.
+    Request::SetSetting { setting: Setting::WallpaperMinutes(30) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 10, 30, 0]);
+    let wp = Settings { wallpaper: String::from("/data/wallpapers/x.png"), wallpaper_minutes: 60, ..s.clone() };
+    Event::FullSettings { settings: wp.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: wp }));
+    let long = Setting::Wallpaper("x".repeat(MAX_WALLPAPER_NAME + 1));
+    assert_eq!(Request::SetSetting { setting: long }.encode(&mut b, &mut h), Err(EncodeError::TooLong));
     // Too many modes: refused both ways.
     let many = Settings { modes: vec![r(800, 600); MAX_DISPLAY_MODES + 1], ..s.clone() };
     assert!(Event::FullSettings { settings: many }.encode(&mut b, &mut h).is_err());
@@ -446,4 +463,33 @@ fn video_buffer_index_and_handles_are_checked() {
     let mut b = Vec::new();
     Request::VideoQuery.encode(&mut b, &mut h).unwrap();
     assert!(Request::decode(&b, &[1]).is_err());
+}
+
+#[test]
+fn wallpaper_names() {
+    for ok in ["lagoon", "rustpi", "/data/wallpapers/beach.png", "/data/wallpapers/My Photo.PNG", "/data/wallpapers/été.png"] {
+        assert!(wallpaper_ok(ok), "{ok}");
+    }
+    assert_eq!(wallpaper_picture("/data/wallpapers/a b.png"), Some("a b.png"));
+    for bad in [
+        "",
+        "Lagoon",
+        "beach.png",
+        "/data/wallpapers/",
+        "/data/wallpapers/.png",
+        "/data/wallpapers/.hidden.png",
+        "/data/wallpapers/x.jpg",
+        "/data/wallpapers/sub/x.png",
+        "/data/wallpapers/../etc/x.png",
+        "/data/wallpapersx.png",
+        "/data/.secrets/x.png",
+        "/data/wallpapers/a\nb.png",
+    ] {
+        assert!(!wallpaper_ok(bad), "{bad}");
+    }
+    assert!(!wallpaper_ok("/data/wallpapers/a\u{7}.png"));
+    let long = alloc::format!("{}/{}.png", WALLPAPER_DIR, "x".repeat(MAX_WALLPAPER_NAME));
+    assert!(!wallpaper_ok(&long));
+    assert_eq!(Settings::default().wallpaper, "lagoon");
+    assert_eq!(WALLPAPER_MINUTES[0], 0);
 }

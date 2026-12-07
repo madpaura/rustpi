@@ -26,6 +26,7 @@ mod pages;
 mod preview;
 mod remote;
 mod sound;
+mod wallpaper;
 mod wifi;
 
 use alloc::format;
@@ -54,6 +55,7 @@ pub const SECTIONS: [(&str, Icon); 10] = [
     ("Storage", Icon::Folder),
     ("About", Icon::Info),
 ];
+const APPEARANCE: usize = 0;
 const NETWORK: usize = 3;
 const BLUETOOTH: usize = 4;
 const REMOTE: usize = 5;
@@ -79,6 +81,7 @@ pub enum Msg {
     Scale(usize),
     SoundOutput(usize),
     Volume(f32),
+    Wall(wallpaper::WallMsg),
     Net(network::NetMsg),
     Remote(remote::RemoteMsg),
     Bt(bluetooth::BtMsg),
@@ -111,6 +114,7 @@ struct SettingsApp {
     net: network::NetPage,
     remote: remote::RemotePage,
     bt: bluetooth::BtPage,
+    wall: wallpaper::WallPage,
     dialogs: Dialogs<Msg>,
 }
 
@@ -129,6 +133,7 @@ impl SettingsApp {
         let net = network::NetPage::new(core::mem::take(&mut ids.net), cx);
         let remote = remote::RemotePage::new(core::mem::take(&mut ids.remote), cx);
         let bt = bluetooth::BtPage::new(core::mem::take(&mut ids.bt), cx, net.admin());
+        let wall = wallpaper::WallPage::new(core::mem::take(&mut ids.wall), pages::is_pi());
         cx.watch_settings(|s| Msg::Settings(s.clone()));
         cx.on_visibility(Msg::Visible);
         let mut a = SettingsApp {
@@ -148,6 +153,7 @@ impl SettingsApp {
             net,
             remote,
             bt,
+            wall,
             dialogs: Dialogs::new(),
         };
         a.net.init(ui);
@@ -176,6 +182,10 @@ impl SettingsApp {
         }
         if self.section == REMOTE {
             self.remote.refresh(ui);
+        }
+        if self.section == APPEARANCE && self.known {
+            // Pictures added from elsewhere (a terminal, SSH) show up.
+            self.wall.refresh(ui, &self.cx);
         }
         self.update_ticking(ui);
     }
@@ -250,6 +260,8 @@ impl SettingsApp {
         ui.set_text(self.ids.zone_caption, &clock::zone_caption(s.tz_minutes));
         ui.set_checked(self.ids.clock24, s.clock_24h);
         sound::apply(ui, &self.ids.sound, s);
+        let s2 = self.settings.clone();
+        self.wall.apply(ui, &self.cx, &s2);
         self.apply_display(ui);
         let s = &self.settings;
         let (tz, h24) = (s.tz_minutes, s.clock_24h);
@@ -575,6 +587,7 @@ impl App for SettingsApp {
                 }
             }
             Msg::Remote(m) => self.remote.update(ui, &mut self.dialogs, m),
+            Msg::Wall(m) => self.wall.update(ui, &mut self.dialogs, &self.cx, m),
             Msg::Bt(m) => self.bt.update(ui, &mut self.dialogs, m),
             Msg::Dialog(m) => self.dialogs.update(ui, m),
             Msg::OpenAbout => match Command::new("/bin/about").spawn() {

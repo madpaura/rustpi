@@ -48,6 +48,7 @@ pub struct Ids {
     pub remote: crate::remote::RemoteIds,
     pub bt: crate::bluetooth::BtIds,
     pub sound: crate::sound::SoundIds,
+    pub wall: crate::wallpaper::WallIds,
 }
 
 /// The UI scales offered, as on the segmented control.
@@ -199,6 +200,7 @@ fn appearance(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId
                     .wrap()
                     .bind(&mut ids.theme_caption);
             });
+            crate::wallpaper::build(b, &mut ids.wall, s);
             b.card().children(|b| {
                 b.heading("Motion");
                 setting_row(
@@ -442,7 +444,7 @@ fn storage(b: &mut Builder<'_, Msg>, ids: &mut Ids) -> WidgetId {
 }
 
 /// Running on a Raspberry Pi (the only board with a sound output so far).
-fn is_pi() -> bool {
+pub(crate) fn is_pi() -> bool {
     sysinfo::hardware()
         .unwrap_or_default()
         .iter()

@@ -9,6 +9,8 @@
 extern crate alloc;
 
 mod dots;
+mod lagoon;
+pub mod wallpapers;
 
 use vibe_gfx::{
     Canvas, Color, Font, GlyphCache, Path, Rasterizer, Rect, Size, TextStyle, Transform,

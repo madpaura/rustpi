@@ -277,7 +277,7 @@ fn read_frame(r: &mut impl Read, sc: &mut Screen) -> Result<(), String> {
 }
 
 /// An RGB PNG of `px` (0xAARRGGBB, alpha dropped).
-fn encode_png(w: u32, h: u32, px: &[u32]) -> Vec<u8> {
+pub(crate) fn encode_png(w: u32, h: u32, px: &[u32]) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w * h * 3 + h) as usize);
     for row in px.chunks_exact(w as usize) {
         raw.push(0); // filter: none

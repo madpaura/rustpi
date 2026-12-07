@@ -1,0 +1,14 @@
+[package]
+name = "vibe-png"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+vibe-flate.workspace = true
+
+[dev-dependencies]
+vibe-flate.workspace = true

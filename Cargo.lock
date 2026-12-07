@@ -280,6 +280,7 @@ dependencies = [
  "vibe-brand",
  "vibe-crypto",
  "vibe-gfx",
+ "vibe-png",
  "vibe-proto",
  "vibe-rt",
  "vibe-ssh",
@@ -440,7 +441,10 @@ dependencies = [
 name = "vibe-brand"
 version = "0.6.2"
 dependencies = [
+ "vibe-flate",
  "vibe-gfx",
+ "vibe-png",
+ "vibe-proto",
 ]
 
 [[package]]
@@ -521,6 +525,13 @@ name = "vibe-net"
 version = "0.6.2"
 dependencies = [
  "vibe-crypto",
+]
+
+[[package]]
+name = "vibe-png"
+version = "0.6.2"
+dependencies = [
+ "vibe-flate",
 ]
 
 [[package]]

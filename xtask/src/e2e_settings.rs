@@ -14,6 +14,10 @@
 //!
 //! 5. Settings → Remote Login on fresh disks at 100 % light and 150 % dark
 //!    (`e2e_remote::looks`).
+//! 6. Wallpaper (`target/e2e/wallpaper.img`, with a red, a blue and a damaged PNG in
+//!    `/wallpapers`): clicking the red picture's tile in Settings shows it and saves it; with
+//!    `wallpaper_minutes = 1` the slideshow moves to the blue one within the minute without
+//!    saving; a damaged picture in the file gives the built-in default and one warning.
 //!
 //! Screenshots: `target/e2e/settings-*.png`, `target/e2e/remote-*.png`.
 
@@ -56,6 +60,8 @@ impl Phase<'_> {
     fn boot(&self, extra: &str) -> Result<Session, String> {
         let mut common = crate::parse(self.rest)?;
         common.disk = Some(self.disk.display().to_string());
+        // Room for the slideshow's minute (boots end long before when nothing waits).
+        common.timeout = common.timeout.or(Some(180));
         let mut append = String::from("wmlog swcursor");
         for a in [extra, common.append.as_str()] {
             if !a.is_empty() {
@@ -108,8 +114,15 @@ fn open_settings(s: &mut Session) -> Result<(i32, i32), String> {
     s.type_text("sett")?;
     sleep(200);
     s.chord(&["ret"])?;
+    // The two lines come in either order (the window can be mapped before the app logs it).
+    let from = s.position();
     s.wait_serial("settings: window shown", Duration::from_secs(10))?;
+    let after = s.position();
+    s.rewind(from);
     let line = s.wait_serial("\"Settings\" frame", Duration::from_secs(10))?;
+    if s.position() < after {
+        s.wait_serial("settings: window shown", Duration::from_secs(1))?;
+    }
     // `... "Settings" frame X,Y WxH content X,Y WxH Normal focused`
     let f: Vec<&str> = line
         .split("\"Settings\" ")
@@ -285,10 +298,96 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     r.check(warnings == 1, || {
         format!("boot 4: {warnings} warning lines (want exactly 1)")
     });
+    // 6. Wallpaper pictures, the slideshow and a damaged picture.
+    wallpaper(&mut p, &mut r, out)?;
     // 5. Settings → Remote Login on fresh disks: 100 % light, 150 % dark.
     let (r5, bad5) = crate::e2e_remote::looks(rest, quiet, out)?;
     r.checks += r5.checks;
     r.failures.extend(r5.failures);
     let bad = p.bad + bad5;
     Ok((r, bad))
+}
+
+/// A `w × h` PNG in one colour with a darker band (so it is a picture, not a flat fill).
+fn test_png(w: u32, h: u32, rgb: u32) -> Vec<u8> {
+    let px: Vec<u32> = (0..w * h).map(|i| if (i / w) % 40 < 4 { rgb >> 1 & 0x7f7f7f } else { rgb }).collect();
+    crate::capture::encode_png(w, h, &px)
+}
+
+fn rgb_near(c: u32, want: u32) -> bool {
+    (0..3).all(|k| (((c >> (8 * k)) & 0xff) as i32 - ((want >> (8 * k)) & 0xff) as i32).abs() < 24)
+}
+
+/// 6: wallpaper pictures on their own scratch disk.
+fn wallpaper(p: &mut Phase<'_>, r: &mut Report, out: &Path) -> Result<(), String> {
+    const RED: u32 = 0xd02818;
+    const BLUE: u32 = 0x1840c8;
+    let main_disk = std::mem::replace(&mut p.disk, out.join("wallpaper.img"));
+    let _ = std::fs::remove_file(&p.disk);
+    {
+        let mut fs = vibe_fs::host::create_image(&p.disk, 64 << 20)?;
+        fs.mkdir_all("/wallpapers").map_err(|e| format!("host mkdir: {e}"))?;
+        fs.write_file("/wallpapers/a red.png", &test_png(640, 360, RED)).map_err(|e| format!("host write: {e}"))?;
+        fs.write_file("/wallpapers/b blue.png", &test_png(320, 240, BLUE)).map_err(|e| format!("host write: {e}"))?;
+        let mut bad = test_png(64, 64, BLUE);
+        let n = bad.len();
+        bad[n / 2..n - 12].fill(0x55);
+        fs.write_file("/wallpapers/c broken.png", &bad).map_err(|e| format!("host write: {e}"))?;
+        fs.sync().map_err(|e| format!("host sync: {e}"))?;
+    }
+    // a. Through Settings: the third tile (after Lagoon and RustPi) is the red picture.
+    let mut s = p.boot("")?;
+    let c = open_settings(&mut s)?;
+    sleep(1500);
+    click(&mut s, c.0 + 563, c.1 + 448)?;
+    // Saved (400 ms after the change) and loaded, in either order.
+    let from = s.position();
+    let shown = s.wait_serial("compositor: wallpaper a red.png", Duration::from_secs(30));
+    r.check(shown.is_ok(), || "wallpaper: the clicked picture was not loaded".into());
+    s.rewind(from);
+    let saved = s.wait_serial("compositor: settings saved", Duration::from_secs(5));
+    r.check(saved.is_ok(), || "wallpaper: the choice was not saved".into());
+    sleep(800);
+    let img = shot(&mut s, "settings-07-wallpaper-red", out)?;
+    r.check(rgb_near(img.at(24, 24), RED), || format!("wallpaper: desktop is {:06x}, not red", img.at(24, 24) & 0xffffff));
+    p.finish(s, "wallpaper-a");
+    let conf = p.read_conf().unwrap_or_else(|e| e);
+    r.check(conf.contains("wallpaper = /data/wallpapers/a red.png"), || format!("wallpaper: desktop.conf {conf:?}"));
+
+    // b. The slideshow: every minute, to the next picture by name, not saved.
+    let set_conf = |p: &Phase<'_>, text: &str| -> Result<(), String> {
+        let mut fs = vibe_fs::host::open_image(&p.disk, false)?;
+        fs.write_file("/etc/desktop.conf", text.as_bytes()).map_err(|e| format!("host write: {e}"))?;
+        fs.sync().map_err(|e| format!("host sync: {e}"))
+    };
+    let slideshow = "wallpaper = /data/wallpapers/a red.png\nwallpaper_minutes = 1\n";
+    set_conf(p, slideshow)?;
+    let mut s = p.boot("")?;
+    let first = s.wait_serial("compositor: wallpaper a red.png", Duration::from_secs(30));
+    r.check(first.is_ok(), || "slideshow: the saved picture was not loaded at boot".into());
+    let next = s.wait_serial("compositor: wallpaper b blue.png", Duration::from_secs(80));
+    r.check(next.is_ok(), || "slideshow: no change within the minute".into());
+    sleep(800);
+    let img = shot(&mut s, "settings-08-wallpaper-slideshow", out)?;
+    r.check(rgb_near(img.at(24, 24), BLUE), || format!("slideshow: desktop is {:06x}, not blue", img.at(24, 24) & 0xffffff));
+    let log = p.finish(s, "wallpaper-b");
+    r.check(!log.iter().any(|l| l.contains("settings saved")), || "slideshow: its choice was saved".into());
+    let conf = p.read_conf().unwrap_or_else(|e| e);
+    r.check(conf == slideshow, || format!("slideshow: desktop.conf changed to {conf:?}"));
+
+    // c. A damaged picture: the default instead, one warning, the file kept as it was.
+    let broken = "wallpaper = /data/wallpapers/c broken.png\n";
+    set_conf(p, broken)?;
+    let mut s = p.boot("")?;
+    let warned = s.wait_serial("compositor: warning: wallpaper c broken.png", Duration::from_secs(30));
+    r.check(warned.is_ok(), || "damaged picture: no warning".into());
+    sleep(1200);
+    let img = shot(&mut s, "settings-09-wallpaper-broken", out)?;
+    r.check(luma_at(&img, 24, 24) > 150, || "damaged picture: the light default is not shown".into());
+    let log = p.finish(s, "wallpaper-c");
+    let warnings = log.iter().filter(|l| l.contains("compositor: warning")).count();
+    r.check(warnings == 1, || format!("damaged picture: {warnings} warning lines (want 1)"));
+    r.check(p.read_conf().unwrap_or_else(|e| e) == broken, || "damaged picture: desktop.conf rewritten".into());
+    p.disk = main_disk;
+    Ok(())
 }

@@ -81,6 +81,7 @@ mod mask;
 mod math;
 mod path;
 mod region;
+pub mod resample;
 mod shadow;
 mod shapes;
 mod span;

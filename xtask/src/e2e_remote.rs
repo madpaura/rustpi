@@ -125,6 +125,8 @@ pub fn open(s: &mut Session, pct: i32) -> Result<R, String> {
     let mark = s.position();
     s.chord(&["ret"])?;
     s.wait_serial("settings: window shown", Duration::from_secs(10))?;
+    // The window's frame line may come before or after the app's.
+    s.rewind(mark);
     let c = content(s, "Settings")?;
     sleep(300);
     let (x, y) = pos(c, at::SIDEBAR, pct);

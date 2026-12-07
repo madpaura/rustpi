@@ -142,6 +142,8 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             modes: Vec::new(),
             sound_output: vibe_proto::SOUND_AUTO,
             volume: 100,
+            wallpaper: "lagoon".into(),
+            wallpaper_minutes: 0,
         }
     );
 

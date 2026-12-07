@@ -99,7 +99,8 @@
 //! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
 //! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle), `VideoShow` (22), `VideoStop`
 //! (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
-//! end of `FullSettings`.
+//! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
+//! (tags 9 and 10), after them.
 //!
 //! ## Display: resolution and UI scale
 //!
@@ -707,6 +708,43 @@ pub struct Settings {
     pub sound_output: u8,
     /// Sound volume in percent, `0..=100` (0: silent).
     pub volume: u8,
+    /// The wallpaper: a built-in one ([`BUILTIN_WALLPAPERS`]) or a picture in
+    /// [`WALLPAPER_DIR`] (see [`wallpaper_ok`]).
+    pub wallpaper: String,
+    /// Change the wallpaper every this many minutes (0: never), up to
+    /// [`MAX_WALLPAPER_MINUTES`].
+    pub wallpaper_minutes: u16,
+}
+
+/// The built-in wallpapers by id (drawn by `vibe_brand::wallpapers`), the default first.
+pub const BUILTIN_WALLPAPERS: [&str; 2] = ["lagoon", "rustpi"];
+/// Where wallpaper pictures live (PNG files); [`Setting::Wallpaper`] names one by its path.
+pub const WALLPAPER_DIR: &str = "/data/wallpapers";
+/// Longest wallpaper name (a picture's path).
+pub const MAX_WALLPAPER_NAME: usize = 255;
+/// Longest slideshow interval accepted (a day).
+pub const MAX_WALLPAPER_MINUTES: u16 = 24 * 60;
+/// The slideshow intervals the Settings app offers (0: never).
+pub const WALLPAPER_MINUTES: [u16; 6] = [0, 1, 5, 15, 30, 60];
+
+/// A wallpaper picture's file name if `name` is the path of one: `WALLPAPER_DIR/NAME.png`
+/// (any case of `.png`), one path component, no control characters, at most
+/// [`MAX_WALLPAPER_NAME`] bytes in all.
+pub fn wallpaper_picture(name: &str) -> Option<&str> {
+    let file = name.strip_prefix(WALLPAPER_DIR)?.strip_prefix('/')?;
+    let ok = name.len() <= MAX_WALLPAPER_NAME
+        && !file.contains('/')
+        && !file.starts_with('.')
+        && file.len() > 4
+        && file.is_char_boundary(file.len() - 4)
+        && file[file.len() - 4..].eq_ignore_ascii_case(".png")
+        && !file.chars().any(char::is_control);
+    ok.then_some(file)
+}
+
+/// A valid [`Settings::wallpaper`]: a built-in id or a picture's path.
+pub fn wallpaper_ok(name: &str) -> bool {
+    BUILTIN_WALLPAPERS.contains(&name) || wallpaper_picture(name).is_some()
 }
 
 /// [`Settings::sound_output`]: the firmware chooses (HDMI when the monitor takes sound).
@@ -733,6 +771,8 @@ impl Default for Settings {
             modes: Vec::new(),
             sound_output: SOUND_AUTO,
             volume: 100,
+            wallpaper: String::from(BUILTIN_WALLPAPERS[0]),
+            wallpaper_minutes: 0,
         }
     }
 }
@@ -750,6 +790,8 @@ impl Settings {
             Setting::Resolution { w, h } => self.resolution = Resolution::new(*w, *h),
             Setting::SoundOutput(v) => self.sound_output = *v,
             Setting::Volume(v) => self.volume = *v,
+            Setting::Wallpaper(v) => self.wallpaper = v.clone(),
+            Setting::WallpaperMinutes(v) => self.wallpaper_minutes = *v,
         }
     }
 
@@ -792,6 +834,13 @@ pub enum Setting {
     SoundOutput(u8),
     /// Sound volume in percent, `0..=100` (more is rejected).
     Volume(u8),
+    /// The wallpaper (names failing [`wallpaper_ok`] are rejected). A picture that cannot be
+    /// read leaves the built-in default on the screen, reported in the next settings event.
+    Wallpaper(String),
+    /// The slideshow interval in minutes, `0..=`[`MAX_WALLPAPER_MINUTES`] (0: never; more is
+    /// rejected): the desktop then moves to the next wallpaper (built-in ones, then the
+    /// pictures in [`WALLPAPER_DIR`] by name) every so often, without saving it.
+    WallpaperMinutes(u16),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1414,6 +1463,14 @@ impl Setting {
                 w.u8(8);
                 w.u8(*v);
             }
+            Setting::Wallpaper(v) => {
+                w.u8(9);
+                w.str(v, MAX_WALLPAPER_NAME)?;
+            }
+            Setting::WallpaperMinutes(v) => {
+                w.u8(10);
+                w.u16(*v);
+            }
         }
         Ok(())
     }
@@ -1429,6 +1486,8 @@ impl Setting {
             6 => Setting::Resolution { w: r.u16()?, h: r.u16()? },
             7 => Setting::SoundOutput(r.u8()?),
             8 => Setting::Volume(r.u8()?),
+            9 => Setting::Wallpaper(r.str(MAX_WALLPAPER_NAME)?),
+            10 => Setting::WallpaperMinutes(r.u16()?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1858,6 +1917,8 @@ impl Event {
                 }
                 w.u8(settings.sound_output);
                 w.u8(settings.volume);
+                w.str(&settings.wallpaper, MAX_WALLPAPER_NAME)?;
+                w.u16(settings.wallpaper_minutes);
             }
             Event::VideoSupport { ok } => {
                 w.u8(18);
@@ -1945,6 +2006,8 @@ impl Event {
                     },
                     sound_output: r.u8()?,
                     volume: r.u8()?,
+                    wallpaper: r.str(MAX_WALLPAPER_NAME)?,
+                    wallpaper_minutes: r.u16()?,
                 },
             },
             18 => Event::VideoSupport { ok: r.bool()? },

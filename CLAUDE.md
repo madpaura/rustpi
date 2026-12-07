@@ -69,6 +69,9 @@ libs/ssh/      vibe-ssh      SSH-2 server protocol (pure library): version excha
                              rewrite, `conf::edit`); feature `client`: a client half for tests
 libs/flate/    vibe-flate    DEFLATE (RFC 1951) inflate/deflate, gzip (RFC 1952), zlib (RFC 1950), CRC-32, Adler-32:
                              streaming with fixed memory, levels 0..9 (pure library; for HTTP Content-Encoding, PNG)
+libs/png/      vibe-png      PNG reading (pure library, on vibe-flate): every colour type and depth, tRNS, Adam7, CRCs,
+                             rows streamed as premultiplied ARGB (a picture of any size decodes in two rows of
+                             memory), bounded by a pixel limit checked before inflating; checked against PIL
 libs/archive/  vibe-archive  tar (ustar, pax, GNU long names) read/write, zip read (zip64), safe member paths
                              (pure library; the I/O and extraction rules are /bin/tar's and /bin/unzip's)
 libs/text/     vibe-text     text processing (pure library): linear-time regular expressions (Pike VM; POSIX ERE/BRE
@@ -115,7 +118,7 @@ firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto 
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
-`tls`, `flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
+`tls`, `flate`, `png`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -303,6 +306,18 @@ userspace).
   fullscreen (`Context::set_fullscreen`; the controls hide), Escape leaves it; while the open dialog is up
   the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty area keeps the
   buffers), since a video plane would cover a dialog drawn in the window.
+- **Wallpaper** (`Settings::wallpaper`/`wallpaper_minutes`, keys `wallpaper`/`wallpaper_minutes` in
+  desktop.conf; the board's `wallpaper=` boot option is the default below the file): a built-in one
+  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi; drawn by `vibe_brand::wallpapers`) or a PNG picture
+  in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`; nothing else, so a client
+  cannot point the compositor at other files). Pictures are decoded by a compositor thread
+  (`user/compositor/src/wallload.rs`, waited on in the loop; seconds for a 4K photo on the Pi) straight into
+  `vibe_gfx::resample` (cover: scaled by the larger ratio, centred crop; triangle filter, premultiplied),
+  then the engine (`libs/wm/src/wallpaper.rs`) fades to it (400 ms; at once with reduce motion). Until the
+  first picture arrives a plain colour shows; one that cannot be read gives way to the built-in default,
+  reported but not saved. The slideshow (`wallpaper_minutes` > 0) moves through the pictures by name
+  (without any, the built-in ones) and saves nothing. Settings -> Appearance: thumbnails (made on a worker
+  thread, cached in `/data/wallpapers/.thumbs`), "Add picture…" (copies a PNG in), "Remove", the interval.
 - **Calendar**: clicking the panel clock opens a month calendar (`libs/wm/src/calendar.rs`; weeks from
   Monday, today from the wall clock, "the date is not set" without one); the arrows, the wheel, Left/Right
   (month), Up/Down (year) page it, the month's title or Home go back to today; it follows midnight.
@@ -574,10 +589,12 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
-                             # vibe-tls, vibe-flate, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
+                             # vibe-tls, vibe-flate, vibe-png, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed
+cargo test -p vibe-png --release -- --ignored        # + PIL's files in every mode and /usr/share/backgrounds/*.png
+                             # against PIL pixel for pixel (python3 with PIL)
 cargo test -p vibe-archive --release -- --ignored    # + 1M mutations, host bsdtar/GNU tar both ways, zip, python3 zip64
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
