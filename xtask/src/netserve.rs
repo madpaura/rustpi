@@ -38,6 +38,7 @@
 //! | `/web/notfound` | `404` with an HTML page |
 //!
 //! TCP echo: echoes until the client closes. UDP echo: every datagram back to its sender.
+//! The network benchmark's peer ([`crate::benchpeer`]) gets its own token, `benchpeer=PORT`.
 //! DNS (UDP): `host.test`, `tls.test`, `x.wild.test` and `other.test` A 10.0.2.2;
 //! `alias.test` CNAME `host.test` (+ its A);
 //! `chain.test` CNAME `alias.test` (no A: the resolver must query again); `nx.test` and
@@ -257,6 +258,8 @@ pub struct Servers {
     pub tcp_echo: u16,
     pub udp_echo: u16,
     pub dns: u16,
+    /// The network benchmark's peer (`crate::benchpeer`), for `bench net --peer`.
+    pub bench: u16,
     stop: Arc<AtomicBool>,
 }
 
@@ -269,14 +272,17 @@ impl Servers {
         let echo = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("echo: {e}"))?;
         let uecho = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp: {e}"))?;
         let dnss = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("dns: {e}"))?;
+        let bench = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bench: {e}"))?;
         let port = |a: std::io::Result<std::net::SocketAddr>| a.map(|a| a.port()).unwrap_or(0);
         let s = Servers {
             http: port(http.local_addr()),
             tcp_echo: port(echo.local_addr()),
             udp_echo: port(uecho.local_addr()),
             dns: port(dnss.local_addr()),
+            bench: port(bench.local_addr()),
             stop: stop.clone(),
         };
+        crate::benchpeer::spawn(bench, stop.clone());
         thread::spawn(move || {
             for c in http.incoming().flatten() {
                 let big = big.clone();
@@ -317,11 +323,11 @@ impl Servers {
         Ok(s)
     }
 
-    /// The kernel command-line token that tells the guest where they are.
+    /// The kernel command-line tokens that tell the guest where they are.
     pub fn cmdline(&self) -> String {
         format!(
-            "nettest={},{},{},{}",
-            self.http, self.tcp_echo, self.udp_echo, self.dns
+            "nettest={},{},{},{} benchpeer={}",
+            self.http, self.tcp_echo, self.udp_echo, self.dns, self.bench
         )
     }
 }

@@ -100,7 +100,11 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
-                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and installed
+                             agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
+                             disk, net with `--peer` to `cargo xtask bench-peer`, crypto, gfx = `simdbench`; one
+                             `GROUP NAME VALUE UNIT` line per result, or `--progress` tab-separated records for a
+                             program; the `benchmark` app, launcher "Benchmark", runs it and shows it live);
+                             every crate here is built and installed
                              as /bin/<name> in the system image; `video` plays H.264 MP4 on the Pi's hardware
                              decoder with its AAC sound (or a WAV file), the pictures timed by the sound's clock
                              (launcher "Video", capability `media`)
@@ -287,6 +291,12 @@ userspace).
   desktop settings like the theme: Settings -> Sound sets them, the Video app follows them live (and
   changes them: O cycles the output, up/down the volume). `vibe_rt::audio::volume_centi_db` is the curve
   (60 log10(p/100) dB).
+- **Benchmark app** (`user/benchmark`: the record reader, run model, saved results and table
+  are a host-tested library, `cargo test -p benchmark`): runs `/bin/bench --progress` in a session
+  (Stop is its Ctrl-C: it stops between steps, within about a second, and removes its disk files),
+  a tile and a bar per group from bench's plan (`P` record: the results each group gives, checked
+  by `bench::tool`), results as they arrive, compared with `/data/bench/results.tsv` (the last
+  value of each measurement; a change under 3 % is noise and not coloured).
 - **Panel meters**: clicking the CPU/memory gauges starts the System Monitor as the launcher does (the
   apps-list entry for `/bin/monitor`: `single`, so an open one comes forward).
 - **Video app**: a click plays/pauses (after the double-click interval), a double click or F toggles
@@ -548,6 +558,8 @@ cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http:
                              # host's ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `run --relay` starts it with QEMU
 cargo xtask run --agent-key anthropic   # store the key from the host's ANTHROPIC_API_KEY in the data disk's secret
                              # store (the image then holds it in clear); the launcher's Agent calls the API directly
+cargo xtask bench-peer       # the host end of the guest's `bench net --peer HOST:5201` (TCP download, upload,
+                             # round trips; every interface, no authentication: stop it afterwards)
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo xtask capture --pi HOST --png F.png   # screenshot/video of a board built with --screencast (debug only)
 cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release/rustpi-rpi3b.img(.gz): FAT boot
@@ -583,7 +595,8 @@ virtio devices on PCI (`--bus mixed`: some on each bus).
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
 Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless `--no-net`.
 Network tests are hermetic: `test` and `e2e` start small servers on the host's 127.0.0.1 (`xtask/src/netserve.rs`:
-HTTP routes, TCP/UDP echo, DNS) and pass their ports as `nettest=`; tests needing them say `skipped` without them.
+HTTP routes, TCP/UDP echo, DNS) and pass their ports as `nettest=` (and a bench peer as `benchpeer=`, for
+`bench::tool`); tests needing them say `skipped` without them.
 With OpenSSL 3+ on the host, `openssl s_server` peers (`xtask/src/tlsserve.rs`, ports as `tlstest=`) serve HTTPS with
 a throw-away CA under `target/tls-test/` that the test image trusts (its `/etc/hosts` maps `tls.test`, `x.wild.test`,
 `other.test` to 10.0.2.2). Nothing reaches the Internet or the host's DNS. `/bin/web` and the agent's `fetch` are tested

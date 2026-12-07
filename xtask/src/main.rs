@@ -1,6 +1,7 @@
 //! vibeOS build tool: `cargo xtask <build|run|test> [options]`.
 
 mod agentkey;
+mod benchpeer;
 mod capture;
 mod consolecheck;
 mod disk;
@@ -88,6 +89,9 @@ commands:
   relay                 the agent's relay to the model providers on 127.0.0.1:8787 (plain HTTP
                         from the guest, HTTPS upstream through the host's curl; keys from
                         ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `--port N`, `--upstream URL`)
+  bench-peer            the host end of the guest's `bench net --peer HOST:PORT` (TCP download,
+                        upload, round trips; port 5201 on every interface, no authentication;
+                        `--port N`, `--bind ADDR`)
   rpi3-jtag CMD         a Raspberry Pi 3 over JTAG (FT232H + OpenOCD): probe, reset, boot (load and
                         start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
   rpi3-image            build a complete Raspberry Pi 3 Model B SD card image (release profile;
@@ -395,8 +399,8 @@ fn git_version(root: &Path) -> Option<String> {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     let sha = git(&["rev-parse", "--short=7", "HEAD"]).filter(|s| !s.is_empty())?;
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
-        .is_some_and(|s| !s.is_empty());
+    let dirty =
+        git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
     Some(if dirty { format!("{sha}-dirty") } else { sha })
 }
 
@@ -1281,6 +1285,7 @@ fn main() -> ExitCode {
         "disk" => Some(disk::main(&args[1..])),
         "image" => Some(image_cmd(&args[1..])),
         "relay" => Some(relay::main(&args[1..])),
+        "bench-peer" => Some(benchpeer::main(&args[1..])),
         "rpi3-sd" => Some(rpi3_sd(&args[1..])),
         "rpi3-image" => Some(rpi3_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
         "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),

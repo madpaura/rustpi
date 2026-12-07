@@ -10,6 +10,7 @@ bench = false
 
 [dependencies]
 vibe-rt = { workspace = true }
+benchmark = { path = "../benchmark" }
 vibe-gfx = { workspace = true }
 vibe-proto = { workspace = true }
 vibe-app = { workspace = true }

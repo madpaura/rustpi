@@ -25,6 +25,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bench"
+version = "0.6.2"
+dependencies = [
+ "vibe-crypto",
+ "vibe-flate",
+ "vibe-rt",
+]
+
+[[package]]
+name = "benchmark"
+version = "0.6.2"
+dependencies = [
+ "vibe-app",
+ "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
 name = "bt"
 version = "0.6.2"
 dependencies = [
@@ -334,6 +352,7 @@ dependencies = [
 name = "tests"
 version = "0.6.2"
 dependencies = [
+ "benchmark",
  "vibe-agent",
  "vibe-app",
  "vibe-crypto",

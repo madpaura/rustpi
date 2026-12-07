@@ -1,0 +1,25 @@
+[package]
+name = "benchmark"
+version.workspace = true
+edition.workspace = true
+
+# Reading `bench --progress`, the run's state, the comparison with the last results and the
+# results table are a `no_std` library tested on the host with `cargo test -p benchmark`; the
+# window is the binary, built for vibeOS only.
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[[bin]]
+name = "benchmark"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-ui = { workspace = true }
+
+[target.'cfg(target_os = "none")'.dependencies]
+vibe-rt = { workspace = true }
+vibe-app = { workspace = true }

@@ -34,6 +34,10 @@ pub static TESTS: &[Test] = &[
         name: "bench::memory_overhead",
         f: memory,
     },
+    Test {
+        name: "bench::tool",
+        f: tool,
+    },
 ];
 
 fn per(total: Duration, n: u64) -> u64 {
@@ -230,4 +234,145 @@ fn memory() {
         h.join().unwrap();
     }
     check!(true);
+}
+
+/// `/bin/bench --progress --quick` on every group, read with the Benchmark app's own record
+/// reader and run model (`benchmark::proto`, `benchmark::run`), against `cargo xtask test`'s
+/// bench peer when there is one (`benchpeer=PORT`, guest side 10.0.2.2): every group ends
+/// well with exactly the results its plan announced (the app's progress bars rely on it),
+/// the real-link measurements work, the human format still reads, and Stop (Ctrl-C through a
+/// session's control channel, as the app sends it) ends a run early and removes its files.
+fn tool() {
+    use alloc::string::String;
+    use benchmark::proto::parse;
+    use benchmark::run::{Run, State};
+    use vibe_rt::process::Command;
+    use vibe_rt::session::capture;
+
+    let peer = vibe_rt::sysinfo::cmdline().ok().and_then(|c| {
+        c.split_whitespace()
+            .find_map(|t| t.strip_prefix("benchpeer="))
+            .map(String::from)
+    });
+    let peer =
+        peer.filter(|_| vibe_rt::net::interface().is_ok_and(|i| i.present && i.addr.is_some()));
+    let groups = ["cpu", "mem", "sys", "disk", "net", "crypto", "gfx"];
+    let mut cmd = Command::new("/bin/bench")
+        .arg("--progress")
+        .arg("--quick")
+        .args(groups);
+    let to = peer.as_ref().map(|p| alloc::format!("10.0.2.2:{p}"));
+    if let Some(t) = &to {
+        cmd = cmd.arg("--peer").arg(t);
+    }
+    let c = capture(
+        cmd,
+        b"",
+        64 << 10,
+        Some(Instant::after(Duration::from_secs(600))),
+    )
+    .unwrap();
+    let out = String::from_utf8_lossy(&c.output);
+    check!(!c.timed_out, "bench timed out");
+    check_eq!(c.code, 0);
+    let mut run = Run::new(&groups);
+    for l in out.lines() {
+        match parse(l) {
+            Some(r) => {
+                run.apply(r);
+            }
+            None => println!("  not a record: {l:?}"),
+        }
+        if l.starts_with("R\t") {
+            println!("  {}", l.replace('\t', "  "));
+        }
+    }
+    check!(out.lines().all(|l| parse(l).is_some()), "stray output");
+    for g in &run.groups {
+        check_eq!(g.state, State::Done);
+        check!(
+            g.got == g.expected,
+            "{}: {} results, {} planned",
+            g.key,
+            g.got,
+            g.expected
+        );
+    }
+    check!(run.done.is_some_and(|d| !d.2 && d.0 == run.results));
+    check!(out.contains("sequential write + sync"));
+    check!(out.contains("NEON"));
+    if to.is_some() {
+        check!(out.contains("TCP download from the peer"));
+        check!(out.contains("TCP upload to the peer"));
+        check!(out.contains("TCP round trip to the peer"));
+    } else {
+        println!("  (no bench peer: the real-link part was not run)");
+    }
+
+    // The human format.
+    let c = capture(
+        Command::new("/bin/bench").args(["--quick", "crypto"]),
+        b"",
+        16 << 10,
+        Some(Instant::after(Duration::from_secs(120))),
+    )
+    .unwrap();
+    let out = String::from_utf8_lossy(&c.output);
+    check_eq!(c.code, 0);
+    check!(out.starts_with("bench: RustPi "), "{out}");
+    check_eq!(out.lines().filter(|l| l.starts_with("crypto ")).count(), 6);
+    check!(
+        out.lines()
+            .last()
+            .is_some_and(|l| l.starts_with("bench: 6 results in"))
+    );
+
+    // Stop: a Ctrl-C while the disk group runs.
+    stop_during_disk();
+    // No scratch directory is left behind.
+    let left = vibe_rt::fs::read_dir("/data/tmp")
+        .map(|d| d.flatten().filter(|e| e.name.starts_with("bench.")).count())
+        .unwrap_or(0);
+    check_eq!(left, 0);
+}
+
+/// Starts `bench --progress disk` the way the Benchmark app does (a session with a control
+/// channel), interrupts it once the disk group has begun, and expects a clean early end.
+fn stop_during_disk() {
+    use alloc::string::String;
+    use vibe_rt::process::Command;
+    use vibe_rt::session::{Interrupted, Session};
+    use vibe_rt::tty::WinSize;
+
+    let size = WinSize {
+        cols: 80,
+        rows: 24,
+        width_px: 0,
+        height_px: 0,
+    };
+    let mut s = Session::spawn(
+        Command::new("/bin/bench").args(["--progress", "--size", "16", "disk"]),
+        Some(size),
+    )
+    .unwrap();
+    let deadline = Instant::after(Duration::from_secs(120));
+    let mut text = String::new();
+    let mut sent = false;
+    while !s.output_closed() {
+        let _ = s
+            .output()
+            .as_handle()
+            .wait(signals::READABLE | signals::PEER_CLOSED, Some(deadline));
+        check!(Instant::now() < deadline, "bench did not end: {text}");
+        s.read_output(64 << 10, |b| text.push_str(&String::from_utf8_lossy(b)));
+        if !sent && text.contains("G\tdisk\n") {
+            // It asked to catch Ctrl-C before printing anything, so this is delivered.
+            check_eq!(s.interrupt(), Interrupted::Delivered);
+            sent = true;
+        }
+    }
+    check!(sent, "the disk group never began: {text}");
+    check_eq!(s.wait().unwrap(), 130);
+    check!(text.contains("F\tdisk\tstopped\n"), "{text}");
+    check!(text.trim_end().ends_with("\tstopped"), "{text}");
 }

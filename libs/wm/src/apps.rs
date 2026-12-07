@@ -194,7 +194,7 @@ mod tests {
     fn the_shipped_list_keeps_system_apps_single() {
         let a = parse(include_str!("../../../assets/etc/apps.conf"));
         let single: Vec<&str> = a.entries.iter().filter(|e| e.single).map(|e| e.command.as_str()).collect();
-        assert_eq!(single, ["/bin/about", "/bin/monitor", "/bin/settings", "/bin/terminal /bin/wifi", "/bin/terminal /bin/bt"]);
+        assert_eq!(single, ["/bin/about", "/bin/monitor", "/bin/settings", "/bin/terminal /bin/wifi", "/bin/terminal /bin/bt", "/bin/benchmark"]);
     }
 
     #[test]
