@@ -9,7 +9,8 @@
 //!   selection (drag; double-click word, triple-click line; Shift+click extends), middle-click
 //!   pastes, the wheel and Shift+PgUp/PgDn scroll back; programs that enable mouse reporting
 //!   get the pointer (hold Shift to select anyway); right-click opens a menu.
-//! * **Size**: the grid follows the window and the program receives `WINSIZE`.
+//! * **Size**: the grid follows the window and the program receives `WINSIZE`; Ctrl+= / Ctrl+-
+//!   make the text larger or smaller (10 % steps; Ctrl+0: normal), the grid following.
 //! * Title from OSC 0/2, colours follow the desktop theme, the cursor blinks only while focused.
 //! * The program exiting with 0 closes the window; otherwise the exit status is shown.
 //! * Ctrl+Shift+F11 logs the visible text (`terminal: row NN |...`) — for tests.
@@ -106,10 +107,15 @@ struct App_ {
     /// is kept until that size (or any other the user picks later) arrives.
     /// `(wanted size, grid, size it was asked from)`.
     keep_grid: Option<(Size, (u16, u16), Size)>,
+    /// Text size steps of 10 % from the normal (Ctrl+= / Ctrl+- / Ctrl+0).
+    zoom: i32,
 }
 
 /// Font size and padding of the terminal at 100 %.
 const FONT_SIZE: f32 = 15.0;
+/// Zoom steps (10 % each) below and above the normal text size.
+const ZOOM_OUT: i32 = 4;
+const ZOOM_IN: i32 = 15;
 const PADDING: i32 = 8;
 
 /// Sets the terminal's font for UI scale `k`: the largest size (from `15 × k` down, in
@@ -117,8 +123,8 @@ const PADDING: i32 = 8;
 /// `k ×` the padding. A window sized for `cols × rows` at 100 % and scaled by `k` (which is
 /// what the compositor and `vibe_app::run` do) then holds exactly the same grid: the terminal
 /// keeps its columns and rows and only its pixel size changes.
-fn set_scale(term: &mut Terminal, k: Scale) {
-    term.set_font_size(FONT_SIZE, PADDING);
+fn set_scale(term: &mut Terminal, k: Scale, font: f32) {
+    term.set_font_size(font, PADDING);
     let base = term.cell_size();
     if k.is_one() {
         return;
@@ -127,7 +133,7 @@ fn set_scale(term: &mut Terminal, k: Scale) {
         base.w * k.percent() as i32 / 100,
         base.h * k.percent() as i32 / 100,
     );
-    let mut size = k.pxf(FONT_SIZE);
+    let mut size = k.pxf(font);
     let floor = size * 0.8;
     loop {
         term.set_font_size(size, k.px(PADDING));
@@ -192,6 +198,7 @@ impl App_ {
             sized: false,
             scale: Scale::ONE,
             keep_grid: None,
+            zoom: 0,
         };
         let bg = a.term.config().scheme.bg;
         ui.build(|b| {
@@ -376,8 +383,41 @@ impl App_ {
             }
             Action::Copy => self.copy(ui),
             Action::Paste => ui.request(Request::GetClipboard),
+            Action::Zoom(z) => self.zoom(ui, z),
             Action::Ignore => {}
         }
+    }
+
+    /// The font size at 100 % with the zoom applied.
+    fn font_size(&self) -> f32 {
+        FONT_SIZE * (10 + self.zoom) as f32 / 10.0
+    }
+
+    /// Larger or smaller text: the window keeps its size, the grid follows (fewer or more
+    /// columns and rows), and the program is told.
+    fn zoom(&mut self, ui: &mut Ui<Msg>, step: i8) {
+        let z = if step == 0 {
+            0
+        } else {
+            (self.zoom + step as i32).clamp(-ZOOM_OUT, ZOOM_IN)
+        };
+        if z == self.zoom {
+            return;
+        }
+        self.zoom = z;
+        let k = self.scale;
+        let font = self.font_size();
+        set_scale(&mut self.term, k, font);
+        let p = k.percent() as usize;
+        self.glyphs = GlyphCache::new(256 * 1024 * p * p / 10_000);
+        self.keep_grid = None;
+        let c = ui.rect(self.canvas);
+        let size = Size::new(c.w, c.h);
+        self.term.resize_to_fit(size);
+        self.sess.set_size(win_size(&self.term, size));
+        self.watch_writable();
+        self.term.invalidate();
+        self.frame();
     }
 
     fn copy(&mut self, ui: &mut Ui<Msg>) {
@@ -417,7 +457,8 @@ impl App_ {
                 let rescaled = k != self.scale;
                 if rescaled {
                     self.scale = k;
-                    set_scale(&mut self.term, k);
+                    let font = self.font_size();
+                    set_scale(&mut self.term, k, font);
                     let p = k.percent() as usize;
                     self.glyphs = GlyphCache::new(256 * 1024 * p * p / 10_000);
                     // Same grid, new cell size: ask for exactly the window that holds it (the

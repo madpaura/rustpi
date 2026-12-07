@@ -1,0 +1,20 @@
+# Developer: the board's SSH server (Settings -> Remote Login beside the terminal).
+clean
+glide 35 1047 300
+click
+sleep 900
+glide 397 786 300
+click
+sleep 2500
+glide 649 465 300
+click
+sleep 2000
+move 1700 900
+term split
+pause 1200
+$ ssh vibe@$PI 'uname -a; uptime'
+$ ssh vibe@$PI 'ps | head -14'
+$ echo "hello from the host" | ssh vibe@$PI 'cat > /data/tmp/hello.txt; cat /data/tmp/hello.txt; rm /data/tmp/hello.txt'
+$ ssh vibe@$PI 'df; ls /data/videos'
+$ ssh vibe@$PI 'bench --quick crypto'
+pause 2000

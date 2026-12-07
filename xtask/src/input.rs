@@ -15,6 +15,8 @@ Sends mouse and keyboard input to a vibeOS built with --remote-input (e.g. cargo
 rpi3-jtag boot --release --system --remote-input). SCRIPT: commands separated by ';' or
 newlines (several arguments are joined with ';'):
   move X Y            pointer to screen pixel (X, Y)
+  glide X Y [MS]      pointer to (X, Y) smoothly from where the last move left it, in MS
+                      (default 500; eased; a jump if no move came before)
   click [BUTTON]      press and release: left (default), right, middle
   doubleclick         two left clicks
   down [BUTTON]       press; up [BUTTON]: release
@@ -23,10 +25,12 @@ newlines (several arguments are joined with ';'):
   type TEXT           types TEXT (the rest of the command; US keyboard layout)
   key KEYS            a key or a chord joined by '+': ctrl+alt+t, enter, esc, tab, f5,
                       shift+tab, super, up, pagedown, backspace, delete, space, a, 1...
+  pace MS             later `type` commands wait MS between keys (default 12; demos: 60..90,
+                      varied a little so it reads as typing)
   sleep MS            waits
 --gap MS: pause after each command (default 60), so animations and repaints follow. The
-whole script goes in one request and the board plays it with these waits (at most 4096
-events and 120 s).
+board plays a request with these waits (at most 4096 events and 120 s); a longer script is
+sent as several requests, one after the other.
 No authentication on the board's side: debug builds only.
 ";
 
@@ -63,47 +67,121 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
     if host.is_empty() || script.is_empty() {
         return Err(format!("input: give --pi and a script\n{HELP}"));
     }
-    let addr = if host.contains(':') {
-        host
-    } else {
-        format!("{host}:7070")
-    };
-    let text = script.join(";");
-    let cmds = parse(&text)?;
-    // One request for the whole script, each event with the wait before it: the board plays
-    // them with that timing, whatever the network does.
-    let mut recs: Vec<(Ev, u32)> = Vec::new();
-    let mut wait = 0u32;
-    for c in cmds {
-        match c {
-            Cmd::Sleep(ms) => wait = wait.saturating_add(ms.min(u32::MAX as u64) as u32),
-            Cmd::Events(batches) => {
-                for (i, b) in batches.iter().enumerate() {
-                    if i > 0 {
-                        // Between the steps of one command (keys of a text, drag steps).
-                        wait = wait.saturating_add(12);
-                    }
-                    for (k, &e) in b.iter().enumerate() {
-                        recs.push((e, if k == 0 { wait } else { 0 }));
-                    }
-                    wait = 0;
-                }
-                wait = gap.min(u32::MAX as u64) as u32;
-            }
-        }
-    }
-    let total: u64 = recs.iter().map(|r| r.1 as u64).sum::<u64>() + wait as u64;
-    send(&addr, &recs, total)?;
-    if wait > 0 {
-        std::thread::sleep(Duration::from_millis(wait as u64));
-    }
+    let mut p = Player::new(&host, gap);
+    p.run(&script.join(";"))?;
     Ok(ExitCode::SUCCESS)
 }
 
+/// Plays input scripts on a board, remembering where the pointer is between them (for
+/// `glide`) and the typing pace.
+pub struct Player {
+    addr: String,
+    gap: u32,
+    st: State,
+}
+
+/// What a script changes for the commands after it.
+struct State {
+    /// The pointer, as the last move left it.
+    pos: Option<(i32, i32)>,
+    /// Milliseconds between typed keys.
+    pace: u32,
+    /// For the pace's variation.
+    seed: u32,
+}
+
+/// Records one request may carry, and its waits: the board's limits, with room to spare.
+const REQ_EVENTS: usize = 4000;
+const REQ_WAIT_MS: u64 = 100_000;
+
+impl Player {
+    pub fn new(host: &str, gap: u64) -> Player {
+        Player {
+            addr: if host.contains(':') {
+                host.to_string()
+            } else {
+                format!("{host}:7070")
+            },
+            gap: gap.min(u32::MAX as u64) as u32,
+            st: State {
+                pos: None,
+                pace: 12,
+                seed: 0x9e37_79b9,
+            },
+        }
+    }
+
+    /// Plays `text` (commands separated by ';' or newlines) and returns once the board has.
+    pub fn run(&mut self, text: &str) -> Result<(), String> {
+        self.play(text, &[';', '\n'])
+    }
+
+    /// Like [`Player::run`] with one command per line: `;` stays in `type` text (scene files).
+    pub fn run_lines(&mut self, text: &str) -> Result<(), String> {
+        self.play(text, &['\n'])
+    }
+
+    fn play(&mut self, text: &str, seps: &[char]) -> Result<(), String> {
+        let cmds = parse_split(text, seps, &mut self.st)?;
+        // Each event with the wait before it: the board plays them with that timing,
+        // whatever the network does.
+        let mut recs: Vec<(Ev, u32)> = Vec::new();
+        let mut wait = 0u32;
+        for c in cmds {
+            match c {
+                Cmd::Sleep(ms) => wait = wait.saturating_add(ms.min(u32::MAX as u64) as u32),
+                Cmd::Events(batches) => {
+                    for (i, (b, before)) in batches.iter().enumerate() {
+                        if i > 0 {
+                            wait = wait.saturating_add(*before);
+                        }
+                        for (k, &e) in b.iter().enumerate() {
+                            recs.push((e, if k == 0 { wait } else { 0 }));
+                        }
+                        wait = 0;
+                    }
+                    wait = self.gap;
+                }
+            }
+        }
+        // In requests within the board's limits, cut between batches (after a SYN_REPORT).
+        let mut start = 0;
+        while start < recs.len() {
+            let (mut end, mut ms, mut cut) = (start, 0u64, start);
+            while end < recs.len() && end - start < REQ_EVENTS && ms + (recs[end].1 as u64) < REQ_WAIT_MS {
+                ms += recs[end].1 as u64;
+                end += 1;
+                if recs[end - 1].0.0 == EV_SYN {
+                    cut = end;
+                }
+            }
+            if end == recs.len() {
+                cut = end;
+            }
+            if cut == start {
+                return Err("input: one command waits too long (over 100 s)".into());
+            }
+            let chunk = &recs[start..cut];
+            send(&self.addr, chunk, chunk.iter().map(|r| r.1 as u64).sum())?;
+            start = cut;
+        }
+        if wait > 0 {
+            std::thread::sleep(Duration::from_millis(wait as u64));
+        }
+        Ok(())
+    }
+}
+
 enum Cmd {
-    /// Batches of events, each ending with a `SYN_REPORT`, sent one request each.
-    Events(Vec<Vec<Ev>>),
+    /// Batches of events, each ending with a `SYN_REPORT`, with the milliseconds to wait
+    /// before each (the first one's is the gap after the previous command instead).
+    Events(Vec<(Vec<Ev>, u32)>),
     Sleep(u64),
+}
+
+/// Batches with the usual 12 ms between them.
+fn steps(v: Vec<Vec<Ev>>) -> Cmd {
+    Cmd::Events(v.into_iter().map(|b| (b, 12)).collect())
 }
 
 fn syn(mut v: Vec<Ev>) -> Vec<Ev> {
@@ -111,9 +189,14 @@ fn syn(mut v: Vec<Ev>) -> Vec<Ev> {
     v
 }
 
-fn parse(text: &str) -> Result<Vec<Cmd>, String> {
+#[cfg(test)]
+fn parse(text: &str, st: &mut State) -> Result<Vec<Cmd>, String> {
+    parse_split(text, &[';', '\n'], st)
+}
+
+fn parse_split(text: &str, seps: &[char], st: &mut State) -> Result<Vec<Cmd>, String> {
     let mut out = Vec::new();
-    for raw in text.split([';', '\n']) {
+    for raw in text.split(seps) {
         let line = raw.trim();
         if line.is_empty() {
             continue;
@@ -138,49 +221,97 @@ fn parse(text: &str) -> Result<Vec<Cmd>, String> {
         };
         let cmd = match word {
             "move" => match nums()?[..] {
-                [x, y] => Cmd::Events(vec![syn(vec![(EV_ABS, 0, x), (EV_ABS, 1, y)])]),
+                [x, y] => {
+                    st.pos = Some((x, y));
+                    steps(vec![syn(vec![(EV_ABS, 0, x), (EV_ABS, 1, y)])])
+                }
                 _ => return Err(format!("input: move X Y, not '{line}'")),
+            },
+            "glide" => {
+                let (x, y, ms) = match nums()?[..] {
+                    [x, y] => (x, y, 500),
+                    [x, y, ms] if ms >= 0 => (x, y, ms),
+                    _ => return Err(format!("input: glide X Y [MS], not '{line}'")),
+                };
+                let from = st.pos.unwrap_or((x, y));
+                st.pos = Some((x, y));
+                // About 60 positions a second, eased in and out.
+                let n = (ms / 16).max(1);
+                let mut v = Vec::new();
+                for i in 1..=n {
+                    let t = i as f64 / n as f64;
+                    let e = t * t * (3.0 - 2.0 * t);
+                    let px = from.0 + ((x - from.0) as f64 * e).round() as i32;
+                    let py = from.1 + ((y - from.1) as f64 * e).round() as i32;
+                    v.push((syn(vec![(EV_ABS, 0, px), (EV_ABS, 1, py)]), (ms / n) as u32));
+                }
+                Cmd::Events(v)
+            }
+            "pace" => match nums()?[..] {
+                [ms] if (0..=2000).contains(&ms) => {
+                    st.pace = ms as u32;
+                    continue;
+                }
+                _ => return Err(format!("input: pace MS, not '{line}'")),
             },
             "click" => {
                 let b = button(rest)?;
-                Cmd::Events(vec![syn(vec![(EV_KEY, b, 1)]), syn(vec![(EV_KEY, b, 0)])])
+                steps(vec![syn(vec![(EV_KEY, b, 1)]), syn(vec![(EV_KEY, b, 0)])])
             }
-            "doubleclick" => Cmd::Events(
+            "doubleclick" => steps(
                 (0..2)
                     .flat_map(|_| [syn(vec![(EV_KEY, 0x110, 1)]), syn(vec![(EV_KEY, 0x110, 0)])])
                     .collect(),
             ),
-            "down" => Cmd::Events(vec![syn(vec![(EV_KEY, button(rest)?, 1)])]),
-            "up" => Cmd::Events(vec![syn(vec![(EV_KEY, button(rest)?, 0)])]),
+            "down" => steps(vec![syn(vec![(EV_KEY, button(rest)?, 1)])]),
+            "up" => steps(vec![syn(vec![(EV_KEY, button(rest)?, 0)])]),
             "drag" => match nums()?[..] {
                 [x1, y1, x2, y2] => {
                     let mut v = vec![
                         syn(vec![(EV_ABS, 0, x1), (EV_ABS, 1, y1)]),
                         syn(vec![(EV_KEY, 0x110, 1)]),
                     ];
-                    let steps = 12;
-                    for i in 1..=steps {
-                        let x = x1 + (x2 - x1) * i / steps;
-                        let y = y1 + (y2 - y1) * i / steps;
+                    let n = 12;
+                    for i in 1..=n {
+                        let x = x1 + (x2 - x1) * i / n;
+                        let y = y1 + (y2 - y1) * i / n;
                         v.push(syn(vec![(EV_ABS, 0, x), (EV_ABS, 1, y)]));
                     }
                     v.push(syn(vec![(EV_KEY, 0x110, 0)]));
-                    Cmd::Events(v)
+                    st.pos = Some((x2, y2));
+                    steps(v)
                 }
                 _ => return Err(format!("input: drag X1 Y1 X2 Y2, not '{line}'")),
             },
             "scroll" => match nums()?[..] {
                 // evdev: positive is away from the user (up).
-                [n] => Cmd::Events(vec![syn(vec![(EV_REL, REL_WHEEL, -n)])]),
+                [n] => steps(vec![syn(vec![(EV_REL, REL_WHEEL, -n)])]),
                 _ => return Err(format!("input: scroll N, not '{line}'")),
             },
             "type" => {
-                let text = rest.trim_matches('"');
+                // "quoted" (to keep spaces at the ends): only a pair around the whole text.
+                let text = rest
+                    .strip_prefix('"')
+                    .and_then(|t| t.strip_suffix('"'))
+                    .filter(|t| !t.contains('"'))
+                    .unwrap_or(rest);
                 let mut v = Vec::new();
                 for c in text.chars() {
                     let (shift, code) =
                         char_key(c).ok_or_else(|| format!("input: cannot type '{c}'"))?;
-                    v.extend(tap(&[(shift, code)]));
+                    // The pace before each key (varied by up to a third), quick within it.
+                    st.seed ^= st.seed << 13;
+                    st.seed ^= st.seed >> 17;
+                    st.seed ^= st.seed << 5;
+                    let vary = if st.pace >= 30 {
+                        (st.seed % (st.pace / 3 * 2 + 1)) as i64 - (st.pace / 3) as i64
+                    } else {
+                        0
+                    };
+                    let before = (st.pace as i64 + vary).max(0) as u32;
+                    for (i, b) in tap(&[(shift, code)]).into_iter().enumerate() {
+                        v.push((b, if i == 0 { before } else { 12.min(before.max(1)) }));
+                    }
                 }
                 Cmd::Events(v)
             }
@@ -203,7 +334,7 @@ fn parse(text: &str) -> Result<Vec<Cmd>, String> {
                 if keys.is_empty() {
                     return Err(format!("input: key KEYS, not '{line}'"));
                 }
-                Cmd::Events(tap(&keys))
+                steps(tap(&keys))
             }
             "sleep" | "wait" => match nums()?[..] {
                 [ms] if ms >= 0 => Cmd::Sleep(ms as u64),
@@ -377,24 +508,64 @@ mod tests {
 
     #[test]
     fn scripts() {
-        let c = parse("move 10 20; click; type Hi!; key ctrl+alt+t; sleep 5").unwrap();
+        let st = &mut State {
+            pos: None,
+            pace: 12,
+            seed: 1,
+        };
+        let c = parse("move 10 20; click; type Hi!; key ctrl+alt+t; sleep 5", st).unwrap();
         assert_eq!(c.len(), 5);
         let Cmd::Events(m) = &c[0] else { panic!() };
-        assert_eq!(m[0], [(EV_ABS, 0, 10), (EV_ABS, 1, 20), (EV_SYN, 0, 0)]);
+        assert_eq!(m[0].0, [(EV_ABS, 0, 10), (EV_ABS, 1, 20), (EV_SYN, 0, 0)]);
         // "Hi!": shift+h, i, shift+1, each pressed and released.
         let Cmd::Events(t) = &c[2] else { panic!() };
         assert_eq!(t.len(), 4 + 2 + 4);
-        assert_eq!(t[1][0], (EV_KEY, 35, 1));
+        assert_eq!(t[1].0[0], (EV_KEY, 35, 1));
         // A chord: all pressed, then released in reverse.
         let Cmd::Events(k) = &c[3] else { panic!() };
-        let order: Vec<(u16, i32)> = k.iter().map(|b| (b[0].1, b[0].2)).collect();
+        let order: Vec<(u16, i32)> = k.iter().map(|b| (b.0[0].1, b.0[0].2)).collect();
         assert_eq!(
             order,
             [(29, 1), (56, 1), (20, 1), (20, 0), (56, 0), (29, 0)]
         );
         assert!(matches!(c[4], Cmd::Sleep(5)));
-        assert!(parse("move 1").is_err());
-        assert!(parse("type é").is_err());
-        assert!(parse("key hyper").is_err());
+        assert!(parse("move 1", st).is_err());
+        assert!(parse("type é", st).is_err());
+        assert!(parse("key hyper", st).is_err());
+    }
+
+    #[test]
+    fn glide_and_pace() {
+        let st = &mut State {
+            pos: None,
+            pace: 12,
+            seed: 1,
+        };
+        // From the last move, eased, ending exactly on the target.
+        let c = parse("move 100 100; glide 300 200 320", st).unwrap();
+        let Cmd::Events(g) = &c[1] else { panic!() };
+        assert_eq!(g.len(), 20);
+        assert_eq!(g.last().unwrap().0[..2], [(EV_ABS, 0, 300), (EV_ABS, 1, 200)]);
+        let xs: Vec<i32> = g.iter().map(|b| b.0[0].2).collect();
+        assert!(xs.windows(2).all(|w| w[0] <= w[1]));
+        // Eased: the first step is shorter than a middle one.
+        assert!(xs[0] - 100 < xs[10] - xs[9]);
+        assert_eq!(st.pos, Some((300, 200)));
+        // Without a known position: a jump.
+        let st2 = &mut State {
+            pos: None,
+            pace: 12,
+            seed: 1,
+        };
+        let c = parse("glide 5 6 100", st2).unwrap();
+        let Cmd::Events(g) = &c[0] else { panic!() };
+        assert!(g.iter().all(|b| b.0[..2] == [(EV_ABS, 0, 5), (EV_ABS, 1, 6)]));
+        // Pace: the wait before each key, varied within a third.
+        let c = parse("pace 90; type abcdef", st).unwrap();
+        assert_eq!(c.len(), 1);
+        let Cmd::Events(t) = &c[0] else { panic!() };
+        let before: Vec<u32> = t.iter().step_by(2).map(|b| b.1).collect();
+        assert!(before.iter().all(|&w| (60..=120).contains(&w)), "{before:?}");
+        assert!(before.windows(2).any(|w| w[0] != w[1]));
     }
 }

@@ -115,6 +115,7 @@ xtask/                       host build tool: build, image packing, run/test/e2e
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
                              image's /lib/firmware/brcm
+demo/                        scripted demo videos (`demo/scenes/*.demo`, `demo/README.md`): `cargo xtask demo`
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
@@ -300,6 +301,7 @@ userspace).
   a tile and a bar per group from bench's plan (`P` record: the results each group gives, checked
   by `bench::tool`), results as they arrive, compared with `/data/bench/results.tsv` (the last
   value of each measurement; a change under 3 % is noise and not coloured).
+- **Terminal** text size: Ctrl+= / Ctrl+- (10 % steps), Ctrl+0 back to normal; the grid follows.
 - **Panel meters**: clicking the CPU/memory gauges starts the System Monitor as the launcher does (the
   apps-list entry for `/bin/monitor`: `single`, so an open one comes forward).
 - **Video app**: a click plays/pauses (after the double-click interval), a double click or F toggles
@@ -576,7 +578,11 @@ cargo xtask run --agent-key anthropic   # store the key from the host's ANTHROPI
 cargo xtask bench-peer       # the host end of the guest's `bench net --peer HOST:5201` (TCP download, upload,
                              # round trips; every interface, no authentication: stop it afterwards)
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
-cargo xtask capture --pi HOST --png F.png   # screenshot/video of a board built with --screencast (debug only)
+cargo xtask capture --pi HOST --png F.png   # screenshot/video of a board built with --screencast (debug only):
+                             # what the display shows (the hardware cursor drawn in, videos on the HVS planes
+                             # sent as reduced I420 and blended under the framebuffer on this side, ~5/s); a
+                             # video keeps its size through a resolution change (scaled, letterboxed)
+cargo xtask demo --pi HOST all   # the scripted demo scenes (demo/scenes) into target/demo/*.mp4; `demo stitch`
 cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release/rustpi-rpi3b.img(.gz): FAT boot
                              # partition (firmware/rpi3/boot, config.txt, cmdline.txt, kernel8.img, system.img) +
                              # a blank vibeOS data partition (MBR type 0xda) that the SD driver extends to the end of

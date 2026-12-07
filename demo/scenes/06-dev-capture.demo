@@ -1,0 +1,16 @@
+# Developer: screenshots and videos of the board's screen from this machine (cargo xtask
+# capture), and the scripted demos built on it (cargo xtask demo).
+clean
+term
+pause 1200
+$ cargo xtask capture --help
+pause 1500
+$ cargo xtask capture --pi $PI --png target/demo-work/screen.png
+$ file target/demo-work/screen.png
+pause 1200
+$ cargo xtask capture --pi $PI --video target/demo-work/clip.mp4 --seconds 5 < /dev/null
+$ ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames -of compact target/demo-work/clip.mp4
+pause 1200
+$ cargo xtask demo --list
+$ head -20 demo/scenes/01-walkthrough.demo
+pause 2500

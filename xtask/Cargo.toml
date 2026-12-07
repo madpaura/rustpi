@@ -13,4 +13,6 @@ vibe-ssh = { workspace = true }
 vibe-tls = { workspace = true }
 vibe-crypto = { workspace = true }
 vibe-flate = { workspace = true }
+vibe-term = { workspace = true }
+vibe-gfx = { workspace = true }
 vibe-fdt = { workspace = true }

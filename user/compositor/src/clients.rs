@@ -75,6 +75,9 @@ pub struct VideoBuffer {
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
     pub bt709: bool,
+    /// Mapped for the screen capture (`screencast`, only once a recording shows it).
+    #[cfg(feature = "screencast")]
+    pub cast_map: Option<alloc::sync::Arc<vibe_rt::vmo::Mapping>>,
 }
 
 pub struct Client {

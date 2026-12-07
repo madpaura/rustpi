@@ -184,6 +184,9 @@ struct Compositor {
     /// Where the screencast's channel is in `items` (after the clients and the loader).
     #[cfg(feature = "screencast")]
     cast_item: Option<usize>,
+    /// The cursor images given to the capture (one allocation per kind).
+    #[cfg(feature = "screencast")]
+    cast_cursors: Vec<(vibe_wm::CursorKind, alloc::sync::Arc<Vec<u32>>)>,
     /// Wallpaper pictures, decoded on a thread.
     wall: wallload::Loader,
     /// Where the loader's thread is in `items`, while it runs.
@@ -385,6 +388,8 @@ fn main() -> i32 {
         cast: screencast::Cast::start(),
         #[cfg(feature = "screencast")]
         cast_item: None,
+        #[cfg(feature = "screencast")]
+        cast_cursors: Vec::new(),
         wall: wallload::Loader::default(),
         wall_item: None,
     };
@@ -453,6 +458,8 @@ impl Compositor {
             self.eng.tick(now);
             self.frame(now);
             self.sync_video();
+            #[cfg(feature = "screencast")]
+            self.cast_update();
             self.flush_outputs(now);
             let requested = self.arm_timer(now_ns);
             if let Err(e) = self.wait() {
@@ -725,6 +732,94 @@ impl Compositor {
         }
         // Not retried until the engine wants something else.
         self.video = want;
+        #[cfg(feature = "screencast")]
+        self.cast_videos();
+    }
+
+    /// Recording (`screencast`): the videos on the display's planes, for the capture to show
+    /// what the display composes (only while a viewer watches).
+    #[cfg(feature = "screencast")]
+    fn cast_videos(&mut self) {
+        let Some(cast) = &mut self.cast else { return };
+        if !cast.active() {
+            return;
+        }
+        let mut layers = Vec::new();
+        for v in &self.video {
+            let Some(c) = self.clients.iter_mut().find(|c| c.id == v.client) else {
+                continue;
+            };
+            let Some(b) = c
+                .videos
+                .iter_mut()
+                .find(|b| b.window == v.window && b.index == v.index)
+            else {
+                continue;
+            };
+            if b.cast_map.is_none() {
+                let size = b.vmo.info().map_or(0, |i| i.size as usize);
+                b.cast_map = b
+                    .vmo
+                    .map(0, size, vibe_rt::vmo::READ)
+                    .ok()
+                    .map(alloc::sync::Arc::new);
+            }
+            let Some(map) = b.cast_map.clone() else {
+                continue;
+            };
+            let crop =
+                v.crop
+                    .intersect(&vibe_gfx::Rect::new(0, 0, b.width as i32, b.height as i32));
+            let u = |r: vibe_gfx::Rect| {
+                (
+                    r.x.max(0) as u32,
+                    r.y.max(0) as u32,
+                    r.w.max(0) as u32,
+                    r.h.max(0) as u32,
+                )
+            };
+            layers.push(screencast::VideoLayer {
+                map,
+                offsets: b.offsets,
+                pitches: b.pitches,
+                bt709: b.bt709,
+                src: u(crop),
+                dst: u(v.dst),
+            });
+        }
+        cast.set_videos(layers);
+    }
+
+    /// Recording: the hardware cursor follows the pointer (QEMU's software cursor is drawn into
+    /// the framebuffer already).
+    #[cfg(feature = "screencast")]
+    fn cast_update(&mut self) {
+        if self.opts.sw_cursor || self.cast.is_none() {
+            return;
+        }
+        let layer = self.eng.cursor().map(|kind| {
+            let img = self.eng.cursor_image(kind);
+            let pixels = match self.cast_cursors.iter().find(|(k, _)| *k == kind) {
+                Some((_, px)) if px.len() == img.pixels.len() => px.clone(),
+                _ => {
+                    let px = alloc::sync::Arc::new(img.pixels.clone());
+                    self.cast_cursors.retain(|(k, _)| *k != kind);
+                    self.cast_cursors.push((kind, px.clone()));
+                    px
+                }
+            };
+            let p = self.eng.pointer();
+            screencast::CursorLayer {
+                x: p.x - img.hotspot.x,
+                y: p.y - img.hotspot.y,
+                w: img.width.max(0) as u32,
+                h: img.height.max(0) as u32,
+                pixels,
+            }
+        });
+        if let Some(cast) = &mut self.cast {
+            cast.set_cursor(layer);
+        }
     }
 
     /// Arms the timer for the earliest deadline; returns it (ns) if any.
@@ -799,6 +894,13 @@ impl Compositor {
         {
             let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());
             let _evs = c.poked(self.fb.pixels(), w, h, stride);
+            // A new viewer: its first frame shows the videos too.
+            if c.take_resend() {
+                self.cast_videos();
+                if let Some(c) = &mut self.cast {
+                    c.full_done();
+                }
+            }
             #[cfg(feature = "remote-input")]
             if !_evs.is_empty() {
                 let (_, now) = self.now();
@@ -973,6 +1075,8 @@ impl Compositor {
                         offsets,
                         pitches,
                         bt709,
+                        #[cfg(feature = "screencast")]
+                        cast_map: None,
                     });
                     let req = Request::VideoBuffer {
                         window,

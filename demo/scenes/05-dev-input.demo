@@ -1,0 +1,13 @@
+# Developer: driving the board's mouse and keyboard from this machine (cargo xtask input), the
+# board's screen beside the terminal. The board is built with --remote-input (debug only).
+clean
+term split
+pause 1200
+$ cargo xtask input --help | head -14
+pause 1500
+$ cargo xtask input --pi $PI "glide 35 1047 700; click; sleep 800; pace 120; type calc; key enter"
+pause 2500
+$ cargo xtask input --pi $PI "pace 150; type 12*12="
+pause 2500
+$ cargo xtask input --pi $PI "glide 900 300 800; key alt+f4"
+pause 2000

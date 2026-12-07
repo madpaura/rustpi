@@ -1,0 +1,63 @@
+# Media: two 1080p H.264 videos playing at once in windows (hardware decode, shown on the
+# display's video planes: no CPU per picture), with the System Monitor showing CPU and memory.
+# Window positions are where the desktop puts new windows after `clean` (probed): the Monitor
+# opens at (530,144), the first video at (396,141), the second at (434,174).
+# The recording shows the videos at about 5 pictures a second (the network carries them);
+# on the screen they play at full rate. Sound is not recorded.
+clean
+record
+pause 800
+# The System Monitor, from the panel's meters, made lower and moved to the bottom.
+glide 1700 1047 900
+click
+sleep 2500
+drag 1391 781 1391 563
+sleep 800
+drag 700 162 700 613
+sleep 1200
+# The first video: Big Buck Bunny, top left.
+glide 35 1047 900
+click
+sleep 900
+glide 190 890 600
+click
+sleep 3000
+glide 884 429 700
+doubleclick
+sleep 2500
+drag 1355 778 1335 698
+sleep 800
+drag 800 159 414 26
+sleep 1500
+# The second video: the Sintel trailer, top right.
+glide 35 1047 900
+click
+sleep 900
+glide 190 890 600
+click
+sleep 3000
+glide 907 489 700
+doubleclick
+sleep 2500
+drag 1393 811 1373 731
+sleep 800
+drag 900 192 1436 26
+sleep 800
+glide 1800 1000 700
+# Both play; the Monitor shows the load.
+sleep 15000
+shot both
+sleep 10000
+# Close both videos, then the Monitor.
+glide 1440 300 700
+click
+key alt+f4
+sleep 1000
+glide 480 300 700
+click
+key alt+f4
+sleep 1000
+glide 960 800 700
+click
+key alt+f4
+sleep 1000

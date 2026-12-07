@@ -660,9 +660,11 @@ dependencies = [
  "vibe-fdt",
  "vibe-flate",
  "vibe-fs",
+ "vibe-gfx",
  "vibe-http",
  "vibe-json",
  "vibe-ssh",
+ "vibe-term",
  "vibe-tls",
 ]
 

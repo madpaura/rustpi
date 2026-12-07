@@ -1,0 +1,50 @@
+# The display: resolution switched live (1280x720 and back) and the UI scale (150 %, then
+# 100 %); the recording keeps its 1920x1080 size, a smaller screen scaled into it.
+clean
+pace 75
+record
+pause 600
+glide 35 1047 900
+click
+sleep 900
+glide 397 786 600
+click
+sleep 2500
+glide 629 313 700
+click
+sleep 2500
+# 1280 x 720.
+glide 1220 363 800
+click
+sleep 1200
+glide 1200 433 500
+sleep 300
+click
+sleep 4500
+shot r720
+glide 640 360 700
+sleep 1200
+# Back to 1920 x 1080 (the window kept its place at 720p).
+glide 1140 255 700
+click
+sleep 1200
+glide 1144 445 500
+sleep 300
+click
+sleep 4500
+# 150 %: everything larger, still sharp.
+glide 976 400 800
+click
+sleep 3500
+shot s150
+glide 52 1031 800
+click
+sleep 2500
+key esc
+sleep 800
+# Back to 100 %.
+glide 719 512 800
+click
+sleep 3500
+key alt+f4
+sleep 800

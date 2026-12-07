@@ -1,0 +1,94 @@
+# The desktop: launcher, apps, windows side by side, calendar, theme, System Monitor.
+clean
+pace 75
+record
+pause 800
+# The launcher and About.
+glide 35 1047 900
+click
+sleep 1200
+glide 86 682 700
+sleep 300
+click
+sleep 3500
+shot about
+key alt+f4
+sleep 700
+# Files on the left, the Editor on the right.
+glide 35 1047 700
+click
+sleep 900
+glide 501 682 600
+click
+sleep 2500
+key super+left
+sleep 1200
+glide 35 1047 700
+click
+sleep 900
+glide 86 786 600
+click
+sleep 2500
+key super+right
+sleep 1200
+glide 1400 500 600
+click
+type Hello from RustPi: an OS written in Rust, running on a Raspberry Pi 3.
+sleep 1500
+shot tiled
+# The calendar, from the clock.
+glide 1820 1047 900
+click
+sleep 2500
+shot calendar
+key esc
+sleep 600
+# The calculator.
+glide 35 1047 900
+click
+sleep 900
+glide 190 786 600
+click
+sleep 2500
+type 1234*56=
+sleep 2000
+shot calc
+key alt+f4
+sleep 600
+# Light theme, then dark again.
+glide 35 1047 900
+click
+sleep 900
+glide 397 786 600
+click
+sleep 2500
+shot settings
+glide 909 405 800
+click
+sleep 2500
+glide 1147 405 800
+click
+sleep 2500
+key alt+f4
+sleep 600
+# The System Monitor, from the panel's meters.
+glide 1700 1047 900
+click
+sleep 5000
+shot monitor
+key alt+f4
+sleep 1500
+# Close the Editor without saving (its question comes up in the middle of it), then Files.
+glide 1400 500 700
+click
+sleep 300
+key alt+f4
+sleep 2500
+glide 1504 572 700
+sleep 400
+click
+sleep 1200
+glide 400 500 600
+click
+key alt+f4
+sleep 1000

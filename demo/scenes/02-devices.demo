@@ -1,0 +1,81 @@
+# The hardware: network (wired and WiFi), Bluetooth, the board's report, time from the network,
+# USB storage, a ping and an HTTPS request.
+clean
+pace 80
+record
+pause 600
+# Settings: Network, then Bluetooth.
+glide 35 1047 900
+click
+sleep 900
+glide 397 786 600
+click
+sleep 2500
+glide 634 389 800
+click
+sleep 4000
+shot network
+glide 637 427 700
+click
+sleep 4000
+shot bluetooth
+key alt+f4
+sleep 800
+# A terminal, full screen.
+glide 35 1047 800
+click
+sleep 900
+glide 293 682 600
+click
+sleep 2500
+key super+up
+sleep 1200
+# Larger text (Ctrl+=, 10 % a step), readable on a phone.
+key ctrl+=
+key ctrl+=
+key ctrl+=
+key ctrl+=
+key ctrl+=
+sleep 600
+glide 1600 900 500
+type hwinfo
+key enter
+sleep 6000
+type clear
+key enter
+type ifconfig
+key enter
+sleep 3500
+type wifi status
+key enter
+sleep 2000
+type wifi scan
+key enter
+sleep 5000
+shot net
+type clear
+key enter
+type bt status
+key enter
+sleep 2000
+type bt list
+key enter
+sleep 2500
+type dmesg -g "UTC from"
+key enter
+sleep 2000
+type date
+key enter
+sleep 1500
+type df
+key enter
+sleep 2500
+type ping -c 3 192.168.68.1
+key enter
+sleep 4500
+type curl -s https://example.com | head -12
+key enter
+sleep 5000
+shot end
+key alt+f4
+sleep 800

@@ -4,6 +4,7 @@ mod agentkey;
 mod benchpeer;
 mod capture;
 mod consolecheck;
+mod demo;
 mod disk;
 mod e2e;
 mod e2e_agent;
@@ -37,6 +38,7 @@ mod rpi3card;
 mod screenshot;
 mod ssh;
 mod tlsfront;
+mod termcast;
 mod tlsserve;
 mod uefi;
 mod userland;
@@ -92,6 +94,9 @@ commands:
   bench-peer            the host end of the guest's `bench net --peer HOST:PORT` (TCP download,
                         upload, round trips; port 5201 on every interface, no authentication;
                         `--port N`, `--bind ADDR`)
+  demo SCENE...         scripted demo videos of a --remote-input board (demo/scenes/*.demo:
+                        setup, record, input at a human pace) into target/demo; `demo stitch`
+                        joins them; `demo --help`
   rpi3-jtag CMD         a Raspberry Pi 3 over JTAG (FT232H + OpenOCD): probe, reset, boot (load and
                         start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
   rpi3-image            build a complete Raspberry Pi 3 Model B SD card image (release profile;
@@ -1292,6 +1297,7 @@ fn main() -> ExitCode {
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
         "capture" => Some(capture::main(&args[1..])),
         "input" => Some(input::main(&args[1..])),
+        "demo" => Some(demo::main(&args[1..])),
         _ => None,
     };
     if let Some(r) = own {

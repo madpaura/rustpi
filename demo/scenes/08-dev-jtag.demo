@@ -1,0 +1,12 @@
+# Developer: the board over JTAG (FT232H + OpenOCD): the cores, the kernel's log read from
+# memory, device registers, and gdb. `boot` loads a fresh kernel the same way (not filmed here:
+# about two minutes).
+term
+pause 1200
+$ cargo xtask rpi3-jtag --help | head -24
+pause 1500
+$ cargo xtask rpi3-jtag probe 2>&1 | tail -5
+$ cargo xtask rpi3-jtag log | grep -E "RustPi|usb:|eth|wifi:|bt:" | head -14
+$ cargo xtask rpi3-jtag peek 0x3f980408 0x3f980440 2>&1 | tail -2
+$ cargo xtask rpi3-jtag gdb -batch -ex 'info threads' 2>&1 | grep -E "Thread|cpu" | head -8
+pause 2500

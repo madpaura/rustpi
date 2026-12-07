@@ -20,6 +20,9 @@ pub enum Action {
     Copy,
     /// Paste the clipboard (Ctrl+Shift+V, Shift+Insert).
     Paste,
+    /// Text size: one step larger (+1, Ctrl+= or Ctrl++), smaller (-1, Ctrl+-), or back to
+    /// normal (0, Ctrl+0).
+    Zoom(i8),
     /// Text comes with the `Text` event, or the key is the desktop's (Logo).
     Ignore,
 }
@@ -51,6 +54,9 @@ pub fn map(key: UKey, m: Modifiers) -> Action {
         UKey::Insert if m.ctrl && !m.shift => Action::Copy,
         UKey::Insert if m.shift && !m.ctrl => Action::Paste,
         UKey::Char('c') if m.ctrl && !m.shift && !m.alt => Action::Interrupt,
+        UKey::Char('=' | '+') if m.ctrl && !m.alt => Action::Zoom(1),
+        UKey::Char('-') if m.ctrl && !m.alt => Action::Zoom(-1),
+        UKey::Char('0') if m.ctrl && !m.alt => Action::Zoom(0),
         UKey::Char(c) if m.ctrl || m.alt => {
             // Alt+Shift+letter: the shifted letter after ESC (the layout gave the unshifted one).
             let c = if m.shift && !m.ctrl {

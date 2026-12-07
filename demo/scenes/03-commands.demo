@@ -1,0 +1,86 @@
+# The command line: the shell, tools added for RustPi, text tools, archives, a web page as text.
+clean
+pace 75
+record
+pause 600
+glide 35 1047 900
+click
+sleep 900
+glide 293 682 600
+click
+sleep 2500
+key super+up
+sleep 1200
+# Larger text (Ctrl+=, 10 % a step), readable on a phone.
+key ctrl+=
+key ctrl+=
+key ctrl+=
+key ctrl+=
+key ctrl+=
+sleep 600
+glide 1600 900 500
+type uname -a
+key enter
+sleep 2000
+type ls /bin
+key enter
+sleep 3500
+type for i in 1 2 3; do echo "RustPi says hello $i"; done
+key enter
+sleep 2500
+type echo $(( 6 * 7 )) and $(date +%H:%M)
+key enter
+sleep 2500
+shot shell
+type clear
+key enter
+# Live process view.
+type htop
+key enter
+sleep 6000
+shot htop
+type q
+sleep 1000
+type clear
+key enter
+# Text tools and archives.
+type dmesg | grep -c usb
+key enter
+sleep 1500
+type dmesg -w | tail -5
+key enter
+sleep 2000
+type mkdir -p /data/tmp/demo && cd /data/tmp/demo
+key enter
+sleep 1000
+type seq 1 5000 > numbers.txt && wc -l numbers.txt
+key enter
+sleep 1500
+type tar -czf numbers.tgz numbers.txt && ls -l
+key enter
+sleep 2000
+type tar -tzvf numbers.tgz
+key enter
+sleep 2000
+type sort -rn numbers.txt | head -3
+key enter
+sleep 2000
+shot tools
+type clear
+key enter
+# A web page, read as text over HTTPS.
+type web https://example.com
+key enter
+sleep 6000
+shot web
+type clear
+key enter
+type bench --quick crypto
+key enter
+sleep 6000
+shot bench
+type cd /data && rm -r /data/tmp/demo
+key enter
+sleep 1000
+key alt+f4
+sleep 800
