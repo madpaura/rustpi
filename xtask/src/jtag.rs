@@ -36,7 +36,8 @@ usage: cargo xtask rpi3-jtag CMD [options]
                    e.g. `peek 0x3f980014 0x3f980500:6`; core 0 is halted for the reads and always
                    resumed (a failed read cannot leave it halted with its MMU off)
   gdb [ARGS..]     OpenOCD's GDB server + gdb-multiarch with the kernel's symbols; ARGS are
-                   passed to gdb (e.g. -batch -ex bt -ex 'info registers')
+                   passed to gdb (e.g. -batch -ex bt -ex 'info registers'); the cores are
+                   resumed when gdb exits
 
 options:
   --release        the release kernel
@@ -847,6 +848,14 @@ fn gdb(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
         .status();
     let _ = server.kill();
     let _ = server.wait();
+    // gdb leaves the cores as it last saw them: halted, when it attached and quit (a `-batch`
+    // run does). Put them back to work, so a quick look does not freeze the board.
+    let resume: Vec<String> = (0..4)
+        .flat_map(|c| [format!("targets bcm2837.cpu{c}"), "catch resume".into()])
+        .collect();
+    if let Err(e) = openocd(o, &resume, Duration::from_secs(20)) {
+        eprintln!("xtask: gdb: could not resume the cores: {e}");
+    }
     match st {
         Ok(s) if s.success() => Ok(ExitCode::SUCCESS),
         Ok(_) => Ok(ExitCode::FAILURE),

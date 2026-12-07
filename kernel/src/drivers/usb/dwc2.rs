@@ -60,7 +60,11 @@ const HCTSIZ: usize = 0x510;
 const HCDMA: usize = 0x514;
 
 const GAHBCFG_GLBL_INTR_EN: u32 = 1 << 0;
-const GAHBCFG_HBSTLEN_INCR4: u32 = 3 << 1;
+/// The AHB burst setting Linux's dwc2 uses on the BCM2835 family (`dwc2_set_bcm_params`:
+/// ahbcfg 0x10). With INCR4 bursts the Pi 3's controller deadlocked under mixed load (a USB
+/// stick read while Ethernet uploads and the VideoCore decodes): its DMA master never went
+/// idle, every channel halt hung, and USB (Ethernet, storage, keyboard) stopped for good.
+const GAHBCFG_HBSTLEN_BCM: u32 = 0x10;
 const GAHBCFG_DMA_EN: u32 = 1 << 5;
 const GUSBCFG_FORCE_HOST: u32 = 1 << 29;
 const GUSBCFG_FORCE_DEVICE: u32 = 1 << 30;
@@ -116,6 +120,8 @@ pub static HC: Once<&'static Dwc2> = Once::new();
 pub const MAX_CHANNELS: usize = 16;
 /// Largest single transfer: one page per channel.
 pub const MAX_XFER: usize = 4096;
+/// How long a transfer waits for a free channel.
+const CLAIM_WAIT: Duration = Duration::from_secs(1);
 /// Transaction errors retried before a transfer fails.
 const XACT_RETRIES: u8 = 3;
 /// Complete splits retried on NYET before starting the split over.
@@ -144,6 +150,18 @@ impl Pid {
             (Pid::Data1, true) | (Pid::Setup, true) => Pid::Data0,
             (p, false) => p,
         }
+    }
+}
+
+/// What the next kick of `job` moves: (bytes, packets), from `job.done` on. A split transfer
+/// moves one packet per kick.
+fn span(job: &Job) -> (usize, usize) {
+    let mps = job.target.max_packet.max(1) as usize;
+    let rem = job.len.saturating_sub(job.done);
+    if job.split != Split::None {
+        (rem.min(mps), 1)
+    } else {
+        (rem, rem.div_ceil(mps).max(1))
     }
 }
 
@@ -200,8 +218,12 @@ enum Mode {
 struct Job {
     target: Target,
     dir_in: bool,
+    /// The data PID of the next packet.
     pid: Pid,
     len: usize,
+    /// Bytes moved by earlier kicks of this transfer (a transaction error halts the channel
+    /// mid-transfer: the next kick resumes after them, never from the start).
+    done: usize,
     split: Split,
     xact_errors: u8,
     mode: Mode,
@@ -228,6 +250,8 @@ pub struct Dwc2 {
     /// Notified on root-port changes (connect, disconnect, enable change).
     port_changed: fn(),
     running: AtomicBool,
+    /// Set whenever a channel becomes free: a transfer that found none waits on it.
+    freed: Event,
 }
 
 /// Physical register window, `dma_delta`, and the callback for root-port changes.
@@ -262,6 +286,7 @@ impl Dwc2 {
             dma_delta: cfg.dma_delta,
             port_changed: cfg.port_changed,
             running: AtomicBool::new(false),
+            freed: Event::new(),
         };
         hc.reset_core()?;
         info!(
@@ -323,7 +348,7 @@ impl Dwc2 {
         r.write32(HAINTMSK, (1 << self.channels.len()) - 1);
         r.write32(GINTSTS, !0);
         r.write32(GINTMSK, GINT_PRTINT | GINT_HCHINT | GINT_DISCONN);
-        r.write32(GAHBCFG, GAHBCFG_DMA_EN | GAHBCFG_HBSTLEN_INCR4);
+        r.write32(GAHBCFG, GAHBCFG_DMA_EN | GAHBCFG_HBSTLEN_BCM);
         self.hprt_write(HPRT_PWR, 0);
         Ok(())
     }
@@ -395,24 +420,19 @@ impl Dwc2 {
         (self.channels[c].buf.pa(0).as_usize() as u64 + self.dma_delta) as u32
     }
 
-    /// Programs channel `c` for `job` and enables it. Under the channel's lock.
+    /// Programs channel `c` for `job` (what is left of it: from `job.done`) and enables it.
+    /// Under the channel's lock.
     fn kick(&self, c: usize, job: &Job) {
         let r = &self.regs;
         let base = 0x20 * c;
         let t = &job.target;
-        let mps = t.max_packet.max(1) as usize;
-        let (len, pkts) = if job.split != Split::None {
-            // One packet per split transaction.
-            let l = job.len.min(mps);
-            (l, 1)
-        } else {
-            (job.len, job.len.div_ceil(mps).max(1))
-        };
+        let (len, pkts) = span(job);
+        let off = job.done;
         let buf = &self.channels[c].buf;
         if job.dir_in {
-            cpu::dcache_clean_inval_poc(buf.va(0), len.max(1));
+            cpu::dcache_clean_inval_poc(buf.va(off), len.max(1));
         } else {
-            cpu::dcache_clean_poc(buf.va(0), len.max(1));
+            cpu::dcache_clean_poc(buf.va(off), len.max(1));
         }
         let splt = match (job.split, t.tt) {
             (Split::None, _) | (_, None) => 0,
@@ -435,7 +455,7 @@ impl Dwc2 {
                 | (pkts as u32) << HCTSIZ_PKTCNT_SHIFT
                 | (job.pid as u32) << HCTSIZ_PID_SHIFT,
         );
-        r.write32(HCDMA + base, self.bus(c));
+        r.write32(HCDMA + base, self.bus(c) + off as u32);
         // This channel's interrupts on, every time (cheap, and immune to a mask lost earlier).
         r.write32(HCINT + base, !0);
         r.write32(HCINTMSK + base, HCINT_CHHLTD | HCINT_AHBERR);
@@ -465,6 +485,7 @@ impl Dwc2 {
         let Some(job) = g.as_mut() else { return };
         if job.stopped {
             *g = None;
+            self.freed.set();
             return;
         }
         let r = &self.regs;
@@ -477,6 +498,32 @@ impl Dwc2 {
         } else if hcint & HCINT_STALL != 0 {
             Some(Err(XferError::Stall))
         } else if hcint & (HCINT_XACTERR | HCINT_BBLERR | HCINT_DATATGLERR | HCINT_FRMOVRUN) != 0 {
+            if !split {
+                // Packets before the error were delivered (the device has moved on, and so has
+                // the data toggle): resume after them. Restarting from the start would put the
+                // device's next packets at the buffer's start, with a stale toggle the device
+                // takes as a resend: silently wrong data both ways (USB storage reads under
+                // load; a USB Ethernet adapter losing its framing and stalling).
+                let tsiz = r.read32(HCTSIZ + base);
+                let (klen, kpkts) = span(job);
+                let mps = job.target.max_packet.max(1) as usize;
+                let moved = if job.dir_in {
+                    klen.saturating_sub((tsiz & HCTSIZ_XFERSIZE_MASK) as usize)
+                } else {
+                    let left = ((tsiz >> HCTSIZ_PKTCNT_SHIFT) & 0x3ff) as usize;
+                    (kpkts.saturating_sub(left) * mps).min(klen)
+                };
+                job.done = (job.done + moved).min(job.len);
+                job.pid = match (tsiz >> HCTSIZ_PID_SHIFT) & 3 {
+                    0 => Pid::Data0,
+                    2 => Pid::Data1,
+                    _ => job.pid,
+                };
+                if moved > 0 {
+                    // Errors that keep the transfer moving are not the ones that end it.
+                    job.xact_errors = 0;
+                }
+            }
             job.xact_errors += 1;
             if job.xact_errors > XACT_RETRIES {
                 Some(Err(XferError::Transaction(hcint)))
@@ -512,17 +559,13 @@ impl Dwc2 {
             None
         } else if hcint & HCINT_XFERCOMPL != 0 {
             let left = (r.read32(HCTSIZ + base) & HCTSIZ_XFERSIZE_MASK) as usize;
-            let sent = if split {
-                job.len.min(job.target.max_packet as usize)
-            } else {
-                job.len
-            };
-            let done = if job.dir_in {
+            let (sent, _) = span(job);
+            let now = if job.dir_in {
                 sent.saturating_sub(left)
             } else {
                 sent
             };
-            Some(Ok(done))
+            Some(Ok(job.done + now))
         } else if hcint & HCINT_CHHLTD != 0 && !self.running.load(Ordering::Acquire) {
             Some(Err(XferError::Gone))
         } else {
@@ -552,6 +595,7 @@ impl Dwc2 {
                         let mps = job.target.max_packet.max(1) as usize;
                         job.pid = job.pid.after(n.div_ceil(mps).max(1));
                         job.xact_errors = 0;
+                        job.done = 0;
                         cpu::dcache_clean_inval_poc(ch.buf.va(0), n.max(1));
                         // The buffer is ours until the channel is enabled again.
                         let mut tmp = [0u8; 64];
@@ -603,16 +647,50 @@ impl Dwc2 {
         }
     }
 
+    /// [`Dwc2::claim`], waiting up to [`CLAIM_WAIT`] for a channel (all eight can be busy for a
+    /// moment: five pipes are always open on a Pi 3 with a keyboard and mouse) or for the
+    /// endpoint's previous channel to halt. Thread context.
+    fn claim_waiting(&self, job: Job) -> Result<usize, XferError> {
+        let deadline = Instant::now() + CLAIM_WAIT;
+        loop {
+            self.freed.reset();
+            if let Some(c) = self.claim(job) {
+                return Ok(c);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(XferError::NoChannel);
+            }
+            self.freed.wait_timeout(deadline - now);
+        }
+    }
+
+    /// A free channel for `job`; `None` if there is none, or if a channel still works on the
+    /// same endpoint (one that timed out and has not halted yet): two channels on one endpoint
+    /// at once confuse the controller and the device's data toggle.
     fn claim(&self, mut job: Job) -> Option<usize> {
         job.serial = SERIAL.fetch_add(1, Ordering::Relaxed) & (usize::MAX >> 4);
+        let t = &job.target;
+        let same = |o: &Job| {
+            o.target.addr == t.addr
+                && o.target.ep == t.ep
+                && (t.ep_type == EpType::Control || o.dir_in == job.dir_in)
+        };
+        let mut free = None;
         for (c, ch) in self.channels.iter().enumerate() {
-            let mut g = ch.job.lock();
-            if g.is_none() {
-                *g = Some(job);
-                return Some(c);
+            match ch.job.lock().as_ref() {
+                Some(o) if same(o) => return None,
+                Some(_) => {}
+                None => free = free.or(Some(c)),
             }
         }
-        None
+        let c = free?;
+        let mut g = self.channels[c].job.lock();
+        if g.is_some() {
+            return None; // taken meanwhile
+        }
+        *g = Some(job);
+        Some(c)
     }
 
     /// One synchronous transfer: `data` is sent (OUT) or filled (IN, returns the length
@@ -641,6 +719,7 @@ impl Dwc2 {
             dir_in,
             pid,
             len: data.len(),
+            done: 0,
             split: if split { Split::Start } else { Split::None },
             xact_errors: 0,
             mode: Mode::Sync,
@@ -648,7 +727,7 @@ impl Dwc2 {
             stopped: false,
             serial: 0,
         };
-        let c = self.claim(job).ok_or(XferError::NoChannel)?;
+        let c = self.claim_waiting(job)?;
         let ch = &self.channels[c];
         if !dir_in {
             ch.buf.write_bytes(0, data);
@@ -659,7 +738,7 @@ impl Dwc2 {
             self.kick(c, g.as_ref().expect("claimed"));
         }
         let finished = ch.done.wait_timeout(timeout);
-        let mut g = ch.job.lock();
+        let g = ch.job.lock();
         let res = if finished {
             g.as_ref()
                 .and_then(|j| j.result)
@@ -667,17 +746,30 @@ impl Dwc2 {
         } else {
             drop(g);
             self.stop(c);
+            // The channel halts within a (micro)frame or so; until it does, its endpoint takes
+            // no new transfer ([`Dwc2::claim`]).
+            for _ in 0..20 {
+                if self.channels[c].job.lock().is_none() {
+                    break;
+                }
+                crate::sched::sleep(Duration::from_millis(1));
+            }
             return Err(XferError::Timeout);
         };
-        *g = None;
         drop(g);
-        let n = res?;
-        if dir_in {
+        // The data is copied out while the channel is still ours: freed first, another
+        // transfer could claim it and write its own bytes into the buffer under the copy (an
+        // Ethernet frame sent meanwhile landed in a USB stick's read: silently wrong files).
+        if let Ok(n) = res
+            && dir_in
+        {
             cpu::dcache_clean_inval_poc(ch.buf.va(0), n.max(1));
             let n = n.min(data.len());
             ch.buf.read_bytes(0, &mut data[..n]);
         }
-        Ok(n)
+        *ch.job.lock() = None;
+        self.freed.set();
+        res
     }
 
     fn transfer_by_packet(
@@ -717,6 +809,7 @@ impl Dwc2 {
             dir_in: true,
             pid: Pid::Data0,
             len: (target.max_packet as usize).min(64),
+            done: 0,
             split: if split { Split::Start } else { Split::None },
             xact_errors: 0,
             mode: Mode::Periodic {
@@ -749,6 +842,7 @@ impl Dwc2 {
             } else {
                 // Not running (between polls): free it now; a pending repoll finds nothing.
                 *g = None;
+                self.freed.set();
             }
         }
     }

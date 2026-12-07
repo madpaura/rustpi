@@ -179,7 +179,13 @@ fn peer(r: &mut Report, o: &Opts, p: &str) -> Result<(), String> {
         );
     }
     let size = o.size as u64;
+    // Random bytes, as compressed or encrypted data would be (zeros would flatter any link
+    // that compresses, and some hardware behaves differently with them).
     let mut buf = vec![0u8; BUF];
+    let mut g = crate::Rng::new(11);
+    for b in buf.as_chunks_mut::<8>().0 {
+        *b = g.next_u64().to_le_bytes();
+    }
 
     // Download: from the request to the last byte.
     let t = Instant::now();
