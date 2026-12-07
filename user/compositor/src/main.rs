@@ -470,20 +470,34 @@ impl Compositor {
     }
 
     /// The RustPi boot animation (`bootanim`; the Raspberry Pi's command line), played once
-    /// before the first desktop frame: the logo assembles, the wordmark rises, the bar fills
-    /// (about 5 s; a key or click skips it). Drawn straight into the framebuffer: the whole
+    /// before the first desktop frame: the logo assembles, the wordmark rises, the bar fills.
+    /// It runs in real time only until the desktop is ready (at once, or when a wallpaper
+    /// picture has loaded), then finishes in half a second; at most
+    /// 5.4 s, and a key or click skips it. Drawn straight into the framebuffer: the whole
     /// screen once, then only the animated area, at ~30 frames per second.
     fn boot_animation(&mut self) {
         const END_S: f32 = vibe_brand::BOOT_LOOP * 0.9;
         const FRAME: core::time::Duration = core::time::Duration::from_millis(33);
+        // Once the desktop is ready the rest of the animation plays this fast (seconds): the
+        // logo completes and the bar fills instead of being cut off.
+        const FINISH_S: f32 = 0.5;
         let mut rast = vibe_gfx::Rasterizer::new();
         let mut cache = vibe_gfx::GlyphCache::new(1 << 20);
         let start = Instant::now();
         let mut full = true;
         let mut frames = 0u32;
         let mut evs = [InputEvent::default(); 32];
+        // The animation's own clock: real time until the desktop is ready, then faster.
+        let (mut t, mut speed, mut last) = (0.0f32, 1.0f32, start);
+        let mut ready_ms = None;
         loop {
-            let t = (Instant::now() - start).as_secs_f32();
+            let now = Instant::now();
+            t += (now - last).as_secs_f32() * speed;
+            last = now;
+            if ready_ms.is_none() && self.desktop_ready() {
+                ready_ms = Some((now - start).as_millis());
+                speed = ((END_S - t) / FINISH_S).max(1.0);
+            }
             if t > END_S {
                 break;
             }
@@ -534,10 +548,28 @@ impl Compositor {
             vibe_rt::time::sleep_until(start + FRAME * frames);
         }
         println!(
-            "compositor: boot animation, {} frames in {} ms",
+            "compositor: boot animation, {} frames in {} ms (desktop ready at {} ms)",
             frames,
-            (Instant::now() - start).as_millis()
+            (Instant::now() - start).as_millis(),
+            ready_ms.map_or(alloc::string::String::from("-"), |m| alloc::format!("{m}"))
         );
+        // A wallpaper picture that arrived meanwhile is on the first frame.
+        if self.desktop_ready() {
+            let (done, next) = self.wall.take_done();
+            let (_, now) = self.now();
+            for d in done.into_iter().chain(next) {
+                self.wallpaper_done(d, now);
+            }
+        }
+    }
+
+    /// The desktop can be shown: everything is set up before the boot animation starts but a
+    /// wallpaper picture, which may still be loading.
+    fn desktop_ready(&self) -> bool {
+        let Some(h) = self.wall.handle() else { return true };
+        let mut item = [wait_item(h, signals::TERMINATED)];
+        let _ = wait_many(&mut item, Some(Instant::now()));
+        item[0].observed & signals::TERMINATED != 0
     }
 
     /// The time in ns, and the engine's time in ms. The latter runs ahead by the measured

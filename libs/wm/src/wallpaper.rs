@@ -132,8 +132,11 @@ impl Engine {
 
     /// Replaces the wallpaper by `s` (screen-sized), fading unless motion is reduced.
     fn fade_to(&mut self, s: Surface<'static>) {
+        // Before the first frame (the picture arrived during the boot animation) there is
+        // nothing on the screen to fade from.
+        let first = self.last_frame.is_none();
         self.wall.placeholder = false;
-        if self.reduce_motion {
+        if self.reduce_motion || first {
             self.wall.fade = None;
             self.wallpaper = s;
         } else {

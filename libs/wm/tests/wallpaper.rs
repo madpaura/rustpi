@@ -189,3 +189,14 @@ fn reduce_motion_switches_at_once() {
     assert_eq!(desktop_px(&r), 0xff010203);
     assert!(!r.eng.wants_frame());
 }
+
+#[test]
+fn a_picture_ready_before_the_first_frame_shows_at_once() {
+    // As after the boot animation: loaded before anything was drawn, nothing to fade from.
+    let mut r = Raw::with(Config { screen: Size::new(320, 200), wallpaper: PIC.into(), ..Config::default() });
+    r.drain();
+    assert_eq!(loads(&mut r), vec![(PIC.into(), Size::new(320, 200))]);
+    assert!(r.eng.wallpaper_loaded(r.now, PIC, Size::new(320, 200), Some(solid(Size::new(320, 200), 0xff0a0b0c))));
+    r.frame();
+    assert_eq!(desktop_px(&r), 0xff0a0b0c);
+}

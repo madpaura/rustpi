@@ -24,7 +24,7 @@ Measured on the bench Pi 3B booted from its card (kernel entry = 0):
 | Kernel ready, first program running | 0.98 s |
 | USB stick mounted as `/data` | 1.8 s |
 | WiFi joined (saved network), address by DHCP | 5.3 s, 6.5 s |
-| Desktop on screen (after the 5.4 s boot animation) | 6.7 s |
+| Desktop on screen (the boot animation ends as soon as the desktop is ready) | 2.6 s (5.8 s with a 4K photo as wallpaper) |
 
 What runs on the board, every driver written for this port:
 

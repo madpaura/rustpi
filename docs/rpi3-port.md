@@ -213,7 +213,9 @@ installs them on the mounted boot partition and switches the next boot between `
 and `rpios`). Raspberry Pi OS stays on the card untouched; JTAG stays enabled for `rpi3-jtag log`.
 
 Measured (kernel entry = 0): 4 CPUs 0.09 s, init 0.98 s, /data (USB stick) 1.76 s, WiFi joined
-(saved network) 5.3 s, address 6.5 s, NTP, desktop after the boot animation 6.7 s.
+(saved network) 5.3 s, address 6.5 s, NTP, desktop after the boot animation 6.7 s. Since 0.7.0 the
+animation ends once the desktop is ready (0.5 s to finish it): desktop at 2.6 s, or 5.8 s while a 4K
+photo wallpaper decodes (dev build over JTAG).
 
 Found on the way: the boot identity map's global TLB entries survived the switch to the empty
 TTBR0; with the firmware's kernel address (0x200000, inside init's code range) init's first
