@@ -1,0 +1,128 @@
+# The Benchmark app: every group including graphics, network against `cargo xtask bench-peer`
+# on 192.168.68.100 (change the address for another machine), live tiles and results, compared
+# with the last saved run.
+clean
+pace 75
+record
+pause 600
+glide 35 1047 900
+click
+sleep 900
+type benchmark
+key enter
+sleep 3000
+key super+up
+sleep 1500
+# Graphics too, and the peer for the network group.
+glide 525 64 700
+click
+sleep 600
+glide 1735 64 700
+click
+sleep 300
+type 192.168.68.100:5201
+sleep 600
+glide 1863 64 600
+click
+# About two minutes over WiFi (64 MiB each way for the network group).
+glide 960 600 900
+sleep 125000
+shot done
+pause 2500
+# The results, down and back.
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+scroll 1
+sleep 300
+sleep 1500
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+scroll -2
+sleep 120
+sleep 2000
+key alt+f4
+sleep 1000

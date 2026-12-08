@@ -1,0 +1,86 @@
+# Benchmarks on the command line, one group at a time (bench; `bench net` against
+# `cargo xtask bench-peer` on 192.168.68.100: change the address for another machine).
+clean
+pace 75
+record
+pause 600
+glide 35 1047 900
+click
+sleep 900
+glide 293 682 600
+click
+sleep 2500
+key super+up
+sleep 1200
+# Larger text (Ctrl+=, 10 % a step), readable on a phone; a click first, so the keys reach the
+# terminal however soon after its start they come.
+glide 960 500 400
+click
+sleep 300
+key ctrl+=
+key ctrl+=
+key ctrl+=
+key ctrl+=
+sleep 600
+glide 1600 900 500
+type uname -a
+key enter
+sleep 2500
+type clear
+key enter
+sleep 300
+type bench cpu
+key enter
+sleep 4500
+pause 3500
+shot cpu
+type clear
+key enter
+sleep 300
+type bench mem
+key enter
+sleep 9500
+pause 3500
+shot mem
+type clear
+key enter
+sleep 300
+type bench sys
+key enter
+sleep 2500
+pause 3500
+shot sys
+type clear
+key enter
+sleep 300
+type bench disk
+key enter
+sleep 29500
+pause 3500
+shot disk
+type clear
+key enter
+sleep 300
+type bench net --size 16 --peer 192.168.68.100:5201
+key enter
+sleep 17500
+pause 4000
+shot net
+type clear
+key enter
+sleep 300
+type bench crypto
+key enter
+sleep 4000
+pause 3500
+shot crypto
+type clear
+key enter
+sleep 300
+type bench gfx
+key enter
+sleep 11000
+pause 5500
+shot gfx
+key alt+f4
+sleep 1000
