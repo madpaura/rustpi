@@ -1,15 +1,19 @@
-# GPIO on RustPi: a programmer's guide
+# GPIO, PWM, I2C and SPI on RustPi: a programmer's guide
 
 RustPi lets programs use the Raspberry Pi 3's 40-pin header: read buttons and sensors, drive
-LEDs and relays, wait for edges without polling. This guide covers the wiring, the `gpio`
-command, the Rust library (`vibe_rt::gpio`), how to build and run your own program on the Pi,
-and how it all works underneath.
+LEDs and relays, wait for edges without polling, make exact PWM waveforms, and talk to I2C and
+SPI devices. This guide covers the wiring, the commands (`gpio`, `pwm`, `i2c`, `spi`), the Rust
+libraries (`vibe_rt::gpio`, `pwm`, `i2c`, `spi`), how to build and run your own program on the
+Pi, and how it all works underneath.
 
 - [The header and pin numbers](#the-header-and-pin-numbers)
 - [Electrical rules](#electrical-rules)
 - [Try it from the shell](#try-it-from-the-shell)
 - [The Rust library](#the-rust-library-vibe_rtgpio)
 - [Examples](#examples)
+- [PWM](#pwm)
+- [I2C](#i2c)
+- [SPI](#spi)
 - [Building and running your program](#building-and-running-your-program)
 - [Errors](#errors)
 - [How it works](#how-it-works)
@@ -22,26 +26,26 @@ Pins are named by their **BCM number** (the chip's GPIO number), not by their po
 header. Programs can use GPIO 2 to 27:
 
 ```
-                 3V3  (1) (2)  5V
-       GPIO 2 / SDA1  (3) (4)  5V
-       GPIO 3 / SCL1  (5) (6)  GND
-              GPIO 4  (7) (8)  GPIO 14 / TXD   [system]
-                 GND  (9) (10) GPIO 15 / RXD   [system]
-             GPIO 17 (11) (12) GPIO 18
-             GPIO 27 (13) (14) GND
-             GPIO 22 (15) (16) GPIO 23
-                 3V3 (17) (18) GPIO 24
-             GPIO 10 (19) (20) GND
-              GPIO 9 (21) (22) GPIO 25
-             GPIO 11 (23) (24) GPIO 8
-                 GND (25) (26) GPIO 7
-      GPIO 0 / ID_SD (27) (28) GPIO 1 / ID_SC  [not available]
-              GPIO 5 (29) (30) GND
-              GPIO 6 (31) (32) GPIO 12
-             GPIO 13 (33) (34) GND
-             GPIO 19 (35) (36) GPIO 16
-             GPIO 26 (37) (38) GPIO 20
-                 GND (39) (40) GPIO 21
+                   3V3  (1) (2)  5V
+     GPIO 2 / I2C SDA   (3) (4)  5V
+     GPIO 3 / I2C SCL   (5) (6)  GND
+                GPIO 4  (7) (8)  GPIO 14 / TXD       [system]
+                   GND  (9) (10) GPIO 15 / RXD       [system]
+               GPIO 17 (11) (12) GPIO 18 / PWM 0
+               GPIO 27 (13) (14) GND
+               GPIO 22 (15) (16) GPIO 23
+                   3V3 (17) (18) GPIO 24
+   GPIO 10 / SPI MOSI  (19) (20) GND
+    GPIO 9 / SPI MISO  (21) (22) GPIO 25
+   GPIO 11 / SPI SCLK  (23) (24) GPIO 8 / SPI CE0
+                   GND (25) (26) GPIO 7 / SPI CE1
+        GPIO 0 / ID_SD (27) (28) GPIO 1 / ID_SC  [not available]
+                GPIO 5 (29) (30) GND
+                GPIO 6 (31) (32) GPIO 12
+               GPIO 13 (33) (34) GND
+       GPIO 19 / PWM 1 (35) (36) GPIO 16
+               GPIO 26 (37) (38) GPIO 20
+                   GND (39) (40) GPIO 21
 ```
 
 `gpio info` prints every pin with its header position, mode, level and whether it is free.
@@ -54,7 +58,9 @@ header. Programs can use GPIO 2 to 27:
   to 27 carry the debug link; they show as `alt4` / `system` and are refused, so a program
   cannot cut the debugger off.
 
-Everything else is free, first come first served: one program owns a pin at a time.
+Everything else is free, first come first served: one program owns a pin at a time. Opening
+the I2C bus, the SPI bus or a PWM channel takes its pins too (below); they are free again when
+the bus or channel is closed.
 
 ## Electrical rules
 
@@ -273,6 +279,146 @@ if let (Some(t0), Some(t1)) = (t0, t1) {
 }
 ```
 
+## PWM
+
+Two hardware PWM channels: **channel 0 on GPIO 18** (header pin 12) and **channel 1 on GPIO 19**
+(pin 35). The waveform comes from the PWM controller, not the CPU, so it is exact and does not
+jitter, in steps of 104 ns (a 9.6 MHz clock), from 208 ns periods (4.8 MHz) to 400 s.
+
+```sh
+pwm set 0 1000 25          # 1 kHz, high 25 % of the time: a dimmed LED on GPIO 18
+pwm set 1 25000 60 -t 10   # 25 kHz at 60 % for 10 s: a 4-pin PC fan's speed
+pwm servo 0 1500           # a hobby servo centred (50 Hz, 1.5 ms pulse)
+pwm test                   # checks the duty cycle on GPIO 18, nothing connected
+```
+
+A channel runs while its owner runs: closing it stops it, so `pwm set` keeps running until
+Ctrl-C (or `-t SECONDS`). In a program:
+
+```rust
+use vibe_rt::pwm::Pwm;
+
+let led = Pwm::open(0)?;            // channel 0, GPIO 18, stopped
+led.set_frequency(1000, 25)?;       // 1 kHz, 25 % duty
+led.set(1_000_000, 250_000)?;       // the same in nanoseconds: period, high time
+let servo = Pwm::open(1)?;
+servo.set_servo_us(1200)?;          // 50 Hz, 1.2 ms
+led.stop()?;                        // the pin low
+```
+
+| | |
+|---|---|
+| `Pwm::open(ch)` | Channel 0 or 1, stopped. |
+| `set(period_ns, duty_ns)` | High for `duty_ns` of every `period_ns`. |
+| `set_frequency(hz, duty_percent)` | The same from a frequency and a percentage. |
+| `set_servo_us(us)` | A servo's 50 Hz pulse, about 1000 to 2000 µs. |
+| `stop()` | Off, the pin low. Dropping the `Pwm` does the same and frees the pin. |
+| `pin()`, `channel()` | |
+
+**The headphone jack.** On the Pi 3 the same PWM hardware makes the sound on the 3.5 mm jack.
+RustPi keeps them apart: `Pwm::open` fails with `BUSY` while a program plays sound (the Video
+app), and sound cannot start while a channel is open. Sound over HDMI is affected the same
+way, since the system cannot tell which output a program will use.
+
+An LED on a PWM pin needs its resistor as always. A servo or a fan takes its power from 5 V
+and only its signal wire from the PWM pin (and a common GND).
+
+## I2C
+
+The header's I2C bus (bus 1): **SDA on GPIO 2** (header pin 3), **SCL on GPIO 3** (pin 5). The
+Pi has 1.8 kΩ pull-up resistors on both lines, so a device connects with four wires: 3V3, GND,
+SDA, SCL. Use 3.3 V devices (or a level shifter).
+
+```sh
+i2c scan                   # which addresses answer, as a map
+i2c get 0x76 0xd0          # register 0xd0 of the device at 0x76 (a BME280 answers 0x60)
+i2c get 0x76 0xf7 8        # 8 registers from 0xf7 on
+i2c set 0x76 0xf4 0x27     # write a register
+i2c read 0x48 2            # raw bytes
+i2c write 0x3c 0x00 0xaf   # raw bytes (an SSD1306 display: command 0xaf, display on)
+i2c -s 400000 scan         # at 400 kHz (fast mode); the default is 100 kHz
+```
+
+Numbers are hex with `0x`, or decimal. Exit status 1 means no device answered. In a program:
+
+```rust
+use vibe_rt::error::Error;
+use vibe_rt::i2c::I2c;
+
+let bus = I2c::open()?;                       // 100 kHz
+bus.set_speed(400_000)?;
+if bus.probe(0x76)? {
+    let id = bus.read_reg(0x76, 0xd0)?;       // write the register number, read one byte
+    bus.write_reg(0x76, 0xf4, 0x27)?;
+    let mut raw = [0u8; 8];
+    bus.read_regs(0x76, 0xf7, &mut raw)?;     // 8 registers from 0xf7 on
+}
+match bus.read(0x50, &mut [0u8; 4]) {
+    Err(Error::NOT_FOUND) => { /* nothing at 0x50 */ }
+    other => { other?; }
+}
+```
+
+| | |
+|---|---|
+| `I2c::open()` | Bus 1 at 100 kHz. |
+| `set_speed(hz)` | 10 kHz to 1 MHz (100 000 standard, 400 000 fast). |
+| `write(addr, bytes)`, `read(addr, buf)` | Raw transfers to a 7-bit address. |
+| `write_read(addr, write, read)` | A write, then a read. |
+| `read_reg`, `read_regs`, `write_reg` | Devices with 8-bit register numbers (most sensors). |
+| `probe(addr)`, `scan()` | Who answers. |
+
+A transfer nobody acknowledges fails with `NOT_FOUND`; a device that holds the clock low too
+long, with `TIMED_OUT`. Transfers are up to 4096 bytes each way.
+
+**No repeated start.** `write_read` sends a stop between the write and the read: the Pi's I2C
+controller has no repeated start of its own. Almost every sensor accepts that; a few devices
+want a repeated start (some fuel gauges, some EEPROMs on multi-master buses) and need it done
+another way.
+
+## SPI
+
+SPI0: **SCLK GPIO 11** (pin 23), **MOSI GPIO 10** (pin 19), **MISO GPIO 9** (pin 21), and two
+chip selects, **CE0 GPIO 8** (pin 24) and **CE1 GPIO 7** (pin 26), so two devices can share the
+bus. Every transfer is full duplex: as many bytes come in on MISO as go out on MOSI, with the
+chosen chip select active from the first byte to the last.
+
+```sh
+spi xfer 0x01 0x80 0x00              # 3 bytes to the device on CE0, prints the 3 that came back
+spi -s 500000 -m 0 -c 1 xfer 0x9f 0 0 0   # 500 kHz, mode 0, CE1: a flash chip's JEDEC id
+spi test                             # timing, and with a wire from MOSI to MISO: the data
+```
+
+Defaults: 1 MHz, mode 0, CE0. In a program:
+
+```rust
+use vibe_rt::spi::{Mode, Spi};
+
+let spi = Spi::open()?;
+let hz = spi.configure(1_000_000, Mode::Mode0)?;   // returns the clock you really get
+// An MCP3008 ADC on CE0: read channel 0 (10 bits).
+let mut rx = [0u8; 3];
+spi.transfer(0, &[0x01, 0x80, 0x00], &mut rx)?;
+let value = ((rx[1] as u16 & 0x03) << 8) | rx[2] as u16;
+spi.write(1, &[0xae])?;                            // to CE1, ignoring what comes back
+let data = spi.read(1, 16)?;                       // 16 bytes in, zeros out
+```
+
+| | |
+|---|---|
+| `Spi::open()` | SPI0, mode 0, 1 MHz. |
+| `configure(hz, mode)` | 4 kHz to 32 MHz (rounded down to what the divider gives; returns it), modes 0 to 3 (clock polarity and phase: check your device's datasheet). |
+| `configure_cs(hz, mode, cs_high)` | The same with active-high chip selects. |
+| `transfer(cs, tx, rx)` | Full duplex on chip select 0 or 1, `tx` and `rx` the same length. |
+| `write(cs, tx)`, `read(cs, len)` | One direction (the other sends zeros or is dropped). |
+
+Transfers are up to 4096 bytes. Long ones at high speeds have short gaps between bytes while
+the FIFO is refilled; SPI devices do not mind.
+
+**The core clock.** I2C and SPI clocks are divided from the Pi's core clock, which the Pi 3
+runs at up to 400 MHz. RustPi asks the firmware for the measured rate before each transfer, so
+the speed you set is the speed on the wire.
+
 ## Building and running your program
 
 A RustPi program is a `no_std` Rust binary on `vibe-rt`, built for `aarch64-unknown-none`.
@@ -339,9 +485,10 @@ Calls return `vibe_rt::Result`. The errors you can see:
 | Error | When |
 |---|---|
 | `Error::UNSUPPORTED` | No GPIO controller (not a Raspberry Pi), or `watch` where the interrupt is not available (QEMU). |
+| `Error::NOT_FOUND` | I2C: nothing acknowledged (no device at that address, or it refused a byte). |
 | `Error::INVALID` | No such pin (54 and above), or an invalid argument. |
 | `Error::ACCESS` | Not a header pin (0, 1, 28 and above), or the system uses it (a driver's or a JTAG card's). |
-| `Error::BUSY` | Another program has the pin open. |
+| `Error::BUSY` | Another program has the pin, bus or channel; a bus holds one of the pins; PWM while sound plays. |
 | `Error::TIMED_OUT` | `wait` reached its deadline. |
 
 `gpio::error_text(e)` gives a one-line explanation for messages.
@@ -369,6 +516,14 @@ your program ── vibe_rt::gpio::Pin ── syscalls GPIO_* ── kernel Gpio
 - **Access.** No right is needed: any program can open a free header pin. The driver keeps
   every pin that a driver routed (SD card, WiFi, Bluetooth) or that the firmware set to an
   alternate function (JTAG), and only one handle owns a pin.
+- **Buses.** `I2C_OPEN`, `SPI_OPEN` and `PWM_OPEN` (syscalls 173 to 180) give a handle that holds
+  the bus's pins (switched to the controller's function; a GPIO handle on one of them makes the
+  open `BUSY`, and the other way round). I2C and SPI transfers are interrupt-driven: the
+  controller's interrupt feeds and drains its FIFO while the caller sleeps, bounded by a
+  timeout. PWM programs the controller and its clock (the 19.2 MHz crystal halved) and needs no
+  CPU after that. Drivers: `kernel/src/drivers/bcm2835_i2c.rs`, `bcm2835_spi.rs`,
+  `bcm2835_pwm.rs`; objects `kernel/src/object/bus.rs`; libraries `libs/rt/src/i2c.rs`,
+  `spi.rs`, `pwm.rs`; commands `user/i2c`, `user/spi`, `user/pwm`.
 - **Syscalls** (`libs/abi`, `sys::GPIO_*`, 166 to 172): `GPIO_OPEN(pin)`,
   `GPIO_CONFIG(h, mode, pull)`, `GPIO_READ(h)`, `GPIO_WRITE(h, level)`, `GPIO_WATCH(h, edges)`,
   `GPIO_EVENTS(h, *GpioEvents)`, `GPIO_INFO(pin)`. Source: `kernel/src/drivers/bcm2835_gpio.rs`,
@@ -377,8 +532,10 @@ your program ── vibe_rt::gpio::Pin ── syscalls GPIO_* ── kernel Gpio
 
 ## Limits
 
-- Plain digital input and output only. No PWM, I2C, SPI or 1-Wire yet (the pins can still be
-  bit-banged from a program, within the timing a scheduled thread gets).
+- One I2C bus (bus 1, 7-bit addresses, no repeated start), one SPI bus (SPI0, up to 4096 bytes a
+  transfer, no DMA), two PWM channels on fixed pins (18 and 19). No 1-Wire or UART for programs
+  yet.
+- PWM and the headphone jack's sound exclude each other (they share the hardware).
 - Edges are counted, not queued: `events` tells how many happened and when the last one was,
   not each one's time.
 - One owner per pin. To share a pin between programs, pass its handle over a channel.
@@ -391,6 +548,9 @@ your program ── vibe_rt::gpio::Pin ── syscalls GPIO_* ── kernel Gpio
 ```sh
 gpio test        # on the Pi: pulls, output read-back, ownership, edges and waking (GPIO 21)
 gpio test 5      # on another free pin
+pwm test         # 25/50/75/0/100 % duty, measured by sampling GPIO 18 (nothing connected)
+i2c scan         # with nothing connected: no device answers (exit 1)
+spi test         # a 4 KiB transfer's time against the clock; with MOSI wired to MISO, the data
 ```
 
 `gpio test` drives its pin, so run it only on a pin with nothing connected. The userspace

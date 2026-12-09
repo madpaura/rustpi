@@ -30,6 +30,19 @@ pub fn core_clock_hz() -> Option<u32> {
         .filter(|&hz| hz > 0)
 }
 
+/// The core (VPU) clock as the firmware measures it now, in Hz. With `dtoverlay=disable-bt` the
+/// Pi 3's core runs at up to 400 MHz while the nominal rate reads 250: the I2C and SPI dividers
+/// must use what is really ticking.
+pub fn core_clock_measured_hz() -> Option<u32> {
+    if !mbox::available() {
+        return None;
+    }
+    get_clock(TAG_GET_CLOCK_RATE_MEASURED, CLOCK_CORE)
+        .ok()
+        .filter(|&hz| hz > 0)
+        .or_else(core_clock_hz)
+}
+
 /// The UART clock in Hz (the PL011's reference, from which it divides the baud rate), if the
 /// firmware says.
 pub fn uart_clock_hz() -> Option<u32> {

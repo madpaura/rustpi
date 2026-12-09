@@ -29,6 +29,7 @@
 //!    `proc::current().get::<YourType>(h, rights::...)` and validate every pointer with
 //!    `proc::usercopy`, and add typed wrappers in `libs/rt`.
 
+pub mod bus;
 pub mod channel;
 pub mod display;
 pub mod futex;

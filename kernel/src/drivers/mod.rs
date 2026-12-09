@@ -25,6 +25,9 @@
 pub mod bcm2835_clk;
 pub mod bcm2835_fb;
 pub mod bcm2835_gpio;
+pub mod bcm2835_i2c;
+pub mod bcm2835_pwm;
+pub mod bcm2835_spi;
 pub mod bcm2835_hvs;
 pub mod bcm2835_mbox;
 pub mod bcm2835_rng;

@@ -574,8 +574,64 @@ pub mod sys {
     /// `gpio_info(pin) -> flags`. Any pin's state, without taking it: `gpio::INFO_*`.
     pub const GPIO_INFO: u64 = 172;
 
+    // ---- I2C, SPI, PWM (`obj::I2C_BUS`, `obj::SPI_BUS`, `obj::PWM`; see [`super::bus`]) -------
+    // Like GPIO: no right is needed, one handle at a time per bus or channel, and opening one
+    // takes its header pins (refused, `BUSY`, while a GPIO handle has one of them); closing
+    // gives them back as inputs. Transfers block (interrupt-driven, bounded by a timeout).
+    /// `i2c_open(bus, 0) -> handle`. Bus 1: SDA on GPIO 2, SCL on GPIO 3, 100 kHz. Errors:
+    /// `UNSUPPORTED` (no controller), `INVALID` (another bus), `BUSY`, `ACCESS`.
+    pub const I2C_OPEN: u64 = 173;
+    /// `i2c_config(h, hz) -> 0`. Needs `WRITE`. The bus clock, `bus::I2C_MIN_HZ..=I2C_MAX_HZ`.
+    pub const I2C_CONFIG: u64 = 174;
+    /// `i2c_transfer(h, addr, wbuf, wlen, rbuf, rlen) -> rlen`. Needs `READ | WRITE`. Writes
+    /// `wlen` bytes to the 7-bit address `addr`, then (a stop and a new start) reads `rlen`
+    /// (either may be 0, not both; each at most `bus::MAX_TRANSFER`). Errors: `NOT_FOUND` (no
+    /// acknowledge: nothing at `addr`, or it refused a byte), `TIMED_OUT` (the device held the
+    /// clock too long), `INVALID`.
+    pub const I2C_TRANSFER: u64 = 175;
+    /// `spi_open(bus, 0) -> handle`. Bus 0: SCLK GPIO 11, MOSI 10, MISO 9, CE0 8, CE1 7; mode 0
+    /// at 1 MHz. Errors as `I2C_OPEN`.
+    pub const SPI_OPEN: u64 = 176;
+    /// `spi_config(h, hz, mode) -> 0`. Needs `WRITE`. Clock (`bus::SPI_MIN_HZ..=SPI_MAX_HZ`,
+    /// rounded down to what the divider gives) and `bus::SPI_MODE_*` (CPOL/CPHA) plus
+    /// `bus::SPI_CS_HIGH`.
+    pub const SPI_CONFIG: u64 = 177;
+    /// `spi_transfer(h, cs, tx, rx, len) -> len`. Needs `READ | WRITE`. Full duplex: clocks
+    /// `len` bytes out of `tx` (0: zeros) while reading `len` into `rx` (0: discarded), with chip
+    /// select `cs` (0 or 1) active throughout. `len <= bus::MAX_TRANSFER`.
+    pub const SPI_TRANSFER: u64 = 178;
+    /// `pwm_open(channel, 0) -> handle`. Channel 0 on GPIO 18, 1 on GPIO 19. The PWM block also
+    /// makes the headphone jack's sound: `BUSY` while a VideoCore audio service is open (and
+    /// that service is refused, `BUSY`, while a channel is open). Errors as `I2C_OPEN`.
+    pub const PWM_OPEN: u64 = 179;
+    /// `pwm_set(h, period_ns, duty_ns) -> 0`. Needs `WRITE`. A square wave of `period_ns`
+    /// (`bus::PWM_MIN_PERIOD_NS..=PWM_MAX_PERIOD_NS`), high for `duty_ns <= period_ns`, in steps
+    /// of `bus::PWM_TICK_NS`; `period_ns == 0` stops it (the pin low).
+    pub const PWM_SET: u64 = 180;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 173;
+    pub const COUNT: u64 = 181;
+}
+
+/// I2C, SPI and PWM (`sys::I2C_*`, `SPI_*`, `PWM_*`) on the Raspberry Pi 3's header.
+pub mod bus {
+    /// Largest I2C or SPI transfer (each direction).
+    pub const MAX_TRANSFER: usize = 4096;
+    pub const I2C_MIN_HZ: u64 = 10_000;
+    pub const I2C_MAX_HZ: u64 = 1_000_000;
+    pub const SPI_MIN_HZ: u64 = 4_000;
+    pub const SPI_MAX_HZ: u64 = 32_000_000;
+    /// `SPI_CONFIG` modes: clock polarity (CPOL) and phase (CPHA).
+    pub const SPI_MODE_0: u64 = 0;
+    pub const SPI_MODE_1: u64 = 1;
+    pub const SPI_MODE_2: u64 = 2;
+    pub const SPI_MODE_3: u64 = 3;
+    /// `SPI_CONFIG`: chip select active high (default: low).
+    pub const SPI_CS_HIGH: u64 = 1 << 2;
+    /// PWM resolution: the PWM clock runs at 9.6 MHz (the 19.2 MHz crystal halved).
+    pub const PWM_TICK_NS: u64 = 104;
+    pub const PWM_MIN_PERIOD_NS: u64 = 2 * PWM_TICK_NS;
+    pub const PWM_MAX_PERIOD_NS: u64 = 400_000_000_000;
 }
 
 /// GPIO (`sys::GPIO_*`): the BCM2835's pins as the Raspberry Pi 3 wires them.
@@ -746,6 +802,12 @@ pub mod obj {
     pub const VC_SERVICE: u32 = 13;
     /// A GPIO pin (`GPIO_OPEN`).
     pub const GPIO_PIN: u32 = 14;
+    /// An I2C bus (`I2C_OPEN`).
+    pub const I2C_BUS: u32 = 15;
+    /// An SPI bus (`SPI_OPEN`).
+    pub const SPI_BUS: u32 = 16;
+    /// A PWM channel (`PWM_OPEN`).
+    pub const PWM: u32 = 17;
 }
 
 /// Handle rights.

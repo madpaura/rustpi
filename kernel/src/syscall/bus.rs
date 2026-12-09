@@ -1,0 +1,179 @@
+//! I2C, SPI and PWM: `I2C_OPEN` .. `PWM_SET` (`vibe_abi::sys`, `vibe_abi::bus`). Like GPIO, no
+//! right is needed; a bus or channel is one handle's at a time and holds its header pins.
+
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
+
+use vibe_abi::{bus as babi, rights, sys};
+
+use super::{Error, SysResult};
+use crate::drivers::bcm2835_gpio::{self as gpio, Function, PinError};
+use crate::drivers::{bcm2835_i2c as i2c, bcm2835_pwm as pwm, bcm2835_spi as spi};
+use crate::object::KernelObject;
+use crate::object::bus::{I2C_PINS, I2cBus, PWM_PINS, PwmChannel, SPI_PINS, SpiBus};
+use crate::proc::{self, usercopy};
+
+const RIGHTS: u32 = rights::BASIC | rights::READ | rights::WRITE;
+
+pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
+    match nr {
+        sys::I2C_OPEN => i2c_open(a[0]),
+        sys::I2C_CONFIG => i2c_config(hv(a[0])?, a[1]),
+        sys::I2C_TRANSFER => i2c_transfer(hv(a[0])?, a[1], a[2], a[3], a[4], a[5]),
+        sys::SPI_OPEN => spi_open(a[0]),
+        sys::SPI_CONFIG => spi_config(hv(a[0])?, a[1], a[2]),
+        sys::SPI_TRANSFER => spi_transfer(hv(a[0])?, a[1], a[2], a[3], a[4]),
+        sys::PWM_OPEN => pwm_open(a[0]),
+        sys::PWM_SET => pwm_set(hv(a[0])?, a[1], a[2]),
+        _ => Err(Error::NOSYS),
+    }
+}
+
+fn hv(v: u64) -> Result<u32, Error> {
+    u32::try_from(v).map_err(|_| Error::BAD_HANDLE)
+}
+
+/// The object behind `h` if it is a `T` and the handle has `need`.
+fn get<T: KernelObject>(h: u32, need: u32) -> Result<Arc<T>, Error> {
+    let (o, r) = proc::current().with_handles(|t| t.get(h).map(|e| (e.obj.clone(), e.rights)))?;
+    let o = crate::object::downcast::<T>(o).ok_or(Error::WRONG_TYPE)?;
+    if r & need != need {
+        return Err(Error::ACCESS);
+    }
+    Ok(o)
+}
+
+fn pin_error(e: PinError) -> Error {
+    match e {
+        PinError::Busy => Error::BUSY,
+        PinError::Access => Error::ACCESS,
+    }
+}
+
+fn room() -> Result<(), Error> {
+    if proc::current().with_handles(|t| t.has_room(1)) { Ok(()) } else { Err(Error::LIMIT) }
+}
+
+// ---- I2C ------------------------------------------------------------------------------------------
+
+fn i2c_open(bus: u64) -> SysResult {
+    if bus != 1 {
+        return Err(if i2c::get().is_none() { Error::UNSUPPORTED } else { Error::INVALID });
+    }
+    i2c::get().ok_or(Error::UNSUPPORTED)?;
+    room()?;
+    gpio::take_for_bus(&I2C_PINS, Function::Alt0).map_err(pin_error)?;
+    proc::current().add_handle(I2cBus::new(), RIGHTS).map(u64::from)
+}
+
+fn i2c_config(h: u32, hz: u64) -> SysResult {
+    let b = get::<I2cBus>(h, rights::WRITE)?;
+    if !(babi::I2C_MIN_HZ..=babi::I2C_MAX_HZ).contains(&hz) {
+        return Err(Error::INVALID);
+    }
+    b.hz.store(hz as u32, Ordering::Release);
+    Ok(0)
+}
+
+fn i2c_transfer(h: u32, addr: u64, wbuf: u64, wlen: u64, rbuf: u64, rlen: u64) -> SysResult {
+    let b = get::<I2cBus>(h, rights::READ | rights::WRITE)?;
+    let (wlen, rlen) = (wlen as usize, rlen as usize);
+    if addr > 0x7f || (wlen == 0 && rlen == 0) || wlen > babi::MAX_TRANSFER || rlen > babi::MAX_TRANSFER {
+        return Err(Error::INVALID);
+    }
+    let write = if wlen > 0 { usercopy::copy_vec_from_user(wbuf as usize, wlen, babi::MAX_TRANSFER)? } else { alloc::vec::Vec::new() };
+    if rlen > 0 {
+        usercopy::check_range(rbuf as usize, rlen)?;
+    }
+    let dev = i2c::get().ok_or(Error::UNSUPPORTED)?;
+    let read = dev.transfer(addr as u8, b.hz.load(Ordering::Acquire), write, rlen).map_err(|e| match e {
+        i2c::Error::Nack => Error::NOT_FOUND,
+        i2c::Error::Timeout => Error::TIMED_OUT,
+    })?;
+    if rlen > 0 {
+        usercopy::copy_to_user(rbuf as usize, &read)?;
+    }
+    Ok(read.len() as u64)
+}
+
+// ---- SPI ------------------------------------------------------------------------------------------
+
+fn spi_open(bus: u64) -> SysResult {
+    if bus != 0 {
+        return Err(if spi::get().is_none() { Error::UNSUPPORTED } else { Error::INVALID });
+    }
+    spi::get().ok_or(Error::UNSUPPORTED)?;
+    room()?;
+    gpio::take_for_bus(&SPI_PINS, Function::Alt0).map_err(pin_error)?;
+    proc::current().add_handle(SpiBus::new(), RIGHTS).map(u64::from)
+}
+
+fn spi_config(h: u32, hz: u64, mode: u64) -> SysResult {
+    let b = get::<SpiBus>(h, rights::WRITE)?;
+    if !(babi::SPI_MIN_HZ..=babi::SPI_MAX_HZ).contains(&hz) || mode & !(3 | babi::SPI_CS_HIGH) != 0 {
+        return Err(Error::INVALID);
+    }
+    b.hz.store(hz as u32, Ordering::Release);
+    b.mode.store(mode as u32, Ordering::Release);
+    Ok(u64::from(spi::Spi::actual_hz(hz as u32)))
+}
+
+fn spi_transfer(h: u32, cs: u64, tx: u64, rx: u64, len: u64) -> SysResult {
+    let b = get::<SpiBus>(h, rights::READ | rights::WRITE)?;
+    let len = len as usize;
+    if cs > 1 || len == 0 || len > babi::MAX_TRANSFER {
+        return Err(Error::INVALID);
+    }
+    let out = if tx != 0 { usercopy::copy_vec_from_user(tx as usize, len, babi::MAX_TRANSFER)? } else { alloc::vec![0; len] };
+    if rx != 0 {
+        usercopy::check_range(rx as usize, len)?;
+    }
+    let mode = b.mode.load(Ordering::Acquire);
+    let setup = spi::Setup { hz: b.hz(), mode: (mode & 3) as u8, cs_high: mode as u64 & babi::SPI_CS_HIGH != 0, cs: cs as u8 };
+    let dev = spi::get().ok_or(Error::UNSUPPORTED)?;
+    let got = dev.transfer(setup, out).map_err(|()| Error::TIMED_OUT)?;
+    if rx != 0 {
+        usercopy::copy_to_user(rx as usize, &got)?;
+    }
+    Ok(got.len() as u64)
+}
+
+// ---- PWM ------------------------------------------------------------------------------------------
+
+fn pwm_open(ch: u64) -> SysResult {
+    let dev = pwm::get().ok_or(Error::UNSUPPORTED)?;
+    if ch > 1 {
+        return Err(Error::INVALID);
+    }
+    room()?;
+    let ch = ch as u32;
+    if !pwm::take(ch) {
+        return Err(Error::BUSY);
+    }
+    // Taken first, then the firmware's audio checked (VC_OPEN of `AUDS` counts, then checks).
+    if crate::object::vc_service::audio_open() {
+        pwm::give_back(ch);
+        return Err(Error::BUSY);
+    }
+    if let Err(e) = gpio::take_for_bus(&[PWM_PINS[ch as usize]], Function::Alt5) {
+        pwm::give_back(ch);
+        return Err(pin_error(e));
+    }
+    dev.start_clock();
+    dev.set(ch, 0, 0);
+    proc::current().add_handle(PwmChannel::new(ch), RIGHTS).map(u64::from)
+}
+
+fn pwm_set(h: u32, period_ns: u64, duty_ns: u64) -> SysResult {
+    let c = get::<PwmChannel>(h, rights::WRITE)?;
+    let dev = pwm::get().ok_or(Error::UNSUPPORTED)?;
+    if period_ns == 0 {
+        dev.set(c.ch, 0, 0);
+        return Ok(0);
+    }
+    if !(babi::PWM_MIN_PERIOD_NS..=babi::PWM_MAX_PERIOD_NS).contains(&period_ns) || duty_ns > period_ns {
+        return Err(Error::INVALID);
+    }
+    dev.set(c.ch, pwm::ticks(period_ns) as u32, pwm::ticks(duty_ns) as u32);
+    Ok(0)
+}

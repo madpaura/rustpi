@@ -59,10 +59,26 @@ fn open(res: u32, fourcc: u64, versions: u64) -> SysResult {
     }
     let fourcc = u32::try_from(fourcc).map_err(|_| Error::INVALID)?;
     let v = vchiq::get().ok_or(Error::UNSUPPORTED)?;
-    let svc = v
-        .open(fourcc, versions as u16, (versions >> 16) as u16)
-        .map_err(map_err)?;
-    let o = VcService::new(svc);
+    // The audio service drives the headphone jack with the PWM block: not while a program has
+    // a PWM channel. Counted first, checked second (PWM_OPEN does the same the other way).
+    let audio = fourcc == crate::object::vc_service::AUDIO_FOURCC;
+    if audio {
+        crate::object::vc_service::audio_opening();
+        if crate::drivers::bcm2835_pwm::in_use() {
+            crate::object::vc_service::audio_closed();
+            return Err(Error::BUSY);
+        }
+    }
+    let svc = match v.open(fourcc, versions as u16, (versions >> 16) as u16) {
+        Ok(s) => s,
+        Err(e) => {
+            if audio {
+                crate::object::vc_service::audio_closed();
+            }
+            return Err(map_err(e));
+        }
+    };
+    let o = VcService::new(svc, audio);
     p.add_handle(o, RIGHTS).map(u64::from)
 }
 

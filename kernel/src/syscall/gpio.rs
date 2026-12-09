@@ -46,15 +46,21 @@ fn open(n: u64) -> SysResult {
         return Err(Error::UNSUPPORTED);
     }
     let n = u32::try_from(n).ok().filter(|&n| n < gabi::PINS).ok_or(Error::INVALID)?;
-    if gpio::reserved(n) {
-        return Err(Error::ACCESS);
-    }
     let p = proc::current();
     if !p.with_handles(|t| t.has_room(1)) {
         return Err(Error::LIMIT);
     }
+    // Take first, check second (a bus taking the pin marks it first, then checks owners).
     if !gpio::take(n) {
         return Err(Error::BUSY);
+    }
+    if gpio::on_bus(n) {
+        gpio::untake(n);
+        return Err(Error::BUSY);
+    }
+    if gpio::reserved(n) {
+        gpio::untake(n);
+        return Err(Error::ACCESS);
     }
     // From here the object owns the pin: dropping it (also on an error below) gives it back.
     let o = GpioPin::new(n);

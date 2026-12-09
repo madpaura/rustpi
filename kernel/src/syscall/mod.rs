@@ -12,6 +12,7 @@ mod fs;
 mod gfx;
 mod handlers;
 pub mod vc;
+mod bus;
 mod gpio;
 pub mod net;
 
@@ -133,6 +134,14 @@ pub fn name(nr: u64) -> &'static str {
         sys::GPIO_WATCH => "gpio_watch",
         sys::GPIO_EVENTS => "gpio_events",
         sys::GPIO_INFO => "gpio_info",
+        sys::I2C_OPEN => "i2c_open",
+        sys::I2C_CONFIG => "i2c_config",
+        sys::I2C_TRANSFER => "i2c_transfer",
+        sys::SPI_OPEN => "spi_open",
+        sys::SPI_CONFIG => "spi_config",
+        sys::SPI_TRANSFER => "spi_transfer",
+        sys::PWM_OPEN => "pwm_open",
+        sys::PWM_SET => "pwm_set",
         _ => "?",
     }
 }

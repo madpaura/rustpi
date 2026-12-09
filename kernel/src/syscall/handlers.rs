@@ -82,6 +82,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::RANDOM => crate::random::fill_user(usize_arg(a[0]), usize_arg(a[1])).map(|()| a[1]),
         sys::VC_OPEN..=sys::VC_BUFFER => super::vc::call(nr, a),
         sys::GPIO_OPEN..=sys::GPIO_INFO => super::gpio::call(nr, a),
+        sys::I2C_OPEN..=sys::PWM_SET => super::bus::call(nr, a),
         _ => Err(Error::NOSYS),
     }
 }

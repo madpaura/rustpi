@@ -57,6 +57,8 @@ static RMW: SpinLock<()> = SpinLock::new(());
 static CLAIMED: AtomicU64 = AtomicU64::new(0);
 /// Pins a program's handle owns.
 static OWNED: AtomicU64 = AtomicU64::new(0);
+/// Pins a bus (I2C, SPI, PWM) took for a program, until it gives them back.
+static BUS: AtomicU64 = AtomicU64::new(0);
 
 fn bit(pin: u32) -> u64 {
     1u64 << pin
@@ -108,8 +110,67 @@ pub fn function(pin: u32) -> u32 {
 /// function by someone else (the firmware: a JTAG card's pins).
 pub fn reserved(pin: u32) -> bool {
     !(vibe_abi::gpio::FIRST..=vibe_abi::gpio::LAST).contains(&pin)
-        || CLAIMED.load(Ordering::Acquire) & bit(pin) != 0
+        || (CLAIMED.load(Ordering::Acquire) | BUS.load(Ordering::Acquire)) & bit(pin) != 0
         || function(pin) > 1
+}
+
+/// A bus (I2C, SPI, PWM) a program opened has `pin`.
+pub fn on_bus(pin: u32) -> bool {
+    pin < PINS && BUS.load(Ordering::Acquire) & bit(pin) != 0
+}
+
+/// Undoes [`take`] when the pin turned out to be reserved (nothing else was set up).
+pub fn untake(pin: u32) {
+    OWNED.fetch_and(!bit(pin), Ordering::AcqRel);
+}
+
+/// Why a bus could not take its pins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinError {
+    /// A GPIO handle or another bus has one.
+    Busy,
+    /// A driver or the firmware uses one.
+    Access,
+}
+
+/// Takes `pins` for a bus and gives them function `f`. Marks them first, then checks for a
+/// GPIO owner (whose `GPIO_OPEN` takes first and checks second): of two racing, one loses.
+pub fn take_for_bus(pins: &[u32], f: Function) -> Result<(), PinError> {
+    let mask = pins.iter().fold(0u64, |m, &p| m | bit(p));
+    let prev = BUS.fetch_or(mask, Ordering::AcqRel);
+    if prev & mask != 0 {
+        // Another bus has one of them: undo only the bits this call added.
+        BUS.fetch_and(!(mask & !prev), Ordering::AcqRel);
+        return Err(PinError::Busy);
+    }
+    let r = if OWNED.load(Ordering::Acquire) & mask != 0 {
+        Err(PinError::Busy)
+    } else if CLAIMED.load(Ordering::Acquire) & mask != 0 || pins.iter().any(|&p| function(p) > 1) {
+        Err(PinError::Access)
+    } else {
+        Ok(())
+    };
+    if r.is_err() {
+        BUS.fetch_and(!mask, Ordering::AcqRel);
+        return r;
+    }
+    if let Some(regs) = regs() {
+        for &p in pins {
+            write_function(regs, p, f as u32);
+        }
+    }
+    Ok(())
+}
+
+/// Gives a bus's pins back, as inputs.
+pub fn give_back(pins: &[u32]) {
+    if let Some(regs) = regs() {
+        for &p in pins {
+            write_function(regs, p, Function::Input as u32);
+        }
+    }
+    let mask = pins.iter().fold(0u64, |m, &p| m | bit(p));
+    BUS.fetch_and(!mask, Ordering::AcqRel);
 }
 
 pub fn owned(pin: u32) -> bool {

@@ -9,7 +9,38 @@ use vibe_rt::time::{Duration, Instant, sleep};
 
 use crate::{Test, check, check_eq};
 
-pub static TESTS: &[Test] = &[Test { name: "gpio::pins", f: pins }];
+pub static TESTS: &[Test] = &[Test { name: "gpio::pins", f: pins }, Test { name: "gpio::buses", f: buses }];
+
+/// I2C, SPI and PWM: refused cleanly without a controller; on a Raspberry Pi, a bus holds its
+/// pins (a GPIO open of one is `BUSY`, a second open of the bus too) and gives them back.
+fn buses() {
+    use vibe_rt::i2c::I2c;
+    use vibe_rt::pwm::Pwm;
+    use vibe_rt::spi::Spi;
+    if !gpio::available() {
+        check!(matches!(I2c::open(), Err(Error::UNSUPPORTED)));
+        check!(matches!(Spi::open(), Err(Error::UNSUPPORTED)));
+        check!(matches!(Pwm::open(0), Err(Error::UNSUPPORTED)));
+        return;
+    }
+    if let Ok(bus) = I2c::open() {
+        check!(matches!(I2c::open(), Err(Error::BUSY)));
+        check!(matches!(Pin::open(2), Err(Error::BUSY)));
+        check!(bus.set_speed(5).is_err());
+        drop(bus);
+        check!(gpio::info(2).is_ok_and(|i| !i.reserved));
+        let p = Pin::open(3).expect("GPIO 3 back");
+        check!(matches!(I2c::open(), Err(Error::BUSY)));
+        drop(p);
+    }
+    if let Ok(p) = Pwm::open(1) {
+        check!(matches!(Pwm::open(1), Err(Error::BUSY)));
+        check!(matches!(Pwm::open(2), Err(Error::INVALID)));
+        check!(p.set(100, 200).is_err());
+        drop(p);
+        check!(gpio::info(19).is_ok_and(|i| !i.reserved));
+    }
+}
 
 fn pins() {
     if !gpio::available() {

@@ -891,3 +891,42 @@ pub fn gpio_events(h: u32, out: &mut vibe_abi::gpio::GpioEvents) -> Result<u64> 
 pub fn gpio_info(pin: u32) -> Result<u64> {
     ret(raw(sys::GPIO_INFO, pin as u64, 0, 0, 0, 0, 0))
 }
+
+// ---- I2C, SPI, PWM --------------------------------------------------------------------------------
+
+pub fn i2c_open(bus: u32) -> Result<u64> {
+    ret(raw(sys::I2C_OPEN, bus as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn i2c_config(h: u32, hz: u32) -> Result<u64> {
+    ret(raw(sys::I2C_CONFIG, h as u64, hz as u64, 0, 0, 0, 0))
+}
+
+pub fn i2c_transfer(h: u32, addr: u8, write: &[u8], read: &mut [u8]) -> Result<u64> {
+    let w = if write.is_empty() { 0 } else { write.as_ptr() as u64 };
+    let r = if read.is_empty() { 0 } else { read.as_mut_ptr() as u64 };
+    ret(raw(sys::I2C_TRANSFER, h as u64, addr as u64, w, write.len() as u64, r, read.len() as u64))
+}
+
+pub fn spi_open(bus: u32) -> Result<u64> {
+    ret(raw(sys::SPI_OPEN, bus as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn spi_config(h: u32, hz: u32, mode: u64) -> Result<u64> {
+    ret(raw(sys::SPI_CONFIG, h as u64, hz as u64, mode, 0, 0, 0))
+}
+
+/// `tx`/`rx`: `None` sends zeros / discards what comes back.
+pub fn spi_transfer(h: u32, cs: u8, tx: Option<&[u8]>, rx: Option<&mut [u8]>, len: usize) -> Result<u64> {
+    let t = tx.map_or(0, |t| t.as_ptr() as u64);
+    let r = rx.map_or(0, |r| r.as_mut_ptr() as u64);
+    ret(raw(sys::SPI_TRANSFER, h as u64, cs as u64, t, r, len as u64, 0))
+}
+
+pub fn pwm_open(ch: u32) -> Result<u64> {
+    ret(raw(sys::PWM_OPEN, ch as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn pwm_set(h: u32, period_ns: u64, duty_ns: u64) -> Result<u64> {
+    ret(raw(sys::PWM_SET, h as u64, period_ns, duty_ns, 0, 0, 0))
+}

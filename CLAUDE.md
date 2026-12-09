@@ -102,6 +102,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
                              gpio (the Pi's header pins: info, get, set, toggle, blink, wait, watch, test),
+                             pwm, i2c, spi (the header's PWM channels and buses: set, scan, get, xfer, test),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
@@ -205,6 +206,13 @@ userspace).
   pins a driver routed with `set_function` or the firmware set to an alternate function (a JTAG card's
   22..=27) are refused; edges counted by the controller's bank-0 interrupt (`READABLE`); a released pin
   keeps its mode and level. Userspace: `vibe_rt::gpio`, `/bin/gpio`; programmer's guide `docs/gpio.md`.
+  `I2cBus`, `SpiBus`, `Pwm` (`I2C_OPEN`..`PWM_SET`, syscalls 173..=180, `object/bus.rs` on
+  `drivers/bcm2835_{i2c,spi,pwm}.rs`): I2C bus 1 (GPIO 2/3), SPI0 (GPIO 7..=11), PWM 0/1 (GPIO 18/19);
+  no right needed, one handle each, opening takes the pins (`gpio::take_for_bus`: mark, then check
+  GPIO owners; `GPIO_OPEN` takes, then checks). I2C/SPI transfers are interrupt-driven with a timeout,
+  their dividers from the firmware's *measured* core clock (up to 400 MHz with `disable-bt`). PWM and
+  the firmware's audio service (`AUDS`) exclude each other (`object::vc_service::audio_open`).
+  Userspace: `vibe_rt::{i2c,spi,pwm}`, `/bin/i2c`, `/bin/spi`, `/bin/pwm`.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied

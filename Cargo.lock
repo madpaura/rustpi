@@ -218,6 +218,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "i2c"
+version = "0.8.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "ifconfig"
 version = "0.8.0"
 dependencies = [
@@ -272,6 +279,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pwm"
+version = "0.8.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "sed"
 version = "0.8.0"
 dependencies = [
@@ -317,6 +331,13 @@ version = "0.8.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
+]
+
+[[package]]
+name = "spi"
+version = "0.8.0"
+dependencies = [
+ "vibe-rt",
 ]
 
 [[package]]
