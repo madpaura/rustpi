@@ -207,6 +207,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
+| 0.8.0 | Bay desktop (top bar, app dock, menus, Control Centre, app icons, frosted glass); Ember wallpaper; GPIO for programs (`gpio`, `vibe_rt::gpio`) |
 | 0.7.1 | the desktop in 2.6 s; JTAG cards; gdb leaves the Pi running |
 | 0.7.0 | wallpapers and slideshow, the Benchmark app, USB and network fixes |
 | 0.6.x | one card image with the firmware in the repository; hardware video with sound; single-window apps |
