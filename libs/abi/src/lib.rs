@@ -547,8 +547,73 @@ pub mod sys {
     /// `IO` (refused by the firmware).
     pub const VC_BUFFER: u64 = 165;
 
+    // ---- GPIO (`obj::GPIO_PIN`; the Raspberry Pi's pins, see [`super::gpio`]) ---------------
+    /// `gpio_open(pin, 0) -> handle`. Takes pin `pin` for the caller: no right is needed, but
+    /// only the 40-pin header's GPIO pins (`gpio::FIRST..=gpio::LAST`) can be had, not one a
+    /// driver uses (SD card, WiFi, Bluetooth) or one the firmware gave another function (a JTAG
+    /// card's pins), and one handle at a time per pin. The handle has `BASIC | READ | WRITE`;
+    /// closing it releases the pin, which keeps its mode and level (an LED stays lit) but stops
+    /// detecting edges. Errors: `UNSUPPORTED` (no GPIO controller: not a Raspberry Pi),
+    /// `INVALID` (no such pin), `ACCESS` (not a header pin, or in use by a driver or the
+    /// firmware), `BUSY` (another handle has it).
+    pub const GPIO_OPEN: u64 = 166;
+    /// `gpio_config(h, mode, pull) -> 0`. Needs `WRITE`. `gpio::MODE_*`, `gpio::PULL_*`.
+    pub const GPIO_CONFIG: u64 = 167;
+    /// `gpio_read(h) -> 0 | 1`. Needs `READ`. The pin's level (an output reads what it drives).
+    pub const GPIO_READ: u64 = 168;
+    /// `gpio_write(h, level) -> 0`. Needs `WRITE`. Sets the level an output drives (also before
+    /// it becomes one, so it starts at the right level).
+    pub const GPIO_WRITE: u64 = 169;
+    /// `gpio_watch(h, edges) -> 0`. Needs `READ`. Detects `gpio::EDGE_*` (0: none). Each edge
+    /// counts, stamps the time and asserts `READABLE` until `GPIO_EVENTS` reads it. Errors:
+    /// `UNSUPPORTED` (the controller's interrupt is not described).
+    pub const GPIO_WATCH: u64 = 170;
+    /// `gpio_events(h, out: *mut GpioEvents) -> count`. Needs `READ`. The edges since the last
+    /// call (and the level now, the time of the last edge); clears `READABLE`.
+    pub const GPIO_EVENTS: u64 = 171;
+    /// `gpio_info(pin) -> flags`. Any pin's state, without taking it: `gpio::INFO_*`.
+    pub const GPIO_INFO: u64 = 172;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 166;
+    pub const COUNT: u64 = 173;
+}
+
+/// GPIO (`sys::GPIO_*`): the BCM2835's pins as the Raspberry Pi 3 wires them.
+pub mod gpio {
+    /// Pins of the controller.
+    pub const PINS: u32 = 54;
+    /// The 40-pin header's GPIO pins (BCM numbering), the ones `GPIO_OPEN` gives out.
+    pub const FIRST: u32 = 2;
+    pub const LAST: u32 = 27;
+    /// `GPIO_CONFIG` modes.
+    pub const MODE_INPUT: u64 = 0;
+    pub const MODE_OUTPUT: u64 = 1;
+    /// `GPIO_CONFIG` pull resistors.
+    pub const PULL_NONE: u64 = 0;
+    pub const PULL_DOWN: u64 = 1;
+    pub const PULL_UP: u64 = 2;
+    /// `GPIO_WATCH` edges.
+    pub const EDGE_RISING: u64 = 1 << 0;
+    pub const EDGE_FALLING: u64 = 1 << 1;
+    /// `GPIO_INFO`: the pin's function (the controller's 3-bit code: 0 input, 1 output, other
+    /// values an alternate function), its level, whether `GPIO_OPEN` refuses it (`RESERVED`)
+    /// and whether a handle has it (`OWNED`).
+    pub const INFO_FUNCTION: u64 = 0b111;
+    pub const INFO_LEVEL: u64 = 1 << 3;
+    pub const INFO_RESERVED: u64 = 1 << 4;
+    pub const INFO_OWNED: u64 = 1 << 5;
+
+    /// `GPIO_EVENTS`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct GpioEvents {
+        /// Edges since the last `GPIO_EVENTS` (saturating).
+        pub count: u32,
+        /// The level now (0 or 1).
+        pub level: u32,
+        /// Monotonic time of the last edge, in nanoseconds (0: none yet).
+        pub last_ns: u64,
+    }
 }
 
 /// VideoCore services (`sys::VC_*`).
@@ -679,6 +744,8 @@ pub mod obj {
     pub const NET_WATCH: u32 = 12;
     /// A VideoCore service (`VC_OPEN`).
     pub const VC_SERVICE: u32 = 13;
+    /// A GPIO pin (`GPIO_OPEN`).
+    pub const GPIO_PIN: u32 = 14;
 }
 
 /// Handle rights.
@@ -712,6 +779,7 @@ pub mod rights {
 pub mod signals {
     /// Channel: a message is queued. Console, input queue: input is available. Socket:
     /// data, end of stream or an error can be read; listener: a connection can be accepted.
+    /// GPIO pin: an edge it watches happened since the last `GPIO_EVENTS`.
     pub const READABLE: u32 = 1 << 0;
     /// Channel: the peer's queue has room. Socket: connected and the send buffer has room
     /// (also asserted when a connect failed: the next call reports the error).

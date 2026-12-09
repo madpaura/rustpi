@@ -101,6 +101,7 @@ libs/app/      vibe-app      GUI app glue: compositor connection, window buffers
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
                              files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
+                             gpio (the Pi's header pins: info, get, set, toggle, blink, wait, watch, test),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
@@ -199,6 +200,11 @@ userspace).
   plus the firmware's handle, for MMAL zero-copy buffers; freed only once the firmware let go of it.
   `DISPLAY_VIDEO` (109) shows such buffers as scaled YUV pictures on the display's video planes (the Pi's
   HVS, up to 4, under the framebuffer, which then blends with per-pixel alpha); `display::FLAG_VIDEO_PLANE`.
+  `GpioPin` (`GPIO_OPEN`, syscalls 166..=172, `kernel/src/object/gpio.rs` on `drivers/bcm2835_gpio.rs`): one
+  of the Pi's header pins (BCM 2..=27), no right needed (open access, chosen deliberately), one owner per pin;
+  pins a driver routed with `set_function` or the firmware set to an alternate function (a JTAG card's
+  22..=27) are refused; edges counted by the controller's bank-0 interrupt (`READABLE`); a released pin
+  keeps its mode and level. Userspace: `vibe_rt::gpio`, `/bin/gpio`; programmer's guide `docs/gpio.md`.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied

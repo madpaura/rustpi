@@ -1,0 +1,12 @@
+[package]
+name = "gpio"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gpio"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }

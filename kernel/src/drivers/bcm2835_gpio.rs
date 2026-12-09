@@ -1,11 +1,17 @@
-//! BCM2835 GPIO pin functions (`brcm,bcm2835-gpio`): which peripheral drives a pin. Only what
-//! drivers need: routing the SD card's pins to the SDHOST controller (and, later, the WiFi
-//! chip's to the Arasan SDHCI).
+//! BCM2835 GPIO (`brcm,bcm2835-gpio`). Drivers route pins to their peripherals with
+//! [`set_function`] (the SD card's to SDHOST, the WiFi chip's to the Arasan SDHCI, Bluetooth's
+//! UART), which also reserves them. Programs get the 40-pin header's other pins through
+//! `object::gpio` (`GPIO_OPEN`): one owner per pin, levels, outputs, pulls, and edges counted by
+//! the controller's bank-0 interrupt (pins 0..=27), which signals the owner's handle.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::dtb;
+use crate::irq;
 use crate::mm::mmio::MmioRegion;
-use crate::sync::Once;
-use crate::{mm, warn};
+use crate::object::SignalState;
+use crate::sync::{Once, SpinLock};
+use crate::{info, mm, warn};
 
 /// GPFSEL0..5: three bits per pin, ten pins per register.
 const GPFSEL0: usize = 0x00;
@@ -44,20 +50,200 @@ fn regs() -> Option<&'static MmioRegion> {
     Some(GPIO.set(r).unwrap_or_else(|_| GPIO.get().expect("set")))
 }
 
-/// Sets the function of each pin in `pins`. Returns false without a GPIO controller (not a
-/// Raspberry Pi) or for a pin out of range. Thread context; callers are serialised by init.
+/// Serialises read-modify-writes of the function and edge-enable registers (drivers at boot,
+/// programs at any time, from any CPU).
+static RMW: SpinLock<()> = SpinLock::new(());
+/// Pins a driver routed with [`set_function`]: never given to programs.
+static CLAIMED: AtomicU64 = AtomicU64::new(0);
+/// Pins a program's handle owns.
+static OWNED: AtomicU64 = AtomicU64::new(0);
+
+fn bit(pin: u32) -> u64 {
+    1u64 << pin
+}
+
+fn write_function(r: &MmioRegion, pin: u32, f: u32) {
+    let _g = RMW.lock();
+    let off = GPFSEL0 + (pin / 10) as usize * 4;
+    let shift = (pin % 10) * 3;
+    let v = r.read32(off) & !(0b111 << shift);
+    r.write32(off, v | f << shift);
+}
+
+/// Sets the function of each pin in `pins` for a driver, which reserves them. Returns false
+/// without a GPIO controller (not a Raspberry Pi) or for a pin out of range. Thread context.
 pub fn set_function(pins: core::ops::RangeInclusive<u32>, f: Function) -> bool {
     let Some(r) = regs() else { return false };
     for pin in pins {
         if pin >= PINS {
             return false;
         }
-        let off = GPFSEL0 + (pin / 10) as usize * 4;
-        let shift = (pin % 10) * 3;
-        let v = r.read32(off) & !(0b111 << shift);
-        r.write32(off, v | (f as u32) << shift);
+        CLAIMED.fetch_or(bit(pin), Ordering::AcqRel);
+        write_function(r, pin, f as u32);
     }
     true
+}
+
+// ---- pins for programs (`object::gpio`) -------------------------------------------------------
+
+const GPSET0: usize = 0x1c;
+const GPCLR0: usize = 0x28;
+const GPLEV0: usize = 0x34;
+const GPEDS0: usize = 0x40;
+const GPREN0: usize = 0x4c;
+const GPFEN0: usize = 0x58;
+
+/// Is there a GPIO controller?
+pub fn present() -> bool {
+    regs().is_some()
+}
+
+/// The pin's 3-bit function code.
+pub fn function(pin: u32) -> u32 {
+    let Some(r) = regs().filter(|_| pin < PINS) else { return 0 };
+    (r.read32(GPFSEL0 + (pin / 10) as usize * 4) >> ((pin % 10) * 3)) & 0b111
+}
+
+/// Would `GPIO_OPEN` refuse `pin`? Not a header pin, a driver's, or set to an alternate
+/// function by someone else (the firmware: a JTAG card's pins).
+pub fn reserved(pin: u32) -> bool {
+    !(vibe_abi::gpio::FIRST..=vibe_abi::gpio::LAST).contains(&pin)
+        || CLAIMED.load(Ordering::Acquire) & bit(pin) != 0
+        || function(pin) > 1
+}
+
+pub fn owned(pin: u32) -> bool {
+    pin < PINS && OWNED.load(Ordering::Acquire) & bit(pin) != 0
+}
+
+/// Takes `pin` for one handle: false if another has it.
+pub fn take(pin: u32) -> bool {
+    OWNED.fetch_or(bit(pin), Ordering::AcqRel) & bit(pin) == 0
+}
+
+/// Gives `pin` back: no more edges, no watcher. Mode and level stay.
+pub fn release(pin: u32) {
+    set_edges(pin, false, false);
+    set_watcher(pin, None);
+    OWNED.fetch_and(!bit(pin), Ordering::AcqRel);
+}
+
+/// Input or output (a program's pin: does not reserve it).
+pub fn set_output(pin: u32, output: bool) {
+    if let Some(r) = regs() {
+        write_function(r, pin, if output { Function::Output } else { Function::Input } as u32);
+    }
+}
+
+pub fn level(pin: u32) -> bool {
+    let Some(r) = regs().filter(|_| pin < PINS) else { return false };
+    r.read32(GPLEV0 + (pin / 32) as usize * 4) & (1 << (pin % 32)) != 0
+}
+
+/// Sets the level the pin drives as an output (GPSET/GPCLR: no read-modify-write).
+pub fn write(pin: u32, high: bool) {
+    let Some(r) = regs().filter(|_| pin < PINS) else { return };
+    let base = if high { GPSET0 } else { GPCLR0 };
+    r.write32(base + (pin / 32) as usize * 4, 1 << (pin % 32));
+}
+
+/// Edges seen per pin since the owner last read them, and the time of the last one.
+struct Edges {
+    count: AtomicU32,
+    last_ns: AtomicU64,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_EDGES: Edges = Edges { count: AtomicU32::new(0), last_ns: AtomicU64::new(0) };
+static EDGES: [Edges; PINS as usize] = [NO_EDGES; PINS as usize];
+
+/// Each owner's signal state, so the interrupt can assert `READABLE` on it.
+static WATCHERS: SpinLock<[usize; PINS as usize]> = SpinLock::new([0; PINS as usize]);
+
+/// Sets (or clears) the signal state the interrupt raises for `pin`. The owner clears it
+/// (here, under the lock the interrupt takes) before it goes away.
+pub fn set_watcher(pin: u32, s: Option<&SignalState>) {
+    if pin < PINS {
+        WATCHERS.lock()[pin as usize] = s.map_or(0, |s| s as *const SignalState as usize);
+    }
+}
+
+/// The edges since the last call and the time of the last one; resets the count.
+pub fn take_edges(pin: u32) -> (u32, u64) {
+    let e = &EDGES[pin.min(PINS - 1) as usize];
+    (e.count.swap(0, Ordering::AcqRel), e.last_ns.load(Ordering::Acquire))
+}
+
+/// The bank-0 interrupt, registered on the first watch: `Some(true)` once it is in place.
+static IRQ: Once<bool> = Once::new();
+
+fn irq_ready() -> bool {
+    if let Some(ok) = IRQ.get() {
+        return *ok;
+    }
+    let fdt = dtb::get();
+    let ok = fdt
+        .find_compatible("brcm,bcm2835-gpio")
+        .next()
+        .and_then(|n| dtb::irq_spec(&fdt, &n, 0))
+        .is_some_and(|spec| match irq::register_spec(spec, on_irq, 0) {
+            Ok(()) => {
+                info!("gpio: edge interrupt {}", spec.intid);
+                true
+            }
+            Err(_) => {
+                warn!("gpio: interrupt {} already taken", spec.intid);
+                false
+            }
+        });
+    *IRQ.set(ok).unwrap_or_else(|_| IRQ.get().expect("set"))
+}
+
+/// Detects rising and/or falling edges on `pin` (both false: none). False when edges cannot be
+/// detected (no interrupt described).
+pub fn set_edges(pin: u32, rising: bool, falling: bool) -> bool {
+    let Some(r) = regs().filter(|_| pin < PINS) else { return false };
+    if (rising || falling) && !irq_ready() {
+        return false;
+    }
+    let (off, m) = ((pin / 32) as usize * 4, 1u32 << (pin % 32));
+    let _g = RMW.lock();
+    for (reg, on) in [(GPREN0, rising), (GPFEN0, falling)] {
+        let v = r.read32(reg + off);
+        r.write32(reg + off, if on { v | m } else { v & !m });
+    }
+    // An edge latched before this call is not one the new watch asked for.
+    r.write32(GPEDS0 + off, m);
+    true
+}
+
+/// Bank 0's edges: count and stamp each, wake its owner, acknowledge them.
+fn on_irq(_intid: u32, _ctx: usize) {
+    let Some(r) = regs() else { return };
+    let seen = r.read32(GPEDS0);
+    if seen == 0 {
+        return;
+    }
+    r.write32(GPEDS0, seen);
+    let now = crate::time::now_ns();
+    let watchers = WATCHERS.lock();
+    for pin in 0..32u32 {
+        if seen & (1 << pin) == 0 {
+            continue;
+        }
+        let e = &EDGES[pin as usize];
+        // Saturating: a stuck-bouncing input cannot wrap the count.
+        if e.count.load(Ordering::Acquire) < u32::MAX {
+            e.count.fetch_add(1, Ordering::AcqRel);
+        }
+        e.last_ns.store(now, Ordering::Release);
+        let w = watchers[pin as usize];
+        if w != 0 {
+            // SAFETY: `w` is the owner's `SignalState`, which `set_watcher(pin, None)` removes
+            // under this lock before the owner is dropped, so it is alive here.
+            unsafe { &*(w as *const SignalState) }.update(0, vibe_abi::signals::READABLE);
+        }
+    }
 }
 
 /// GPPUD / GPPUDCLK0..1: the pull-up/down sequence (set the control, clock it into the pins,

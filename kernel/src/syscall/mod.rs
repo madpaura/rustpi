@@ -12,6 +12,7 @@ mod fs;
 mod gfx;
 mod handlers;
 pub mod vc;
+mod gpio;
 pub mod net;
 
 use crate::arch::TrapFrame;
@@ -125,6 +126,13 @@ pub fn name(nr: u64) -> &'static str {
         sys::VC_RECV => "vc_recv",
         sys::VC_BULK => "vc_bulk",
         sys::VC_BUFFER => "vc_buffer",
+        sys::GPIO_OPEN => "gpio_open",
+        sys::GPIO_CONFIG => "gpio_config",
+        sys::GPIO_READ => "gpio_read",
+        sys::GPIO_WRITE => "gpio_write",
+        sys::GPIO_WATCH => "gpio_watch",
+        sys::GPIO_EVENTS => "gpio_events",
+        sys::GPIO_INFO => "gpio_info",
         _ => "?",
     }
 }

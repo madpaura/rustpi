@@ -861,3 +861,33 @@ pub fn secret_remove(resource: u32, name: &[u8]) -> Result<u64> {
         0,
     ))
 }
+
+// ---- GPIO --------------------------------------------------------------------------------------
+
+pub fn gpio_open(pin: u32) -> Result<u64> {
+    ret(raw(sys::GPIO_OPEN, pin as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn gpio_config(h: u32, mode: u64, pull: u64) -> Result<u64> {
+    ret(raw(sys::GPIO_CONFIG, h as u64, mode, pull, 0, 0, 0))
+}
+
+pub fn gpio_read(h: u32) -> Result<u64> {
+    ret(raw(sys::GPIO_READ, h as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn gpio_write(h: u32, level: u64) -> Result<u64> {
+    ret(raw(sys::GPIO_WRITE, h as u64, level, 0, 0, 0, 0))
+}
+
+pub fn gpio_watch(h: u32, edges: u64) -> Result<u64> {
+    ret(raw(sys::GPIO_WATCH, h as u64, edges, 0, 0, 0, 0))
+}
+
+pub fn gpio_events(h: u32, out: &mut vibe_abi::gpio::GpioEvents) -> Result<u64> {
+    ret(raw(sys::GPIO_EVENTS, h as u64, out as *mut _ as u64, 0, 0, 0, 0))
+}
+
+pub fn gpio_info(pin: u32) -> Result<u64> {
+    ret(raw(sys::GPIO_INFO, pin as u64, 0, 0, 0, 0, 0))
+}

@@ -28,6 +28,7 @@ mod t_data;
 mod t_desktop;
 mod t_display;
 mod t_fs;
+mod t_gpio;
 mod t_hostile;
 mod t_initctl;
 mod t_mem;
@@ -248,6 +249,7 @@ static TESTS: &[&[Test]] = &[
     t_archive::TESTS,
     t_text::TESTS,
     t_web::TESTS,
+    t_gpio::TESTS,
     // Last: it leaves the console's ring full for the power off.
     t_console::TESTS,
 ];

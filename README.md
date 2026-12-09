@@ -14,6 +14,7 @@ written by **Claude Opus 5.5** in Claude Code, directed and tested on the bench 
 - [On the Pi](#on-the-pi): boot times, performance, hardware support
 - [Getting started](#getting-started): install from the release image, or build from source
 - [Development](#development): QEMU, the JTAG loop, tests
+- [GPIO](docs/gpio.md): the header pins from the shell and from your own programs
 - [The port in numbers](#the-port-in-numbers)
 - [Releases](#releases)
 
@@ -174,6 +175,10 @@ The JTAG adapter is an FT232H breakout wired to the Pi's GPIO header (config:
 [`xtask/jtag/rpi3-ft232h.cfg`](xtask/jtag/rpi3-ft232h.cfg)). Debug builds can also stream the
 screen and take mouse and keyboard input over the network (`cargo xtask capture`,
 `cargo xtask input`), so a change can be checked on the board without touching it.
+
+**GPIO.** Programs can use the 40-pin header: `gpio set 17 1`, `gpio wait 27 falling`, or the
+`vibe_rt::gpio` library (`Pin::output(17, Level::Low)?.set_high()?`, edges that wake a waiting
+program without polling). See the programmer's guide, [docs/gpio.md](docs/gpio.md).
 
 Details: [docs/development.md](docs/development.md) (QEMU, JTAG, firmware, releases) and the
 port's notes, decisions and measurements in [docs/rpi3-port.md](docs/rpi3-port.md). The rules

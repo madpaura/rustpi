@@ -221,6 +221,8 @@ unsafe impl Pod for u32 {}
 unsafe impl Pod for u64 {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::WaitItem {}
+// SAFETY: as above (two u32 and a u64, no padding).
+unsafe impl Pod for vibe_abi::gpio::GpioEvents {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::ReadResult {}
 // SAFETY: as above.

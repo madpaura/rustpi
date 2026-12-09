@@ -32,6 +32,7 @@
 pub mod channel;
 pub mod display;
 pub mod futex;
+pub mod gpio;
 pub mod handle;
 pub mod input_queue;
 pub mod service;
