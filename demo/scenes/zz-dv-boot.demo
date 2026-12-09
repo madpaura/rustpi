@@ -1,0 +1,5 @@
+# Developer video: a logged rpi3-jtag boot replayed (time-lapsed) for filming.
+term
+pause 1000
+$ cargo xtask rpi3-jtag boot --release --system --remote-input --cmdline "bt=on ntp=off"
+pause 3000
