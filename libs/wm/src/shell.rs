@@ -15,8 +15,9 @@ use vibe_gfx::{
 };
 use vibe_ui::{Icon, IconCache, Scale};
 
+use crate::appicon::{AppIcons, Tile};
 use crate::keymap::Layout;
-use crate::look::{Look, PANEL_H, PANEL_MARGIN};
+use crate::look::{Look, DOCK_H, DOCK_MARGIN, DOCK_TILE, PANEL_H, PANEL_MARGIN, TOP_H};
 use crate::window::Window;
 use crate::{AppEntry, Status};
 
@@ -163,6 +164,28 @@ pub(crate) enum PanelHit {
     Status,
     Clock,
     Power,
+    /// Bay's top bar: the focused app's menu, the Window menu, the network and sound status,
+    /// the Control Centre.
+    AppMenu,
+    WinMenu,
+    Net,
+    Volume,
+    Control,
+}
+
+/// Bay: one dock tile (an app, pinned or running, or a running client no launcher entry
+/// matches), keyed by [`crate::dock`]'s key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DockSlot {
+    pub key: u32,
+    pub tile: Tile,
+    pub label: String,
+    /// It has windows (the dot under it).
+    pub running: bool,
+    /// The focused window is one of them.
+    pub focused: bool,
+    /// All of them are minimized.
+    pub dim: bool,
 }
 
 pub(crate) struct Panel {
@@ -178,21 +201,73 @@ pub(crate) struct Panel {
     pub pressed: Option<PanelHit>,
     /// The UI scale its geometry is computed for.
     pub s: Scale,
+    /// The Bay style: `rect`/`cache` are the dock (launcher and one tile per window, centred
+    /// at the bottom) and `top`/`top_cache` the top bar (quick settings, the focused app's
+    /// name, meters, layout, clock). Lagoon: one bar, `top` empty.
+    pub bay: bool,
+    pub screen: Size,
+    pub top: Rect,
+    pub top_cache: Surface<'static>,
+    /// Part of the top bar's cache to re-render (like `part`).
+    pub top_part: Rect,
+    /// The focused app's name, shown in the top bar.
+    pub app: String,
+    /// Bay: the dock's app icons.
+    pub app_icons: AppIcons,
+    /// Bay: the dock's tiles (their rects are in `tasks`, by key).
+    pub slots: Vec<DockSlot>,
+    /// Bay: the width of the app menu's title in the top bar (its name, measured).
+    pub app_w: i32,
+    /// Bay: the hovered tile's name above it (key, screen rect, picture).
+    pub label: Option<(u32, Rect, Surface<'static>)>,
 }
 
 const P_BTN: i32 = 38;
+/// Bay: space around and between the dock's tiles, the launcher's separator, the top bar's
+/// clock width.
+const D_PAD: i32 = 8;
+const D_GAP: i32 = 6;
+const D_SEP: i32 = 15;
+const T_CLOCK: i32 = 150;
 
 impl Panel {
-    pub fn new(screen: Size, s: Scale) -> Panel {
-        let mut p = Panel { rect: Rect::EMPTY, cache: Surface::new(0, 0), dirty: true, part: Rect::EMPTY, tasks: Vec::new(), hover: None, pressed: None, s };
-        p.place(screen, s);
+    pub fn new(screen: Size, s: Scale, bay: bool) -> Panel {
+        let mut p = Panel {
+            rect: Rect::EMPTY,
+            cache: Surface::new(0, 0),
+            dirty: true,
+            part: Rect::EMPTY,
+            tasks: Vec::new(),
+            hover: None,
+            pressed: None,
+            s,
+            bay,
+            screen,
+            top: Rect::EMPTY,
+            top_cache: Surface::new(0, 0),
+            top_part: Rect::EMPTY,
+            app: String::new(),
+            app_icons: AppIcons::new(),
+            slots: Vec::new(),
+            app_w: 0,
+            label: None,
+        };
+        p.place(screen, s, bay);
         p
     }
 
-    pub fn place(&mut self, screen: Size, s: Scale) {
+    pub fn place(&mut self, screen: Size, s: Scale, bay: bool) {
         self.s = s;
-        let (m, h) = (s.px(PANEL_MARGIN), s.px(PANEL_H));
-        self.rect = Rect::new(m, screen.h - m - h, screen.w - 2 * m, h);
+        self.bay = bay;
+        self.screen = screen;
+        if bay {
+            self.top = Rect::new(0, 0, screen.w, s.px(TOP_H));
+            self.rect = self.dock_rect(self.tasks.len() as i32);
+        } else {
+            self.top = Rect::EMPTY;
+            let (m, h) = (s.px(PANEL_MARGIN), s.px(PANEL_H));
+            self.rect = Rect::new(m, screen.h - m - h, screen.w - 2 * m, h);
+        }
         self.dirty = true;
     }
 
@@ -201,27 +276,104 @@ impl Panel {
     }
 
     fn y0(&self) -> i32 {
+        if self.bay {
+            return self.px(3);
+        }
         (self.px(PANEL_H) - self.px(P_BTN)) / 2
     }
 
+    /// Bay: the dock's width with `n` window tiles (unbounded).
+    fn dock_w(&self, n: i32) -> i32 {
+        let (t, g) = (self.px(DOCK_TILE), self.px(D_GAP));
+        let tiles = if n > 0 { self.px(D_SEP) + n * t + (n - 1) * g } else { 0 };
+        2 * self.px(D_PAD) + t + tiles
+    }
+
+    /// Bay: the dock with `n` window tiles, centred above the bottom margin.
+    fn dock_rect(&self, n: i32) -> Rect {
+        let w = self.dock_w(n).min(self.screen.w - 2 * self.px(DOCK_MARGIN)).max(1);
+        let h = self.px(DOCK_H);
+        Rect::new((self.screen.w - w) / 2, self.screen.h - self.px(DOCK_MARGIN) - h, w, h)
+    }
+
     pub fn launcher_btn(&self) -> Rect {
+        if self.bay {
+            let t = self.px(DOCK_TILE);
+            return Rect::new(self.px(D_PAD), self.y0(), t, t);
+        }
         Rect::new(self.px(6), self.y0(), self.px(P_BTN + 4), self.px(P_BTN))
     }
     pub fn power_btn(&self) -> Rect {
+        if self.bay {
+            return Rect::new(self.px(6), 0, self.px(34), self.top.h);
+        }
         let b = self.px(P_BTN);
         Rect::new(self.rect.w - self.px(6) - b, self.y0(), b, b)
     }
     pub fn clock_rect(&self) -> Rect {
+        if self.bay {
+            let w = self.px(T_CLOCK);
+            return Rect::new(self.top.w - self.px(8) - w, 0, w, self.top.h);
+        }
         let p = self.power_btn();
         Rect::new(p.x - self.px(4 + 84), self.y0(), self.px(84), self.px(P_BTN))
     }
+    /// Bay: a top-bar icon button `k` places left of the clock (0: the Control Centre).
+    fn top_icon(&self, k: i32) -> Rect {
+        let (c, w) = (self.clock_rect(), self.px(30));
+        Rect::new(c.x - (k + 1) * (w + self.px(2)), 0, w, self.top.h)
+    }
     pub fn layout_rect(&self) -> Rect {
         let c = self.clock_rect();
+        if self.bay {
+            let n = self.top_icon(2);
+            return Rect::new(n.x - self.px(4 + 36), 0, self.px(36), self.top.h);
+        }
         Rect::new(c.x - self.px(4 + 40), self.y0(), self.px(40), self.px(P_BTN))
     }
     pub fn status_rect(&self) -> Rect {
         let l = self.layout_rect();
+        if self.bay {
+            return Rect::new(l.x - self.px(4 + 58), 0, self.px(58), self.top.h);
+        }
         Rect::new(l.x - self.px(4 + 64), self.y0(), self.px(64), self.px(P_BTN))
+    }
+
+    /// Bay: the app menu's title (the focused app's name) in the top bar.
+    pub fn app_rect(&self) -> Rect {
+        let p = self.power_btn();
+        let room = (self.status_rect().x - self.px(120) - p.right()).max(0);
+        Rect::new(p.right() + self.px(2), 0, (self.app_w + self.px(20)).min(room), self.top.h)
+    }
+
+    /// Bay: the Window menu's title, after the app's.
+    pub fn win_menu_rect(&self) -> Rect {
+        let a = self.app_rect();
+        Rect::new(a.right(), 0, self.px(76), self.top.h)
+    }
+
+    /// Is item `h` in the top bar (Bay) rather than the dock / bottom panel?
+    pub fn is_top(&self, h: PanelHit) -> bool {
+        self.bay
+            && matches!(
+                h,
+                PanelHit::Layout
+                    | PanelHit::Status
+                    | PanelHit::Clock
+                    | PanelHit::Power
+                    | PanelHit::AppMenu
+                    | PanelHit::WinMenu
+                    | PanelHit::Net
+                    | PanelHit::Volume
+                    | PanelHit::Control
+            )
+    }
+
+    /// Item `h` in screen coordinates (anchors for the menu and the calendar).
+    pub fn item_screen(&self, h: PanelHit) -> Option<Rect> {
+        let r = self.item_rect(h)?;
+        let o = if self.is_top(h) { self.top } else { self.rect };
+        Some(r.translate(o.x, o.y))
     }
 
     /// What an item draws into (panel-local): its rect, `None` for the bare bar.
@@ -234,6 +386,12 @@ impl Panel {
             PanelHit::Status => Some(self.status_rect()),
             PanelHit::Clock => Some(self.clock_rect()),
             PanelHit::Power => Some(self.power_btn()),
+            PanelHit::AppMenu if self.bay => Some(self.app_rect()),
+            PanelHit::WinMenu if self.bay => Some(self.win_menu_rect()),
+            PanelHit::Net if self.bay => Some(self.top_icon(2)),
+            PanelHit::Volume if self.bay => Some(self.top_icon(1)),
+            PanelHit::Control if self.bay => Some(self.top_icon(0)),
+            PanelHit::AppMenu | PanelHit::WinMenu | PanelHit::Net | PanelHit::Volume | PanelHit::Control => None,
         }
     }
 
@@ -243,7 +401,8 @@ impl Panel {
     pub fn band(&self, h: PanelHit) -> Option<Rect> {
         let r = self.item_rect(h)?;
         let m = self.px(4);
-        Some(Rect::new(r.x - m, 0, r.w + 2 * m, self.rect.h).intersect(&Rect::new(0, 0, self.rect.w, self.rect.h)))
+        let area = if self.is_top(h) { self.top } else { self.rect };
+        Some(Rect::new(r.x - m, 0, r.w + 2 * m, area.h).intersect(&Rect::new(0, 0, area.w, area.h)))
     }
 
     /// Lays out taskbar buttons: `items` are (window id, preferred width) in taskbar order.
@@ -271,6 +430,24 @@ impl Panel {
         }
     }
 
+    /// Bay: lays out the dock's tiles: as many as the screen holds (the switcher still lists
+    /// every window); the dock grows and shrinks around them, centred.
+    pub fn layout_dock(&mut self, mut slots: Vec<DockSlot>) {
+        self.tasks.clear();
+        let max_w = self.screen.w - 2 * self.px(DOCK_MARGIN);
+        while !slots.is_empty() && self.dock_w(slots.len() as i32) > max_w {
+            slots.pop();
+        }
+        self.rect = self.dock_rect(slots.len() as i32);
+        let (t, g) = (self.px(DOCK_TILE), self.px(D_GAP));
+        let mut x = self.launcher_btn().right() + self.px(D_SEP);
+        for s in &slots {
+            self.tasks.push((s.key, Rect::new(x, self.y0(), t, t)));
+            x += t + g;
+        }
+        self.slots = slots;
+    }
+
     /// Preferred width of a taskbar button showing `title`.
     pub fn task_width(look: &Look, title: &str) -> i32 {
         let st = style(look, 13.5, look.ui.colors.text);
@@ -283,12 +460,30 @@ impl Panel {
     }
 
     pub fn hit(&self, p: Point) -> Option<PanelHit> {
+        if self.bay && self.top.contains(p) {
+            let l = Point::new(p.x - self.top.x, p.y - self.top.y);
+            let items = [
+                PanelHit::Power,
+                PanelHit::AppMenu,
+                PanelHit::WinMenu,
+                PanelHit::Clock,
+                PanelHit::Control,
+                PanelHit::Volume,
+                PanelHit::Net,
+                PanelHit::Layout,
+                PanelHit::Status,
+            ];
+            return Some(items.into_iter().find(|h| self.item_rect(*h).is_some_and(|r| r.contains(l))).unwrap_or(PanelHit::Bar));
+        }
         if !self.rect.contains(p) {
             return None;
         }
         let l = Point::new(p.x - self.rect.x, p.y - self.rect.y);
         if self.launcher_btn().contains(l) {
             return Some(PanelHit::Launcher);
+        }
+        if self.bay {
+            return Some(self.tasks.iter().find(|(_, r)| r.contains(l)).map_or(PanelHit::Bar, |(id, _)| PanelHit::Task(*id)));
         }
         if self.power_btn().contains(l) {
             return Some(PanelHit::Power);
@@ -316,11 +511,20 @@ pub(crate) struct PanelState<'a> {
     pub status: Status,
     pub clock: ClockFace,
     pub layout: Layout,
+    /// Bay: the sound volume, the network, the open popup menu.
+    pub volume: u8,
+    pub net: crate::NetStatus,
+    pub popup: Option<crate::popup::Kind>,
 }
 
 /// Re-renders the panel cache: all of it when `p.dirty` (or resized), else only `p.part`
 /// (everything is drawn clipped to it, so those pixels come out exactly as in a full render).
 pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCache, icons: &mut IconCache) {
+    if p.bay {
+        render_top(p, st, look, g, icons);
+        render_dock(p, st, look, icons);
+        return;
+    }
     let size = p.rect.size();
     let mut area = if p.dirty { Rect::new(0, 0, size.w, size.h) } else { p.part };
     if p.cache.size() != size {
@@ -424,6 +628,181 @@ pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &
     icons.draw_centered(&mut c, Icon::Power, pw, px(18), colors.text_dim);
 }
 
+/// The area of a cache to re-render: all of it when `dirty` or resized (then reallocated).
+fn redraw_area(cache: &mut Surface<'static>, size: Size, dirty: bool, part: Rect) -> Rect {
+    if cache.size() != size {
+        *cache = Surface::new(size.w, size.h);
+        return Rect::new(0, 0, size.w, size.h);
+    }
+    if dirty { Rect::new(0, 0, size.w, size.h) } else { part }
+}
+
+/// Bay: the top bar's items over its glass (drawn by the compositor).
+fn render_top(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCache, icons: &mut IconCache) {
+    let area = redraw_area(&mut p.top_cache, p.top.size(), p.dirty, p.top_part);
+    p.top_part = Rect::EMPTY;
+    if area.is_empty() {
+        return;
+    }
+    let (hover, pressed) = (p.hover, p.pressed);
+    let (pw, cr, lr, sr, ar) = (p.power_btn(), p.clock_rect(), p.layout_rect(), p.status_rect(), p.app_rect());
+    let (wr, nr, vr, ccr) = (p.win_menu_rect(), p.top_icon(2), p.top_icon(1), p.top_icon(0));
+    let colors = look.ui.colors;
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let mut c = p.top_cache.canvas();
+    c.set_clip(area);
+    c.clear(Color::TRANSPARENT);
+    let pill = |c: &mut Canvas<'_>, h: PanelHit, r: Rect, active: bool| {
+        let r = r.inset(0, px(3));
+        let bg = if pressed == Some(h) || active {
+            Some(look.btn_press)
+        } else if hover == Some(h) {
+            Some(look.btn_hover)
+        } else {
+            None
+        };
+        if let Some(bg) = bg {
+            c.fill_rounded_rect(r, pxf(5.0), bg);
+        }
+    };
+    let text = colors.text;
+    // Quick settings, where the system menu sits on such desktops.
+    pill(&mut c, PanelHit::Power, pw, st.menu_open);
+    icons.draw_centered(&mut c, Icon::Power, pw, px(15), text);
+    use crate::popup::Kind;
+    // The app menu: the focused app's name, in a heavier weight (drawn twice, a pixel apart).
+    pill(&mut c, PanelHit::AppMenu, ar, st.popup == Some(Kind::App));
+    if !p.app.is_empty() {
+        let s = style(look, 13.5, text);
+        let y = baseline(&s, ar.y, ar.h);
+        let max = (ar.w - px(20)) as f32;
+        draw_text_elided(&mut c, g, &s, Point::new(ar.x + px(10), y), &p.app, max);
+        let s2 = TextStyle { color: text.fade(110), ..s };
+        draw_text_elided(&mut c, g, &s2, Point::new(ar.x + px(10) + 1, y), &p.app, max - 1.0);
+    }
+    // The Window menu.
+    pill(&mut c, PanelHit::WinMenu, wr, st.popup == Some(Kind::Window));
+    let s = style(look, 13.5, text);
+    text_centered(&mut c, g, &s, wr, "Window");
+    // Network, sound, Control Centre.
+    let cc_open = st.popup == Some(Kind::Control);
+    pill(&mut c, PanelHit::Net, nr, false);
+    let (ni, nc) = match (st.net.present, st.net.up, st.net.wireless) {
+        (true, true, true) => (Icon::Wifi, text),
+        (true, true, false) => (Icon::Network, text),
+        (_, _, w) => (if w { Icon::Wifi } else { Icon::Network }, text.fade(90)),
+    };
+    icons.draw_centered(&mut c, ni, nr, px(15), nc);
+    pill(&mut c, PanelHit::Volume, vr, st.popup == Some(Kind::Sound));
+    icons.draw_centered(&mut c, if st.volume == 0 { Icon::VolumeMute } else { Icon::Volume }, vr, px(15), text);
+    pill(&mut c, PanelHit::Control, ccr, cc_open);
+    // The Control Centre's mark: two switches, one on and one off.
+    let (cx, cy) = (ccr.x + ccr.w / 2, ccr.y + ccr.h / 2);
+    let (w, h) = (px(15), px(6));
+    for (k, on) in [(-1, true), (1, false)] {
+        let r = Rect::new(cx - w / 2, cy + k * px(4) - h / 2, w, h);
+        c.stroke_rounded_rect(r, h as f32 / 2.0, pxf(1.2), text);
+        let kx = if on { r.right() - h } else { r.x };
+        c.fill_rounded_rect(Rect::new(kx, r.y, h, h), h as f32 / 2.0, text);
+    }
+    // Meters: CPU and memory as two small horizontal bars.
+    pill(&mut c, PanelHit::Status, sr, false);
+    let mem = (st.status.mem_used.min(st.status.mem_total).saturating_mul(100)).checked_div(st.status.mem_total).unwrap_or(0) as i32;
+    for (k, (icon, v)) in [(Icon::Cpu, st.status.cpu.min(100) as i32), (Icon::Memory, mem)].iter().enumerate() {
+        let x = sr.x + px(4) + k as i32 * px(28);
+        icons.draw_centered(&mut c, *icon, Rect::new(x, sr.y, px(13), sr.h), px(13), text);
+        let (tw, th) = (px(10), px(4));
+        let track = Rect::new(x + px(15), sr.y + (sr.h - th) / 2, tw, th);
+        c.fill_rounded_rect(track, th as f32 * 0.5, look.btn_press);
+        let w = (track.w * v / 100).clamp(if *v > 0 { px(2) } else { 0 }, track.w);
+        let col = if *v >= 90 { colors.danger } else if *v >= 70 { colors.warning } else { text };
+        c.fill_rounded_rect(Rect::new(track.x, track.y, w, track.h), th as f32 * 0.5, col);
+    }
+    // Keyboard layout.
+    pill(&mut c, PanelHit::Layout, lr, false);
+    text_centered(&mut c, g, &style(look, 12.0, text), lr, st.layout.short_name());
+    // Clock: date and time on one line.
+    pill(&mut c, PanelHit::Clock, cr, st.calendar_open);
+    let (l1, l2) = st.clock.lines();
+    let mut line: Buf<48> = Buf::new();
+    let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{}  {}", l2.as_str(), l1.as_str()));
+    let s = style(look, 13.5, text);
+    let w = measure(&s, line.as_str()) as i32;
+    draw_text(&mut c, g, &s, Point::new(cr.right() - px(8) - w, baseline(&s, cr.y, cr.h)), line.as_str());
+}
+
+/// Bay: the dock's tiles over its glass (drawn by the compositor): the launcher, a separator,
+/// one tile per window with a dot under it.
+fn render_dock(p: &mut Panel, st: &PanelState<'_>, look: &Look, icons: &mut IconCache) {
+    let area = redraw_area(&mut p.cache, p.rect.size(), p.dirty, p.part);
+    p.dirty = false;
+    p.part = Rect::EMPTY;
+    if area.is_empty() {
+        return;
+    }
+    let (hover, pressed) = (p.hover, p.pressed);
+    let lb = p.launcher_btn();
+    let tasks = p.tasks.clone();
+    let colors = look.ui.colors;
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let mut c = p.cache.canvas();
+    c.set_clip(area);
+    c.clear(Color::TRANSPARENT);
+    let _ = (colors, pxf);
+    let app_icons = &mut p.app_icons;
+    // A full-bleed icon; dimmed when minimized; lit when hovered, darker when pressed.
+    let mut tile = |c: &mut Canvas<'_>, h: PanelHit, r: Rect, t: Tile, dim: bool| {
+        let ic = app_icons.get(t, r.w, icons);
+        blit_overlay(c, ic, r.origin(), if dim { 140 } else { 255 });
+        let shape = crate::appicon::outline(r.x as f32, r.y as f32, r.w as f32);
+        if pressed == Some(h) {
+            c.fill_path(&shape, Color::rgba(0, 0, 0, 70));
+        } else if hover == Some(h) {
+            c.fill_path(&shape, Color::rgba(255, 255, 255, 50));
+        }
+    };
+    tile(&mut c, PanelHit::Launcher, lb, Tile::Launcher, false);
+    if st.launcher_open {
+        dot(&mut c, lb, look, true);
+    }
+    if !tasks.is_empty() {
+        let x = lb.right() + px(D_SEP) / 2;
+        c.fill_rect(Rect::new(x, px(14), look.line.max(1), p.rect.h - px(28)), look.border);
+    }
+    let slots = p.slots.clone();
+    for (slot, (key, r)) in slots.iter().zip(&tasks) {
+        tile(&mut c, PanelHit::Task(*key), *r, slot.tile, slot.dim);
+        if slot.running {
+            dot(&mut c, *r, look, slot.focused);
+        }
+    }
+    let _ = st.focus;
+}
+
+/// Bay: a dock tile's name, as shown above it on hover.
+pub(crate) fn render_label(look: &Look, g: &mut GlyphCache, name: &str) -> Surface<'static> {
+    let st = style(look, 13.0, look.ui.colors.text);
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let w = (measure(&st, name) as i32 + px(20)).min(px(300));
+    let h = px(26);
+    let mut s = Surface::new(w, h);
+    {
+        let mut c = s.canvas();
+        let r = Rect::new(0, 0, w, h);
+        c.fill_rounded_rect(r, pxf(7.0), look.popup_bg);
+        c.stroke_rounded_rect(r, pxf(7.0), look.line as f32, look.popup_border);
+        text_centered(&mut c, g, &st, r, name);
+    }
+    s
+}
+
+/// The running dot under a dock tile (brighter for the focused window).
+fn dot(c: &mut Canvas<'_>, tile: Rect, look: &Look, strong: bool) {
+    let r = look.pxf(2.0);
+    let col = if look.dark { Color::rgba(235, 235, 240, if strong { 255 } else { 150 }) } else { Color::rgba(30, 30, 34, if strong { 230 } else { 130 }) };
+    c.fill_circle(tile.x as f32 + tile.w as f32 / 2.0, tile.bottom() as f32 + look.pxf(4.0), r, col);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Launcher
 
@@ -449,6 +828,8 @@ pub(crate) struct Launcher {
     pub s: Scale,
     /// The footer's two lines (system name, desktop name).
     pub footer: (&'static str, &'static str),
+    /// Bay: the app icons of the grid.
+    pub app_icons: AppIcons,
 }
 
 const L_W: i32 = 572;
@@ -474,6 +855,7 @@ impl Launcher {
             dirty: true,
             s: Scale::ONE,
             footer: ("vibeOS", "Lagoon desktop"),
+            app_icons: AppIcons::new(),
         }
     }
 
@@ -621,11 +1003,16 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
         } else if hover == Some(LauncherHit::App(k)) {
             c.fill_rounded_rect(cell, pxf(14.0), look.btn_hover);
         }
-        let (bg, fg) = tint(app, look.dark);
         let bs = px(52);
         let badge = Rect::new(cell.x + (cell.w - bs) / 2, cell.y + px(10), bs, bs);
-        c.fill_rounded_rect(badge, pxf(15.0), bg);
-        icons.draw_centered(&mut c, a.icon, badge, px(26), fg);
+        if look.is_bay() {
+            let ic = l.app_icons.get(Tile::App(a.icon), bs, icons);
+            c.blit(&ic.view(), ic.bounds(), badge.origin(), BlitMode::Over);
+        } else {
+            let (bg, fg) = tint(app, look.dark);
+            c.fill_rounded_rect(badge, pxf(15.0), bg);
+            icons.draw_centered(&mut c, a.icon, badge, px(26), fg);
+        }
         let name = Rect::new(cell.x + i4, badge.bottom() + px(6), cell.w - 2 * i4, px(20));
         text_centered(&mut c, g, &style(look, 13.0, colors.text), name, &a.name);
     }
@@ -722,8 +1109,10 @@ impl Menu {
         self.s = scale;
         let s = self.size();
         let m = scale.px(4);
-        let x = (anchor.right() - s.w).clamp(m, (screen.w - s.w - m).max(m));
-        self.rect = Rect::new(x, anchor.y - scale.px(10) - s.h, s.w, s.h);
+        let x = if anchor.x < screen.w / 2 { anchor.x } else { anchor.right() - s.w };
+        let x = x.clamp(m, (screen.w - s.w - m).max(m));
+        let y = if anchor.y < screen.h / 2 { anchor.bottom() + scale.px(6) } else { anchor.y - scale.px(10) - s.h };
+        self.rect = Rect::new(x, y, s.w, s.h);
     }
 
     pub fn hit(&self, p: Point) -> Option<Option<usize>> {

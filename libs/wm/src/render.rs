@@ -2,13 +2,14 @@
 //! (wallpaper, windows with shadows, snap preview, panel, overlays, software cursor),
 //! skipping everything hidden under an opaque window.
 
-use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Surface};
+use alloc::string::String;
+use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Size, Surface};
 
 use crate::calendar::{render_calendar, Calendar};
 use crate::cursor::CursorImage;
 use crate::engine::Engine;
 use crate::look::{
-    ease_out, progress, subtract, Look, PANEL_RADIUS, SHADOW_BLUR_FOCUS, SHADOW_BLUR_IDLE, SHADOW_OFF_FOCUS, SHADOW_OFF_IDLE,
+    ease_out, progress, subtract, Look, DOCK_RADIUS, PANEL_RADIUS, SHADOW_BLUR_FOCUS, SHADOW_BLUR_IDLE, SHADOW_OFF_FOCUS, SHADOW_OFF_IDLE,
 };
 use crate::shell::{
     blit_overlay, render_launcher, render_menu, render_panel, render_switcher, Launcher, Menu, MenuState, Panel, PanelState,
@@ -32,6 +33,9 @@ struct Scene<'a> {
     wins: &'a [Window],
     wallpaper: &'a Surface<'static>,
     panel: &'a Panel,
+    frost_top: &'a Surface<'static>,
+    dock_glass: &'a Surface<'static>,
+    popup: &'a crate::popup::Popup,
     panel_hidden: bool,
     launcher: &'a Launcher,
     menu: &'a Menu,
@@ -172,7 +176,26 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
             c.fill_rounded_rect(sr, pxf(14.0), accent.fade(40));
             c.stroke_rounded_rect(sr, pxf(14.0), px(2) as f32, accent.fade(160));
         }
-    if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
+    if !s.panel_hidden && s.panel.bay {
+        let pr = s.panel.rect;
+        if pr.outset(reach).intersects(&r) {
+            // The dock: a soft shadow, its glass, a tint, a hairline, the tiles.
+            let rad = px(DOCK_RADIUS) as f32;
+            c.draw_shadow(ctx.shadows.get_for(rad, px(20), pr.size()), pr.translate(0, px(6)), look.panel_shadow);
+            c.blit(&s.dock_glass.view(), s.dock_glass.bounds(), pr.origin(), BlitMode::Over);
+            c.fill_rounded_rect(pr, rad, look.panel_bg);
+            c.stroke_rounded_rect(pr, rad, look.line as f32, look.panel_border);
+            blit_overlay(c, &s.panel.cache, pr.origin(), 255);
+        }
+        let t = s.panel.top;
+        if t.intersects(&r) {
+            // The top bar: its glass, a tint, a hairline below, the items.
+            c.blit(&s.frost_top.view(), s.frost_top.bounds(), t.origin(), BlitMode::Copy);
+            c.fill_rect(t, look.bar_bg);
+            c.fill_rect(Rect::new(t.x, t.bottom() - look.line, t.w, look.line), look.border);
+            blit_overlay(c, &s.panel.top_cache, t.origin(), 255);
+        }
+    } else if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
         let pr = s.panel.rect;
         let pr_rad = px(PANEL_RADIUS) as f32;
         c.draw_shadow(ctx.shadows.get_for(pr_rad, px(16), pr.size()), pr.translate(0, px(4)), look.panel_shadow);
@@ -193,6 +216,16 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
         let rr = Rect::new(at.x, at.y, s.launcher.rect.w, s.launcher.rect.h);
         c.draw_shadow(ctx.shadows.get(pxf(18.0), px(28)), rr.translate(0, px(8)), look.popup_shadow.fade(op));
         blit_overlay(c, &s.launcher.cache, at, op);
+    }
+    if let Some((_, lr, ls)) = &s.panel.label
+        && !s.panel_hidden
+        && lr.intersects(&r)
+    {
+        blit_overlay(c, ls, lr.origin(), 255);
+    }
+    if s.popup.open && s.popup.rect.outset(reach).intersects(&r) {
+        c.draw_shadow(ctx.shadows.get(pxf(10.0), px(24)), s.popup.rect.translate(0, px(6)), look.popup_shadow);
+        blit_overlay(c, &s.popup.cache, s.popup.rect.origin(), 255);
     }
     if s.menu.open && s.menu.rect.outset(reach).intersects(&r) {
         c.draw_shadow(ctx.shadows.get(pxf(14.0), px(24)), s.menu.rect.translate(0, px(6)), look.popup_shadow);
@@ -247,6 +280,9 @@ impl Engine {
     pub(crate) fn prepare(&mut self) {
         let look = self.look;
         let now = self.now;
+        if look.is_bay() {
+            self.prepare_bay();
+        }
         for i in 0..self.wins.len() {
             if !self.wins[i].drawn() && !self.wins[i].title_dirty {
                 continue;
@@ -276,7 +312,7 @@ impl Engine {
                 w.scaled = Some(sc);
             }
         }
-        if self.panel.dirty || !self.panel.part.is_empty() {
+        if self.panel.dirty || !self.panel.part.is_empty() || !self.panel.top_part.is_empty() {
             let st = PanelState {
                 wins: &self.wins,
                 focus: self.focus,
@@ -286,6 +322,9 @@ impl Engine {
                 status: self.status,
                 clock: self.clock_face,
                 layout: self.kbd.layout(),
+                volume: self.volume,
+                net: self.net,
+                popup: self.popup.open.then_some(self.popup.kind),
             };
             render_panel(&mut self.panel, &st, &look, &mut self.glyphs, &mut self.icons);
         }
@@ -296,11 +335,62 @@ impl Engine {
             let st = MenuState { dark: look.dark, layout: self.kbd.layout(), reduce_motion: self.reduce_motion };
             render_menu(&mut self.menu, &st, &look, &mut self.glyphs, &mut self.icons);
         }
+        if self.popup.open && self.popup.dirty {
+            crate::popup::render_popup(&mut self.popup, &look, &mut self.glyphs, &mut self.icons);
+        }
         if self.calendar.open && self.calendar.dirty {
             render_calendar(&mut self.calendar, &look, &mut self.glyphs, &mut self.icons);
         }
         if self.switcher.open && (self.switcher.dirty || self.switcher.thumbs_dirty || !self.switcher.part.is_empty()) {
             render_switcher(&mut self.switcher, &self.wins, &look, &mut self.glyphs, &mut self.icons);
+        }
+    }
+
+    /// Bay: the focused app's name in the top bar, and the glass under the bar and the dock
+    /// (remade when the wallpaper, the screen or the dock changed).
+    fn prepare_bay(&mut self) {
+        // The app menu's title: the focused app's name (the system's with nothing focused).
+        let app = self.focused_item().map_or_else(|| String::from(self.launcher.footer.0), |i| i.name);
+        if app != self.panel.app {
+            let st = crate::shell::style(&self.look, 13.5, Color::TRANSPARENT);
+            let before = self.panel.app_rect().union(&self.panel.win_menu_rect());
+            self.panel.app_w = vibe_gfx::measure(&st, &app) as i32 + 1;
+            self.panel.app = app;
+            let b = before.union(&self.panel.app_rect()).union(&self.panel.win_menu_rect());
+            self.panel.top_part = if self.panel.top_part.is_empty() { b } else { self.panel.top_part.union(&b) };
+            self.damage.add(b.translate(self.panel.top.x, self.panel.top.y));
+        }
+        // The hovered dock tile's name above it.
+        let want = match self.panel.hover {
+            Some(crate::shell::PanelHit::Task(k)) if !self.popup.open => self.panel.slots.iter().find(|s| s.key == k).map(|s| (k, s.label.clone())),
+            _ => None,
+        };
+        if want.as_ref().map(|w| w.0) != self.panel.label.as_ref().map(|l| l.0) {
+            if let Some((_, r, _)) = self.panel.label.take() {
+                self.damage.add(r);
+            }
+            if let Some((k, name)) = want
+                && let Some(t) = self.panel.task_rect(k)
+            {
+                let surf = crate::shell::render_label(&self.look, &mut self.glyphs, &name);
+                let r = Rect::new(t.x + t.w / 2 - surf.width() / 2, t.y - self.look.px(14) - surf.height(), surf.width(), surf.height());
+                let r = Rect::new(r.x.clamp(0, (self.screen.w - r.w).max(0)), r.y, r.w, r.h);
+                self.damage.add(r);
+                self.panel.label = Some((k, r, surf));
+            }
+        }
+        let (w, h) = (self.screen.w, self.screen.h);
+        let (top, bottom) = (self.look.top_reserve(), self.look.panel_reserve());
+        if self.frost_dirty || self.frost_top.size() != Size::new(w, top) || self.frost_bottom.size() != Size::new(w, bottom) {
+            self.frost_top = crate::frost::strip(&self.wallpaper, 0, top);
+            self.frost_bottom = crate::frost::strip(&self.wallpaper, h - bottom, bottom);
+            self.frost_dirty = false;
+            self.dock_glass_rect = Rect::EMPTY;
+        }
+        if self.dock_glass_rect != self.panel.rect {
+            let rad = self.look.px(DOCK_RADIUS) as f32;
+            self.dock_glass = crate::frost::rounded(&self.frost_bottom, h - bottom, self.panel.rect, rad);
+            self.dock_glass_rect = self.panel.rect;
         }
     }
 
@@ -314,6 +404,9 @@ impl Engine {
             wins: &self.wins,
             wallpaper: &self.wallpaper,
             panel: &self.panel,
+            frost_top: &self.frost_top,
+            dock_glass: &self.dock_glass,
+            popup: &self.popup,
             panel_hidden,
             launcher: &self.launcher,
             menu: &self.menu,

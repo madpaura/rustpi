@@ -671,3 +671,116 @@ fn frames_keep_their_grid_when_the_host_wakes_late() {
     }
     assert!((60..=63).contains(&frames), "{frames} frames in 1 s");
 }
+
+/// The Bay window style: the controls sit on the left (close, minimize, zoom), clicks reach
+/// them there, the right end of the title bar is plain title, the frame keeps its size, and
+/// the change is persisted and reported like any setting.
+#[test]
+fn bay_style_puts_the_controls_on_the_left() {
+    use vibe_proto::{Setting, WINDOW_BAY, WINDOW_LAGOON};
+    let mut r = Raw::new();
+    let a = r.client();
+    r.window(a, 1, 400, 300);
+    r.wait(300);
+    let before = r.info(a, 1);
+    assert!(r.eng.change_setting(Setting::WindowStyle(WINDOW_BAY)));
+    assert_eq!((r.eng.window_style(), r.eng.settings().window_style), (WINDOW_BAY, WINDOW_BAY));
+    r.drain();
+    assert!(r.actions.iter().any(|x| matches!(x, HostAction::SettingChanged { setting: Setting::WindowStyle(1) })));
+    // Unknown styles are refused; the same style again changes nothing.
+    assert!(!r.eng.change_setting(Setting::WindowStyle(2)));
+    r.actions.clear();
+    assert!(r.eng.change_setting(Setting::WindowStyle(WINDOW_BAY)));
+    r.drain();
+    assert!(r.actions.is_empty());
+    let info = r.info(a, 1);
+    assert_eq!((info.frame, info.content), (before.frame, before.content), "no window changes size");
+    let f = info.frame;
+    let cy = f.y + (info.content.y - f.y) / 2;
+    // Where Lagoon's close button was (the right end): only title, nothing happens.
+    r.click(f.right() - 20, cy);
+    r.wait(50);
+    assert!(!r.take(a).contains(&Event::CloseRequested { window: 1 }));
+    // Zoom is the third control from the left: 20 + 2 x 20 px; it also restores.
+    r.click(f.x + 60, cy);
+    r.wait(400);
+    assert_eq!(r.info(a, 1).mode, Mode::Maximized);
+    let i = r.info(a, 1);
+    r.click(i.frame.x + 60, i.frame.y + (i.content.y - i.frame.y) / 2);
+    r.wait(400);
+    assert_eq!(r.info(a, 1).mode, Mode::Normal);
+    // Minimize is the second.
+    let i = r.info(a, 1);
+    r.click(i.frame.x + 40, i.frame.y + (i.content.y - i.frame.y) / 2);
+    r.wait(400);
+    assert!(r.info(a, 1).minimized);
+    r.eng.change_setting(Setting::WindowStyle(WINDOW_LAGOON));
+    assert_eq!(r.eng.window_style(), WINDOW_LAGOON);
+}
+
+#[test]
+fn bay_style_close_is_the_first_control() {
+    let mut r = Raw::with(Config { window_style: vibe_proto::WINDOW_BAY, ..Config::default() });
+    let a = r.client();
+    r.window(a, 1, 400, 300);
+    r.wait(300);
+    let i = r.info(a, 1);
+    r.click(i.frame.x + 20, i.frame.y + (i.content.y - i.frame.y) / 2);
+    r.wait(50);
+    assert!(r.take(a).contains(&Event::CloseRequested { window: 1 }));
+}
+
+/// Bay's shell: a top bar (quick settings at its left, the clock at its right) and a dock
+/// (the launcher, then one tile per window) that grows with the windows; maximized windows
+/// fill the space between them.
+#[test]
+fn bay_top_bar_and_dock() {
+    let mut r = Raw::with(Config { window_style: vibe_proto::WINDOW_BAY, ..Config::default() });
+    let screen = r.eng.screen_size();
+    let work = r.eng.work_area();
+    assert!(work.y > 0 && work.bottom() < screen.h, "{work:?}");
+    let dock0 = r.eng.launcher_button();
+    assert!(dock0.bottom() <= screen.h && dock0.y >= work.bottom(), "{dock0:?}");
+    let a = r.client();
+    r.window(a, 1, 400, 300);
+    let b = r.client();
+    r.window(b, 1, 400, 300);
+    r.wait(300);
+    // Two tiles to the right of the launcher, and the dock is still centred.
+    let (ta, tb) = (r.eng.taskbar_button(a, 1).unwrap(), r.eng.taskbar_button(b, 1).unwrap());
+    let l = r.eng.launcher_button();
+    assert!(l.x < dock0.x, "the dock grew both ways: {l:?} {dock0:?}");
+    assert!(ta.x > l.right() && tb.x > ta.right(), "{ta:?} {tb:?}");
+    assert!(((l.x + tb.right()) - screen.w).abs() <= 2 * 8 + 2, "centred: {l:?} {tb:?}");
+    // A tile focuses its window; again, it minimizes it.
+    r.click(ta.x + ta.w / 2, ta.y + ta.h / 2);
+    r.wait(400);
+    assert!(r.info(a, 1).focused);
+    r.click(ta.x + ta.w / 2, ta.y + ta.h / 2);
+    r.wait(400);
+    assert!(r.info(a, 1).minimized);
+    // Quick settings open below the top bar; the launcher above the dock.
+    let q = r.eng.quick_settings_button();
+    assert_eq!(q.y, 0);
+    r.click(q.x + q.w / 2, q.y + q.h / 2);
+    r.wait(50);
+    assert!(r.eng.menu_open());
+    r.tap(KEY_ESC);
+    r.click(l.x + l.w / 2, l.y + l.h / 2);
+    r.wait(400);
+    assert!(r.eng.launcher_open());
+    r.tap(KEY_ESC);
+    r.wait(400);
+    // Maximized: exactly the work area.
+    r.key(KEY_LEFTMETA, true);
+    r.tap(KEY_UP);
+    r.key(KEY_LEFTMETA, false);
+    r.wait(400);
+    let f = r.info(b, 1).frame;
+    assert_eq!((f.y, f.bottom()), (work.y, work.bottom()), "{f:?} {work:?}");
+    // Back to Lagoon: no top bar, the bottom panel's work area, the window re-fitted.
+    assert!(r.eng.change_setting(vibe_proto::Setting::WindowStyle(vibe_proto::WINDOW_LAGOON)));
+    let w2 = r.eng.work_area();
+    assert_eq!(w2.y, 0);
+    assert_eq!(r.info(b, 1).frame.y, 0);
+}

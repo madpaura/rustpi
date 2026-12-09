@@ -70,6 +70,7 @@ pub enum Msg {
     Tick(u32),
     Tile(bool, CanvasEvent),
     Motion(bool),
+    WindowStyle(usize),
     Layout(usize),
     Typed,
     Zone(usize),
@@ -252,6 +253,7 @@ impl SettingsApp {
             ui.set_text(self.ids.theme_caption, theme_caption(s.dark));
         }
         ui.set_checked(self.ids.motion, s.reduce_motion);
+        ui.set_selected(self.ids.window_style, Some((s.window_style as usize).min(1)));
         ui.set_selected(self.ids.layout, Some(if s.layout == "fr" { 1 } else { 0 }));
         ui.set_text(self.ids.layout_hint, layout_hint(&s.layout));
         ui.set_selected(self.ids.zone, Some(clock::zone_index(s.tz_minutes)));
@@ -522,6 +524,11 @@ impl App for SettingsApp {
             }
             Msg::AboutLogo(_) => {}
             Msg::Motion(on) => self.set(Setting::ReduceMotion(on)),
+            Msg::WindowStyle(i) => {
+                if i <= vibe_proto::WINDOW_BAY as usize && i as u8 != self.settings.window_style {
+                    self.set(Setting::WindowStyle(i as u8));
+                }
+            }
             Msg::Layout(i) => self.set(Setting::Layout(String::from(if i == 1 {
                 "fr"
             } else {

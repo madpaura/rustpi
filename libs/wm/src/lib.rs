@@ -141,13 +141,17 @@ extern crate alloc;
 extern crate std;
 
 pub mod apps;
+mod appicon;
 mod calendar;
 mod clients;
 mod cursor;
+mod dock;
 mod engine;
+mod frost;
 mod input;
 pub mod keymap;
 mod look;
+mod popup;
 pub mod prefs;
 mod render;
 mod shell;
@@ -276,6 +280,23 @@ pub struct Config {
     pub wallpaper: alloc::string::String,
     /// The slideshow interval in minutes (0: never).
     pub wallpaper_minutes: u16,
+    /// The window style ([`vibe_proto::Settings::window_style`]; an unknown one means Lagoon).
+    pub window_style: u8,
+    /// The Bay dock's pinned apps ([`vibe_proto::Settings::dock_pins`]).
+    pub dock_pins: alloc::string::String,
+}
+
+/// The network as the Bay top bar shows it ([`Engine::set_network`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStatus {
+    /// A network device exists.
+    pub present: bool,
+    /// The link is up and an address is configured.
+    pub up: bool,
+    /// The interface is WiFi.
+    pub wireless: bool,
+    /// The IPv4 address, when configured.
+    pub addr: Option<[u8; 4]>,
 }
 
 impl Default for Config {
@@ -303,6 +324,8 @@ impl Default for Config {
             rustpi: false,
             wallpaper: alloc::string::String::from(vibe_proto::BUILTIN_WALLPAPERS[0]),
             wallpaper_minutes: 0,
+            window_style: vibe_proto::WINDOW_LAGOON,
+            dock_pins: alloc::string::String::from(vibe_proto::DEFAULT_DOCK_PINS),
         }
     }
 }

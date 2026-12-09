@@ -335,11 +335,12 @@ fn wallpaper(p: &mut Phase<'_>, r: &mut Report, out: &Path) -> Result<(), String
         fs.write_file("/wallpapers/c broken.png", &bad).map_err(|e| format!("host write: {e}"))?;
         fs.sync().map_err(|e| format!("host sync: {e}"))?;
     }
-    // a. Through Settings: the third tile (after Lagoon and RustPi) is the red picture.
+    // a. Through Settings: the fourth tile (after Lagoon, RustPi and Ember; 132 px apart) is
+    // the red picture.
     let mut s = p.boot("")?;
     let c = open_settings(&mut s)?;
     sleep(1500);
-    click(&mut s, c.0 + 563, c.1 + 448)?;
+    click(&mut s, c.0 + 695, c.1 + 448)?;
     // Saved (400 ms after the change) and loaded, in either order.
     let from = s.position();
     let shown = s.wait_serial("compositor: wallpaper a red.png", Duration::from_secs(30));

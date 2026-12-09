@@ -103,7 +103,8 @@ impl Calendar {
         let s = Calendar::size(scale);
         let m = scale.px(4);
         let x = (anchor.right() - s.w).clamp(m, (screen.w - s.w - m).max(m));
-        self.rect = Rect::new(x, anchor.y - scale.px(10) - s.h, s.w, s.h);
+        let y = if anchor.y < screen.h / 2 { anchor.bottom() + scale.px(6) } else { anchor.y - scale.px(10) - s.h };
+        self.rect = Rect::new(x, y, s.w, s.h);
     }
 
     /// The month containing today (January 1970 without a clock: never shown, the popup

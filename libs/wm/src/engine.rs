@@ -96,6 +96,14 @@ pub struct Engine {
     pub(crate) wallpaper: Surface<'static>,
     /// Which wallpaper, the picture being loaded, the fade, the slideshow.
     pub(crate) wall: crate::wallpaper::Wall,
+    /// Bay: the frosted wallpaper under the top bar and under the dock's strip, the dock's
+    /// rounded glass (for the dock rectangle it was cut for), and whether the wallpaper
+    /// changed since they were made.
+    pub(crate) frost_top: Surface<'static>,
+    pub(crate) frost_bottom: Surface<'static>,
+    pub(crate) dock_glass: Surface<'static>,
+    pub(crate) dock_glass_rect: Rect,
+    pub(crate) frost_dirty: bool,
     /// Coverage of a bottom-left content corner (`corner_r²`).
     pub(crate) corner: Vec<u8>,
     pub(crate) corner_r: i32,
@@ -140,6 +148,12 @@ pub struct Engine {
     pub(crate) panel: Panel,
     pub(crate) launcher: Launcher,
     pub(crate) menu: Menu,
+    /// Bay: the open popup menu (app, Window, dock, Control Centre).
+    pub(crate) popup: crate::popup::Popup,
+    /// Bay: the dock's pinned apps, launcher names separated by commas.
+    pub(crate) dock_pins: String,
+    /// Bay: the network as the top bar shows it.
+    pub(crate) net: crate::NetStatus,
     pub(crate) calendar: Calendar,
     pub(crate) switcher: Switcher,
     pub(crate) clipboard: String,
@@ -221,7 +235,7 @@ impl Engine {
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
         let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
         let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
-        let look = Look::new(fonts, cfg.dark, scale);
+        let look = Look::new(fonts, cfg.dark, cfg.window_style, scale);
         let corner_r = look.radius - look.line;
         let mut kbd = Keyboard::new(cfg.layout);
         kbd.repeat_delay = cfg.repeat_delay_ms;
@@ -244,6 +258,11 @@ impl Engine {
             shadows: ShadowCache::new(6),
             wallpaper: Surface::new(0, 0),
             wall: crate::wallpaper::Wall::new(&cfg.wallpaper, cfg.wallpaper_minutes, cfg.rustpi),
+            frost_top: Surface::new(0, 0),
+            frost_bottom: Surface::new(0, 0),
+            dock_glass: Surface::new(0, 0),
+            dock_glass_rect: Rect::EMPTY,
+            frost_dirty: true,
             corner: corner_mask(corner_r),
             corner_r,
             cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
@@ -274,7 +293,7 @@ impl Engine {
             status: Status::default(),
             wall_offset: None,
             clock_face: ClockFace::Uptime(0),
-            panel: Panel::new(screen, scale),
+            panel: Panel::new(screen, scale, look.is_bay()),
             launcher: Launcher {
                 footer: if cfg.rustpi {
                     ("RustPi", "Raspberry Pi desktop")
@@ -284,6 +303,9 @@ impl Engine {
                 ..Launcher::new()
             },
             menu: Menu::new(),
+            popup: crate::popup::Popup::new(),
+            dock_pins: cfg.dock_pins.clone(),
+            net: crate::NetStatus::default(),
             calendar: Calendar::new(),
             switcher: Switcher::new(),
             clipboard: String::new(),
@@ -295,7 +317,10 @@ impl Engine {
             actions: VecDeque::new(),
             stats: Stats::default(),
         };
-        e.launcher.place(e.panel.rect, scale);
+        if e.look.is_bay() {
+            e.rebuild_dock();
+        }
+        e.place_launcher();
         let apps = core::mem::take(&mut e.apps);
         e.launcher.filter(&apps);
         e.apps = apps;
@@ -312,9 +337,26 @@ impl Engine {
         self.screen
     }
 
-    /// The area windows maximize into (the screen minus the panel).
+    /// The area windows maximize into (the screen minus the panel; Bay: minus the top bar and
+    /// the dock).
     pub fn work_area(&self) -> Rect {
-        Rect::new(0, 0, self.screen.w, self.screen.h - self.look.panel_reserve())
+        let top = self.look.top_reserve();
+        Rect::new(0, top, self.screen.w, self.screen.h - top - self.look.panel_reserve())
+    }
+
+    /// Places the launcher above the panel: at its left end (Lagoon) or centred over the dock
+    /// (Bay), inside the screen.
+    pub(crate) fn place_launcher(&mut self) {
+        let s = self.look.s;
+        if !self.look.is_bay() {
+            self.launcher.place(self.panel.rect, s);
+            return;
+        }
+        let lw = self.launcher.size().w;
+        let p = self.panel.rect;
+        let m = s.px(8);
+        let x = (p.x + (p.w - lw) / 2).clamp(m, (self.screen.w - lw - m).max(m));
+        self.launcher.place(Rect::new(x, p.y, p.w, p.h), s);
     }
 
     /// The UI scale.
@@ -332,7 +374,7 @@ impl Engine {
         if scale == old {
             return;
         }
-        self.look = Look::new(self.fonts, self.look.dark, scale);
+        self.look = Look::new(self.fonts, self.look.dark, self.look.style, scale);
         self.corner_r = self.look.radius - self.look.line;
         self.corner = corner_mask(self.corner_r);
         self.glyphs = GlyphCache::new(glyph_budget(scale));
@@ -340,8 +382,8 @@ impl Engine {
         self.shadows = ShadowCache::new(6);
         self.cursors = CursorSet::new(cursor_px(self.cursor_base, scale));
         self.cursor_changed = true;
-        self.panel.place(self.screen, scale);
-        self.launcher.place(self.panel.rect, scale);
+        self.panel.place(self.screen, scale, self.look.is_bay());
+        self.place_launcher();
         self.launcher.dirty = true;
         self.menu.open = false;
         self.menu.dirty = true;
@@ -432,10 +474,11 @@ impl Engine {
             // The new screen is too small for the scale: lower it first (it re-lays out).
             self.set_scale(s);
         }
-        self.panel.place(size, self.look.s);
-        self.launcher.place(self.panel.rect, self.look.s);
+        self.panel.place(size, self.look.s, self.look.is_bay());
+        self.place_launcher();
         self.launcher.dirty = true;
         self.menu.open = false;
+        self.popup.open = false;
         self.calendar.open = false;
         self.switcher.open = false;
         for i in 0..self.wins.len() {
@@ -468,7 +511,7 @@ impl Engine {
         if dark == self.look.dark {
             return;
         }
-        self.look = Look::new(self.fonts, dark, self.look.s);
+        self.look = Look::new(self.fonts, dark, self.look.style, self.look.s);
         self.wallpaper_theme_changed();
         for w in &mut self.wins {
             w.title_dirty = true;
@@ -484,6 +527,53 @@ impl Engine {
             self.send(c, Event::ThemeChanged { dark });
         }
         self.damage_all();
+        self.broadcast_settings();
+    }
+
+    /// The window style ([`vibe_proto::WINDOW_LAGOON`] or [`vibe_proto::WINDOW_BAY`]).
+    pub fn window_style(&self) -> u8 {
+        self.look.style
+    }
+
+    /// Switches the window style: frames and controls, and the shell (Lagoon's bottom panel,
+    /// Bay's top bar and dock). Title bar height and borders are the same in every style, but
+    /// the work area is not: maximized and tiled windows are re-fitted, the others kept inside.
+    pub fn set_window_style(&mut self, style: u8) {
+        if style == self.look.style || style > vibe_proto::WINDOW_BAY {
+            return;
+        }
+        self.look = Look::new(self.fonts, self.look.dark, style, self.look.s);
+        self.corner_r = self.look.radius - self.look.line;
+        self.corner = corner_mask(self.corner_r);
+        self.frost_dirty = true;
+        self.panel.place(self.screen, self.look.s, self.look.is_bay());
+        self.panel.label = None;
+        self.popup.open = false;
+        self.menu.open = false;
+        self.calendar.open = false;
+        for i in 0..self.wins.len() {
+            let mode = self.wins[i].mode;
+            let id = self.wins[i].id;
+            if mode != crate::Mode::Normal {
+                let f = self.mode_frame(id, mode);
+                self.wins[i].frame = f;
+                self.wins[i].geo = None;
+            } else {
+                let f = self.fit_frame(i);
+                self.wins[i].frame = f;
+            }
+            self.wins[i].title_dirty = true;
+            self.wins[i].snap_dirty = true;
+            self.configure(i, false);
+        }
+        self.relayout_panel();
+        self.place_launcher();
+        self.launcher.dirty = true;
+        self.menu.dirty = true;
+        self.calendar.dirty = true;
+        self.switcher.dirty = true;
+        self.damage_all();
+        self.refresh_pointer();
         self.broadcast_settings();
     }
 
@@ -577,6 +667,8 @@ impl Engine {
             volume: self.volume,
             wallpaper: self.wall.name.clone(),
             wallpaper_minutes: self.wall.minutes,
+            window_style: self.look.style,
+            dock_pins: self.dock_pins.clone(),
         }
     }
 
@@ -655,6 +747,26 @@ impl Engine {
                 }
                 self.set_wallpaper_minutes(*m)
             }
+            Setting::DockPins(v) => {
+                if !vibe_proto::dock_pins_ok(v) {
+                    return false;
+                }
+                let c = *v != self.dock_pins;
+                if c {
+                    self.dock_pins = v.clone();
+                    self.dirty_panel();
+                    self.broadcast_settings();
+                }
+                c
+            }
+            Setting::WindowStyle(v) => {
+                if *v > vibe_proto::WINDOW_BAY {
+                    return false;
+                }
+                let c = *v != self.look.style;
+                self.set_window_style(*v);
+                c
+            }
             Setting::Resolution { w, h } => {
                 let r = vibe_proto::Resolution::new(*w, *h);
                 if !vibe_proto::display_resolution_allowed(r, res_of(self.screen), res_of(self.boot_screen), &self.modes) {
@@ -712,6 +824,22 @@ impl Engine {
         self.launcher.filter(&self.apps);
         if self.launcher.open {
             self.damage.add(self.launcher.rect);
+        }
+        if self.look.is_bay() {
+            // Pins name apps: the dock follows the new list.
+            self.dirty_panel();
+        }
+    }
+
+    /// The network changed (Bay shows it in the top bar and the Control Centre).
+    pub fn set_network(&mut self, n: crate::NetStatus) {
+        if n == self.net {
+            return;
+        }
+        self.net = n;
+        self.dirty_panel_item(crate::shell::PanelHit::Net);
+        if self.popup.open && self.popup.kind == crate::popup::Kind::Control {
+            self.refresh_popup();
         }
     }
 
@@ -819,6 +947,7 @@ impl Engine {
         if hidden != self.panel_was_hidden {
             self.panel_was_hidden = hidden;
             self.damage.add(self.panel.rect.outset(self.overlay_reach()));
+            self.damage.add(self.panel.top);
         }
         self.prepare();
         let mut damage = core::mem::take(&mut self.damage);
@@ -1021,9 +1150,77 @@ impl Engine {
         !self.panel_hidden()
     }
 
+    /// Screen rect of the launcher button (the panel's left end; Bay: the dock's first tile).
+    pub fn launcher_button(&self) -> Rect {
+        self.panel.item_screen(crate::shell::PanelHit::Launcher).unwrap_or(Rect::EMPTY)
+    }
+
+    /// Screen rect of the quick settings button (the panel's right end; Bay: the top bar's
+    /// left end).
+    pub fn quick_settings_button(&self) -> Rect {
+        self.panel.item_screen(crate::shell::PanelHit::Power).unwrap_or(Rect::EMPTY)
+    }
+
+    /// Screen rect of a Bay top-bar button (empty in Lagoon, or for an unknown name):
+    /// `"apps"` (the app menu), `"window"`, `"control"` (the Control Centre), `"sound"`, `"quick"`.
+    pub fn top_bar_button(&self, name: &str) -> Rect {
+        use crate::shell::PanelHit;
+        let h = match name {
+            "apps" => PanelHit::AppMenu,
+            "window" => PanelHit::WinMenu,
+            "control" => PanelHit::Control,
+            "sound" => PanelHit::Volume,
+            "quick" => PanelHit::Power,
+            _ => return Rect::EMPTY,
+        };
+        if !self.panel.is_top(h) {
+            return Rect::EMPTY;
+        }
+        self.panel.item_screen(h).unwrap_or(Rect::EMPTY)
+    }
+
+    /// Bay: the dock's tiles after the launcher: name, screen rect, has windows.
+    pub fn dock_tiles(&self) -> Vec<(String, Rect, bool)> {
+        let p = &self.panel;
+        p.slots
+            .iter()
+            .zip(&p.tasks)
+            .map(|(s, (_, r))| (s.label.clone(), r.translate(p.rect.x, p.rect.y), s.running))
+            .collect()
+    }
+
+    /// Bay: the open popup menu's rows (label, screen rect; separators left out), if one is
+    /// open.
+    pub fn popup_rows(&self) -> Option<Vec<(String, Rect)>> {
+        use crate::popup::Row;
+        if !self.popup.open {
+            return None;
+        }
+        let o = self.popup.rect;
+        Some(
+            self.popup
+                .rows
+                .iter()
+                .zip(self.popup.row_rects())
+                .filter_map(|(row, r)| {
+                    let label = match row {
+                        Row::Item { label, .. } => label.clone(),
+                        Row::Heading(t) => t.clone(),
+                        Row::Slider { .. } => String::from("slider"),
+                        Row::Sep => return None,
+                    };
+                    Some((label, r.translate(o.x, o.y)))
+                })
+                .collect(),
+        )
+    }
+
     /// Screen rect of a window's taskbar button, if it has one.
     pub fn taskbar_button(&self, client: ClientId, id: u32) -> Option<Rect> {
         let i = self.idx_of(client, id)?;
+        if self.look.is_bay() {
+            return self.panel.task_rect(self.dock_key(&self.wins[i]));
+        }
         self.panel.task_rect(self.wins[i].id)
     }
 

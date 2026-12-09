@@ -16,6 +16,8 @@
 //! | `volume` | percent, `0`..`100` (an optional `%`) | `100` |
 //! | `wallpaper` | a built-in id (`lagoon`, `rustpi`) or a picture `/data/wallpapers/NAME.png` | `lagoon` (a board's `wallpaper=` boot option) |
 //! | `wallpaper_minutes` | slideshow interval in minutes, `0` (never) .. `1440` | `0` |
+//! | `window_style` | `lagoon`, `bay` | `lagoon` |
+//! | `dock` | the Bay dock's apps, launcher names separated by commas | `Files,Terminal,Editor,Calculator,System Monitor,Settings` |
 //!
 //! Parsing is total and tolerant: garbage (binary bytes, lines without `=`, bad values, a file
 //! larger than [`MAX_FILE`]) is skipped with a warning and the setting keeps its default, so
@@ -64,6 +66,10 @@ pub const KEY_VOLUME: &str = "volume";
 pub const KEY_WALLPAPER: &str = "wallpaper";
 /// Key of the slideshow interval.
 pub const KEY_WALLPAPER_MINUTES: &str = "wallpaper_minutes";
+/// Key of the window style.
+pub const KEY_WINDOW_STYLE: &str = "window_style";
+/// Key of the Bay dock's pinned apps.
+pub const KEY_DOCK: &str = "dock";
 
 /// The file's names for the sound outputs, by [`Settings::sound_output`] value.
 pub const SOUND_OUTPUT_NAMES: [&str; 3] = ["auto", "headphones", "hdmi"];
@@ -304,6 +310,11 @@ pub fn entry(s: &Setting) -> (&'static str, String) {
         Setting::Volume(v) => (KEY_VOLUME, format!("{}", v)),
         Setting::Wallpaper(v) => (KEY_WALLPAPER, v.clone()),
         Setting::WallpaperMinutes(v) => (KEY_WALLPAPER_MINUTES, format!("{}", v)),
+        Setting::WindowStyle(v) => (
+            KEY_WINDOW_STYLE,
+            String::from(vibe_proto::WINDOW_STYLES.get(*v as usize).copied().unwrap_or("lagoon")),
+        ),
+        Setting::DockPins(v) => (KEY_DOCK, v.clone()),
     }
 }
 
@@ -385,6 +396,20 @@ pub fn apply_file(p: &Prefs, s: &mut Settings, warnings: &mut Vec<String>) {
         match parse_int(v.trim()) {
             Some(n) if (0..=vibe_proto::MAX_WALLPAPER_MINUTES as i32).contains(&n) => s.wallpaper_minutes = n as u16,
             _ => bad(KEY_WALLPAPER_MINUTES, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_WINDOW_STYLE) {
+        let low = v.trim().to_ascii_lowercase();
+        match vibe_proto::WINDOW_STYLES.iter().position(|n| *n == low) {
+            Some(k) => s.window_style = k as u8,
+            None => bad(KEY_WINDOW_STYLE, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_DOCK) {
+        if vibe_proto::dock_pins_ok(v) {
+            s.dock_pins = v.trim().to_string();
+        } else {
+            bad(KEY_DOCK, v);
         }
     }
 }
@@ -820,6 +845,18 @@ mod tests {
         assert!(p.to_text().contains("wallpaper = /data/wallpapers/a b.png\nwallpaper_minutes = 60\n"));
         let r = resolve(Some(p.to_text().as_bytes()), &Overrides::default());
         assert_eq!((r.settings.wallpaper.as_str(), r.settings.wallpaper_minutes), ("/data/wallpapers/a b.png", 60));
+        // The window style: by name, a bad one keeps the default.
+        let r = resolve(Some(b"window_style = Bay\n"), &Overrides::default());
+        assert_eq!(r.settings.window_style, vibe_proto::WINDOW_BAY);
+        let r = resolve(Some(b"window_style = aqua\n"), &Overrides::default());
+        assert_eq!(r.settings.window_style, vibe_proto::WINDOW_LAGOON);
+        store(&mut p, &Setting::WindowStyle(vibe_proto::WINDOW_BAY));
+        assert!(p.to_text().contains("window_style = bay\n"));
+        // The dock: names as written; empty pins nothing.
+        let r = resolve(Some(b"dock = Files, Video\n"), &Overrides::default());
+        assert_eq!(r.settings.dock_pins, "Files, Video");
+        assert_eq!(resolve(Some(b"dock =\n"), &Overrides::default()).settings.dock_pins, "");
+        assert_eq!(resolve(None, &Overrides::default()).settings.dock_pins, vibe_proto::DEFAULT_DOCK_PINS);
     }
 
 }

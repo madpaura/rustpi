@@ -107,6 +107,8 @@ fn events() -> Vec<Event> {
                 volume: 0,
                 wallpaper: String::from("/data/wallpapers/beach.png"),
                 wallpaper_minutes: 15,
+                window_style: WINDOW_BAY,
+                dock_pins: String::from("Files,Terminal"),
             },
         },
     ]
@@ -293,7 +295,7 @@ fn settings_messages() {
     Request::GetSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [16]);
     // Unknown setting tag, bad bool, over-long layout name.
-    assert_eq!(Request::decode(&[17, 11, 0], &[]), Err(DecodeError::BadValue));
+    assert_eq!(Request::decode(&[17, 13, 0], &[]), Err(DecodeError::BadValue));
     assert_eq!(Request::decode(&[17, 0, 2], &[]), Err(DecodeError::BadValue));
     let long = Request::SetSetting { setting: Setting::Layout("x".repeat(MAX_LAYOUT_NAME + 1)) };
     assert_eq!(long.encode(&mut b, &mut h), Err(EncodeError::TooLong));
@@ -317,6 +319,8 @@ fn settings_messages() {
         Setting::Volume(70),
         Setting::Wallpaper(String::from("rustpi")),
         Setting::WallpaperMinutes(5),
+        Setting::WindowStyle(WINDOW_BAY),
+        Setting::DockPins(String::from("Files")),
     ] {
         s.apply(&c);
     }
@@ -337,6 +341,8 @@ fn settings_messages() {
             volume: 70,
             wallpaper: String::from("rustpi"),
             wallpaper_minutes: 5,
+            window_style: WINDOW_BAY,
+            dock_pins: String::from("Files"),
         }
     );
     // Settings events are not about a window.
@@ -383,8 +389,9 @@ fn display_settings() {
     assert_eq!(b, [17, 8, 40]);
     let snd = Settings { sound_output: SOUND_HDMI, volume: 55, ..s.clone() };
     Event::FullSettings { settings: snd.clone() }.encode(&mut b, &mut h).unwrap();
-    // Then the wallpaper: its name (u16 length + bytes) and the interval (u16).
-    let tail = 2 + snd.wallpaper.len() + 2;
+    // Then the wallpaper: its name (u16 length + bytes) and the interval (u16); then the
+    // window style (u8).
+    let tail = 2 + snd.wallpaper.len() + 2 + 1 + 2 + snd.dock_pins.len();
     assert_eq!(b[b.len() - tail - 2..b.len() - tail], [2, 55]);
     assert_eq!(b[b.len() - tail..b.len() - tail + 2], (snd.wallpaper.len() as u16).to_le_bytes());
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: snd }));
@@ -394,6 +401,14 @@ fn display_settings() {
     let wp = Settings { wallpaper: String::from("/data/wallpapers/x.png"), wallpaper_minutes: 60, ..s.clone() };
     Event::FullSettings { settings: wp.clone() }.encode(&mut b, &mut h).unwrap();
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: wp }));
+    // Window style: tag 11, the last byte of FullSettings.
+    Request::SetSetting { setting: Setting::WindowStyle(WINDOW_BAY) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 11, 1]);
+    let ws = Settings { window_style: WINDOW_BAY, ..s.clone() };
+    Event::FullSettings { settings: ws.clone() }.encode(&mut b, &mut h).unwrap();
+    let pins = 2 + ws.dock_pins.len();
+    assert_eq!(b[b.len() - pins - 1], WINDOW_BAY);
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: ws }));
     let long = Setting::Wallpaper("x".repeat(MAX_WALLPAPER_NAME + 1));
     assert_eq!(Request::SetSetting { setting: long }.encode(&mut b, &mut h), Err(EncodeError::TooLong));
     // Too many modes: refused both ways.

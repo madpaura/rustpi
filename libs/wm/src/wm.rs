@@ -74,8 +74,12 @@ impl Engine {
     }
 
     pub(crate) fn dirty_panel(&mut self) {
+        if self.look.is_bay() {
+            self.rebuild_dock();
+        }
         self.panel.dirty = true;
         self.damage.add(self.panel.rect);
+        self.damage.add(self.panel.top);
     }
 
     /// Only switcher tile `k` changed: repaint (and damage) that tile.
@@ -95,6 +99,13 @@ impl Engine {
 
     /// Only panel item `h` changed: repaint (and damage) its band, not the whole panel.
     pub(crate) fn dirty_panel_item(&mut self, h: crate::shell::PanelHit) {
+        if self.panel.is_top(h) {
+            if let Some(b) = self.panel.band(h) {
+                self.panel.top_part = if self.panel.top_part.is_empty() { b } else { self.panel.top_part.union(&b) };
+                self.damage.add(b.translate(self.panel.top.x, self.panel.top.y));
+            }
+            return;
+        }
         if let Some(b) = self.panel.band(h) {
             self.panel.part = if self.panel.part.is_empty() { b } else { self.panel.part.union(&b) };
             self.damage.add(b.translate(self.panel.rect.x, self.panel.rect.y));
@@ -103,12 +114,23 @@ impl Engine {
 
     /// Recomputes taskbar buttons (after windows appear, vanish or change order).
     pub(crate) fn relayout_panel(&mut self) {
+        if self.look.is_bay() {
+            self.dirty_panel();
+            return;
+        }
         let look = self.look;
         let mut ids: Vec<(u32, u32, i32)> =
             self.wins.iter().filter(|w| w.in_taskbar()).map(|w| (w.seq, w.id, crate::shell::Panel::task_width(&look, &w.title))).collect();
         ids.sort_unstable();
         let items: Vec<(u32, i32)> = ids.into_iter().map(|(_, id, w)| (id, w)).collect();
+        let old = self.panel.rect;
         self.panel.layout_tasks(&items);
+        if self.panel.rect != old {
+            // The dock grew or shrank: both outlines and their shadows.
+            let reach = self.overlay_reach();
+            self.damage.add(old.outset(reach));
+            self.damage.add(self.panel.rect.outset(reach));
+        }
         self.dirty_panel();
     }
 
@@ -363,7 +385,8 @@ impl Engine {
 
     fn minimize_target(&self, id: u32) -> Rect {
         let px = |v: i32| self.look.px(v);
-        let r = self.panel.task_rect(id).unwrap_or_else(|| {
+        let key = if self.look.is_bay() { self.idx(id).map_or(id, |i| self.dock_key(&self.wins[i])) } else { id };
+        let r = self.panel.task_rect(key).unwrap_or_else(|| {
             let p = self.panel.rect;
             Rect::new(p.x + p.w / 2 - px(40), p.y, px(80), p.h)
         });
@@ -600,7 +623,7 @@ impl Engine {
         self.launcher.query.clear();
         self.launcher.sel = 0;
         self.launcher.hover = None;
-        self.launcher.place(self.panel.rect, self.look.s);
+        self.place_launcher();
         self.launcher.filter(&self.apps);
         let dur = self.anim_dur(L_ANIM_MS);
         self.launcher.anim = if dur > 0 { Some((self.now, true)) } else { None };
@@ -644,7 +667,7 @@ impl Engine {
     pub(crate) fn open_calendar(&mut self) {
         self.close_menu();
         self.close_launcher();
-        let anchor = self.panel.clock_rect().translate(self.panel.rect.x, self.panel.rect.y);
+        let anchor = self.panel.item_screen(crate::shell::PanelHit::Clock).unwrap_or(self.panel.rect);
         self.calendar.open = true;
         self.calendar.hover = None;
         self.calendar.scroll = 0;

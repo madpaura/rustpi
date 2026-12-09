@@ -2,7 +2,7 @@
 
 use alloc::string::String;
 
-use vibe_gfx::{draw_text_elided, Color, GlyphCache, Point, Radii, Rect, Size, Surface, TextStyle};
+use vibe_gfx::{draw_text_elided, measure, Canvas, Color, GlyphCache, Path, Point, PointF, Radii, Rect, Size, Surface, TextStyle};
 use vibe_proto::{CursorShape, Edges, WindowKind, WindowStates};
 use vibe_ui::{Icon, IconCache};
 
@@ -158,6 +158,12 @@ pub(crate) const BTN_W: i32 = 34;
 pub(crate) const BTN_H: i32 = 28;
 const BTN_GAP: i32 = 2;
 const BTN_MARGIN: i32 = 6;
+/// Bay style: round controls of this diameter, this far apart (centre to centre), the first
+/// centre this far from the frame's left edge; each answers clicks in a square of the pitch,
+/// so the row has no gaps (hovering anywhere over it shows every glyph).
+const BAY_DOT: f32 = 12.0;
+const BAY_PITCH: i32 = 20;
+const BAY_FIRST: i32 = 20;
 
 impl Window {
     pub fn decor(&self, look: &Look) -> Decor {
@@ -237,6 +243,17 @@ impl Window {
         if self.kind == WindowKind::Normal {
             list[n] = Ctl::Minimize;
             n += 1;
+        }
+        if look.is_bay() {
+            // Close, minimize, zoom from the left.
+            let p = look.px(BAY_PITCH);
+            let y = (d.title - p) / 2;
+            let x0 = look.px(BAY_FIRST) - p / 2;
+            let order = [Ctl::Close, Ctl::Minimize, Ctl::Maximize];
+            for (k, c) in order.iter().filter(|c| list[..n].contains(c)).enumerate() {
+                out[k] = (*c, Rect::new(x0 + k as i32 * p, y, p, p));
+            }
+            return (out, n);
         }
         let (bw, bh) = (look.px(BTN_W), look.px(BTN_H));
         let y = (d.title - bh) / 2;
@@ -353,6 +370,10 @@ impl Window {
             c.stroke_rounded_rect(Rect::new(0, 0, size.w, size.h + 2 * d.radius + 2 * l), Radii::all(r), l as f32, look.border);
         }
         c.fill_rect(Rect::new(d.border, size.h - l, size.w - 2 * d.border, l), look.title_sep);
+        if look.is_bay() {
+            bay_title(&mut c, look, focused, &btns[..n], (hover, pressed), maximized, title, glyphs);
+            return;
+        }
         let colors = &look.ui.colors;
         // App badge: the app icon on a soft accent tile.
         let bs = px(24);
@@ -404,6 +425,79 @@ impl Window {
             }
         }
     }
+}
+
+/// The Bay title bar's controls and centred title (the bar and its hairlines are drawn).
+#[allow(clippy::too_many_arguments)]
+fn bay_title(
+    c: &mut Canvas<'_>,
+    look: &Look,
+    focused: bool,
+    btns: &[(Ctl, Rect)],
+    (hover, pressed): (Option<Ctl>, Option<Ctl>),
+    maximized: bool,
+    title: &str,
+    glyphs: &mut GlyphCache,
+) {
+    let (w, h) = (c.size().w, c.size().h);
+    // Over the row, every control shows its glyph, and an unfocused window's grey controls
+    // take their colours.
+    let lit = hover.is_some() || pressed.is_some();
+    let r = look.pxf(BAY_DOT / 2.0);
+    let line = look.pxf(1.0).max(1.0);
+    for (ctl, rect) in btns {
+        let (cx, cy) = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
+        let (fill, ring, down, mark) = match ctl {
+            Ctl::Close => (0xFF5F57, 0xE0443E, 0xBF4942, Color::rgba(77, 0, 0, 210)),
+            Ctl::Minimize => (0xFEBC2E, 0xDEA123, 0xBF8E22, Color::rgba(120, 66, 0, 210)),
+            Ctl::Maximize => (0x28C840, 0x1AAB29, 0x1D9730, Color::rgba(0, 86, 0, 210)),
+        };
+        let (fill, ring) = if focused || lit {
+            (Color::hex(if pressed == Some(*ctl) { down } else { fill }), Color::hex(ring))
+        } else if look.dark {
+            (Color::hex(0x4B4B4F), Color::rgba(0, 0, 0, 70))
+        } else {
+            (Color::hex(0xD9D9DC), Color::rgba(0, 0, 0, 34))
+        };
+        c.fill_circle(cx, cy, r, fill);
+        c.stroke_circle(cx, cy, r - line / 2.0, line * 0.8, ring);
+        if !lit {
+            continue;
+        }
+        let a = r * 0.45;
+        let sw = look.pxf(1.1).max(1.0);
+        match ctl {
+            Ctl::Close => {
+                c.draw_line(PointF::new(cx - a, cy - a), PointF::new(cx + a, cy + a), sw, mark);
+                c.draw_line(PointF::new(cx - a, cy + a), PointF::new(cx + a, cy - a), sw, mark);
+            }
+            Ctl::Minimize => c.draw_line(PointF::new(cx - a * 1.2, cy), PointF::new(cx + a * 1.2, cy), sw, mark),
+            Ctl::Maximize => {
+                // Two corner triangles: outward to zoom, inward to restore.
+                let (t, e) = (r * 0.62, r * 0.16);
+                let mut p = Path::new();
+                if maximized {
+                    p.move_to(cx - e, cy - e).line_to(cx - e, cy - t).line_to(cx - t, cy - e).close();
+                    p.move_to(cx + e, cy + e).line_to(cx + e, cy + t).line_to(cx + t, cy + e).close();
+                } else {
+                    let k = t * 1.1;
+                    p.move_to(cx - t, cy - t).line_to(cx - t + k, cy - t).line_to(cx - t, cy - t + k).close();
+                    p.move_to(cx + t, cy + t).line_to(cx + t - k, cy + t).line_to(cx + t, cy + t - k).close();
+                }
+                c.fill_path(&p, mark);
+            }
+        }
+    }
+    // The title, centred on the whole bar; elided between the controls and their mirror.
+    let fg = if focused { look.title_fg } else { look.title_fg_idle };
+    let style = TextStyle::new(look.ui.fonts.ui, look.pxf(13.5), fg);
+    let lm = style.line_metrics();
+    let baseline = ((h as f32 + lm.ascent - lm.descent) / 2.0) as i32;
+    let left = btns.iter().map(|(_, r)| r.right()).max().unwrap_or(0) + look.px(10);
+    let avail = (w - 2 * left).max(0) as f32;
+    let tw = measure(&style, title);
+    let x = if tw <= avail { ((w as f32 - tw) / 2.0) as i32 } else { left };
+    draw_text_elided(c, glyphs, &style, Point::new(x, baseline), title, avail);
 }
 
 pub(crate) fn decor_for(mode: Mode, look: &Look) -> Decor {

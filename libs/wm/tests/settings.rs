@@ -144,6 +144,8 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             volume: 100,
             wallpaper: "lagoon".into(),
             wallpaper_minutes: 0,
+            window_style: vibe_proto::WINDOW_LAGOON,
+            dock_pins: vibe_proto::DEFAULT_DOCK_PINS.into(),
         }
     );
 

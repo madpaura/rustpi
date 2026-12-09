@@ -20,6 +20,7 @@ pub struct Ids {
     pub pages: Vec<WidgetId>,
     pub tiles: [WidgetId; 2],
     pub theme_caption: WidgetId,
+    pub window_style: WidgetId,
     pub motion: WidgetId,
     pub layout: WidgetId,
     pub layout_hint: WidgetId,
@@ -213,6 +214,18 @@ fn appearance(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId
                             .bind(&mut ids.motion);
                     },
                 );
+            });
+            // Last, so the cards above keep their places.
+            b.card().spacing(10).children(|b| {
+                b.heading("Window style");
+                b.caption(
+                    "Lagoon: the app's icon and its title on the left, controls on the right. \
+                     Bay: round coloured controls on the left, the title in the middle, a top bar and a dock on frosted glass.",
+                )
+                .wrap();
+                b.segmented(&["Lagoon", "Bay"], (s.window_style as usize).min(1))
+                    .on_select(Msg::WindowStyle)
+                    .bind(&mut ids.window_style);
             });
         },
     )

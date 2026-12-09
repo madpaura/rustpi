@@ -1,7 +1,8 @@
 //! Scripted desktop sessions rendered to `target/wm-demo/wm-{light,dark}-NN-*.png`: real
 //! vibe-ui apps as clients speaking encoded vibe-proto through in-memory channels.
 //!
-//! `cargo run -p vibe-wm --example demo --release`
+//! `cargo run -p vibe-wm --example demo --release` (`-- --bay`: the Bay window style, files
+//! `wm-bay-{light,dark}-NN-*.png`)
 
 #[path = "../../ui/examples/common/harness.rs"]
 mod harness;
@@ -19,20 +20,26 @@ use vibe_proto::Button;
 use vibe_wm::keymap::evdev::*;
 use vibe_wm::{Config, Icon, Size};
 
-fn script(dark: bool, check: bool) {
-    let cfg = Config { screen: Size::new(1280, 800), dark, apps: demo_apps(), ..Config::default() };
+fn script(dark: bool, check: bool, window_style: u8) {
+    let cfg = Config { screen: Size::new(1280, 800), dark, apps: demo_apps(), window_style, ..Config::default() };
     let mut s = Sim::new(cfg);
     s.eng.set_wall_clock(s.now, Some(1_796_049_120_000 + 14 * 3_600_000 + 32 * 60_000 - 1_796_049_120_000 % 86_400_000));
     s.check = check;
     s.out = if check { None } else { Some(out_dir()) };
-    s.prefix = format!("wm-{}", if dark { "dark" } else { "light" });
+    let style = if window_style == vibe_proto::WINDOW_BAY { "bay-" } else { "" };
+    s.prefix = format!("wm-{}{}", style, if dark { "dark" } else { "light" });
     s.move_to(900, 300);
     s.settle();
     s.shot("empty-desktop");
 
     // Launcher from the panel button, then type-to-filter.
     let p = s.eng.work_area();
-    s.click(30, p.bottom() + 8 + 24);
+    if window_style == vibe_proto::WINDOW_BAY {
+        let b = s.eng.launcher_button();
+        s.click(b.x + b.w / 2, b.y + b.h / 2);
+    } else {
+        s.click(30, p.bottom() + 8 + 24);
+    }
     s.settle();
     s.move_to(260, 520);
     s.shot("launcher");
@@ -114,7 +121,11 @@ fn script(dark: bool, check: bool) {
     s.activate(set);
     s.settle();
     let w = s.window(set);
-    let min_btn = (w.frame.right() - 6 - 34 * 3 - 4 + 17, w.frame.y + 19);
+    let min_btn = if window_style == vibe_proto::WINDOW_BAY {
+        (w.frame.x + 40, w.frame.y + 19)
+    } else {
+        (w.frame.right() - 6 - 34 * 3 - 4 + 17, w.frame.y + 19)
+    };
     s.move_to(min_btn.0, min_btn.1);
     s.settle();
     s.shot("minimize-hover");
@@ -140,9 +151,16 @@ fn script(dark: bool, check: bool) {
 
     // Quick settings / power menu.
     let pr = s.eng.screen_size();
-    s.click(pr.w - 8 - 6 - 19, pr.h - 8 - 24);
-    s.settle();
-    s.move_to(pr.w - 150, pr.h - 120);
+    if window_style == vibe_proto::WINDOW_BAY {
+        let b = s.eng.quick_settings_button();
+        s.click(b.x + b.w / 2, b.y + b.h / 2);
+        s.settle();
+        s.move_to(150, 120);
+    } else {
+        s.click(pr.w - 8 - 6 - 19, pr.h - 8 - 24);
+        s.settle();
+        s.move_to(pr.w - 150, pr.h - 120);
+    }
     s.shot("quick-menu");
     s.tap(KEY_ESC);
     s.settle();
@@ -158,6 +176,34 @@ fn script(dark: bool, check: bool) {
     s.shot("client-killed-closing");
     s.settle();
     s.shot("client-killed");
+    if window_style == vibe_proto::WINDOW_BAY {
+        // Bay's shell: a dock tile's name, its right-click menu, the app and Window menus,
+        // the Control Centre.
+        let centre = |r: vibe_gfx::Rect| (r.x + r.w / 2, r.y + r.h / 2);
+        s.activate(fil);
+        s.settle();
+        let tiles = s.eng.dock_tiles();
+        let (fx, fy) = centre(tiles.iter().find(|t| t.2).map_or(vibe_gfx::Rect::EMPTY, |t| t.1));
+        s.move_to(fx, fy);
+        s.settle();
+        s.shot("dock-label");
+        s.button(vibe_proto::Button::Right, true);
+        s.button(vibe_proto::Button::Right, false);
+        s.settle();
+        s.shot("dock-menu");
+        s.tap(KEY_ESC);
+        s.settle();
+        for (name, shot) in [("apps", "app-menu"), ("window", "window-menu"), ("control", "control-centre"), ("sound", "sound-menu")] {
+            let (x, y) = centre(s.eng.top_bar_button(name));
+            s.click(x, y);
+            s.settle();
+            s.move_to(x, y + 70);
+            s.settle();
+            s.shot(shot);
+            s.tap(KEY_ESC);
+            s.settle();
+        }
+    }
     let _ = (fil, set);
     if check {
         println!("{}: {} frames verified against full repaints", s.prefix, s.checks);
@@ -191,9 +237,10 @@ fn cursor_sheet() {
 
 fn main() {
     let check = std::env::args().any(|a| a == "--check");
-    if !check {
+    let style = if std::env::args().any(|a| a == "--bay") { vibe_proto::WINDOW_BAY } else { vibe_proto::WINDOW_LAGOON };
+    if !check && style == vibe_proto::WINDOW_LAGOON {
         cursor_sheet();
     }
-    script(false, check);
-    script(true, check);
+    script(false, check, style);
+    script(true, check, style);
 }

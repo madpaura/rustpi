@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod dots;
+mod ember;
 mod lagoon;
 pub mod wallpapers;
 

@@ -302,13 +302,25 @@ userspace).
   value of each measurement; a change under 3 % is noise and not coloured).
 - **Panel meters**: clicking the CPU/memory gauges starts the System Monitor as the launcher does (the
   apps-list entry for `/bin/monitor`: `single`, so an open one comes forward).
+- **Window style** (`Settings::window_style`, key `window_style` in desktop.conf, Settings -> Appearance):
+  Lagoon (default) or Bay. Bay (`Look::is_bay`; title bar height and borders are Lagoon's, the work area
+  is not: switching re-fits maximized/tiled windows) has round controls on the left and centred titles, a
+  top bar and a dock on frosted glass (`libs/wm/src/frost.rs`: the wallpaper blurred once per wallpaper,
+  never per frame; a window under the dock is covered, not seen through), vector app icons
+  (`appicon.rs`, cached per size). The dock (`dock.rs`) shows apps, not windows: the pinned ones
+  (`Settings::dock_pins`, key `dock`, launcher names) then running ones, a window under the entry its
+  client was launched as, else the entry named like the client (optionally followed by a detail); click
+  starts / brings forward / cycles / minimizes, middle click starts another, right click opens its menu.
+  Popups (`popup.rs`, one at a time): the top bar's app and Window menus, the Control Centre (switches,
+  volume, output, network from the compositor's net watch: `Engine::set_network`) and the speaker's Sound
+  menu.
 - **Video app**: a click plays/pauses (after the double-click interval), a double click or F toggles
   fullscreen (`Context::set_fullscreen`; the controls hide), Escape leaves it; while the open dialog is up
   the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty area keeps the
   buffers), since a video plane would cover a dialog drawn in the window.
 - **Wallpaper** (`Settings::wallpaper`/`wallpaper_minutes`, keys `wallpaper`/`wallpaper_minutes` in
   desktop.conf; the board's `wallpaper=` boot option is the default below the file): a built-in one
-  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi; drawn by `vibe_brand::wallpapers`) or a PNG picture
+  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember; drawn by `vibe_brand::wallpapers`) or a PNG picture
   in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`; nothing else, so a client
   cannot point the compositor at other files). Pictures are decoded by a compositor thread
   (`user/compositor/src/wallload.rs`, waited on in the loop; seconds for a 4K photo on the Pi) straight into

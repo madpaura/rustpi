@@ -96,6 +96,7 @@ impl Engine {
     /// The first wallpaper (from [`Engine::new`]): a built-in one drawn now, or a picture
     /// requested from the host with a plain colour meanwhile.
     pub(crate) fn initial_wallpaper(&mut self) {
+        self.frost_dirty = true;
         let name = self.wall.name.clone();
         if vibe_proto::wallpaper_picture(&name).is_some() {
             self.wallpaper = placeholder(self.screen, self.wall.default, self.look.dark);
@@ -132,6 +133,7 @@ impl Engine {
 
     /// Replaces the wallpaper by `s` (screen-sized), fading unless motion is reduced.
     fn fade_to(&mut self, s: Surface<'static>) {
+        self.frost_dirty = true;
         // Before the first frame (the picture arrived during the boot animation) there is
         // nothing on the screen to fade from.
         let first = self.last_frame.is_none();
@@ -151,6 +153,7 @@ impl Engine {
     /// Advances a cross-fade to `now` (from [`Engine::render`]).
     pub(crate) fn step_wallpaper(&mut self, now: u64) {
         let Some((from, to, start)) = &self.wall.fade else { return };
+        self.frost_dirty = true;
         let t = now.saturating_sub(*start);
         if t >= FADE_MS || from.size() != to.size() || to.size() != self.wallpaper.size() {
             let (_, to, _) = self.wall.fade.take().unwrap();
@@ -236,6 +239,7 @@ impl Engine {
     /// After a mode change: built-in ones are redrawn, a picture is scaled from the old one at
     /// once and loaded again at the new size.
     pub(crate) fn wallpaper_resized(&mut self) {
+        self.frost_dirty = true;
         self.wall.fade = None;
         let name = self.wall.name.clone();
         if vibe_proto::wallpaper_picture(&name).is_some() {
@@ -252,6 +256,7 @@ impl Engine {
 
     /// After a theme change: Lagoon has a light and a dark version.
     pub(crate) fn wallpaper_theme_changed(&mut self) {
+        self.frost_dirty = true;
         let name = self.wall.name.clone();
         if vibe_proto::wallpaper_picture(&name).is_none() && name != "rustpi" {
             self.wall.fade = None;

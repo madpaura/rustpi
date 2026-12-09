@@ -188,6 +188,10 @@ struct Compositor {
     wall: wallload::Loader,
     /// Where the loader's thread is in `items`, while it runs.
     wall_item: Option<usize>,
+    /// The network, for the Bay top bar: signalled on link and configuration changes only
+    /// (never for traffic), so a quiet network costs no wake-ups. `None` without a network.
+    net: Option<vibe_rt::net::Watch>,
+    net_item: Option<usize>,
 }
 
 fn main() -> i32 {
@@ -292,6 +296,8 @@ fn main() -> i32 {
         volume: settings.volume,
         wallpaper: settings.wallpaper.clone(),
         wallpaper_minutes: settings.wallpaper_minutes,
+        window_style: settings.window_style,
+        dock_pins: settings.dock_pins.clone(),
         apps: if opts.rustpi {
             // The About entry opens "About RustPi" there.
             apps.into_iter()
@@ -387,7 +393,10 @@ fn main() -> i32 {
         cast_item: None,
         wall: wallload::Loader::default(),
         wall_item: None,
+        net: vibe_rt::net::Watch::new().ok(),
+        net_item: None,
     };
+    c.net_changed();
     c.setup_cursor();
     c.run()
 }
@@ -778,6 +787,10 @@ impl Compositor {
             self.items.push(wait_item(h, signals::TERMINATED));
             self.items.len() - 1
         });
+        self.net_item = self.net.as_ref().map(|w| {
+            self.items.push(wait_item(w, vibe_rt::net::Watch::SIGNAL));
+            self.items.len() - 1
+        });
         #[cfg(feature = "screencast")]
         {
             self.cast_item = self.cast.as_ref().map(|c| {
@@ -880,7 +893,29 @@ impl Compositor {
                 self.wallpaper_done(d, now);
             }
         }
+        if self
+            .net_item
+            .and_then(|k| self.items.get(k))
+            .is_some_and(|i| i.observed & vibe_rt::net::Watch::SIGNAL != 0)
+        {
+            self.net_changed();
+        }
         self.reap(now);
+    }
+
+    /// Reads the network's state (re-arming the watch) and tells the engine.
+    fn net_changed(&mut self) {
+        let Some(w) = &self.net else { return };
+        match w.interface() {
+            Ok(i) => self.eng.set_network(vibe_wm::NetStatus {
+                present: i.present && !i.disabled,
+                up: i.link_up && i.addr.is_some(),
+                wireless: i.wireless,
+                addr: i.addr.map(|(a, _)| a.0),
+            }),
+            // A watch that cannot be read would fire forever: stop following the network.
+            Err(_) => self.net = None,
+        }
     }
 
     /// A wallpaper picture finished loading (or failed): to the engine, and to the log.

@@ -21,12 +21,14 @@ pub(crate) enum ShellTarget {
     Menu(usize),
     Calendar(CalHit),
     Switcher(usize),
+    Popup(usize),
 }
 
 /// What is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hit {
     Switcher(Option<usize>),
+    Popup(Option<usize>),
     Menu(Option<usize>),
     Calendar(Option<CalHit>),
     Launcher(LauncherHit),
@@ -76,6 +78,9 @@ impl Engine {
                 Some(h) => Hit::Switcher(h),
                 None => Hit::Switcher(None),
             };
+        }
+        if let Some(h) = self.popup.hit(p) {
+            return Hit::Popup(h);
         }
         if let Some(h) = self.menu.hit(p) {
             return Hit::Menu(h);
@@ -167,6 +172,18 @@ impl Engine {
                 self.launcher.sel = k;
             }
             self.dirty_launcher();
+        }
+        let poh = match hit {
+            Hit::Popup(h) => h,
+            _ => None,
+        };
+        if self.popup.open && self.popup.hover != poh {
+            self.popup.hover = poh;
+            if poh.is_some() {
+                self.popup.sel = None;
+            }
+            self.popup.dirty = true;
+            self.damage.add(self.popup.rect);
         }
         let mh = match hit {
             Hit::Menu(h) => h,
@@ -344,6 +361,22 @@ impl Engine {
             }
             return;
         }
+        if self.popup.open && !matches!(hit, Hit::Popup(_)) {
+            let kind = self.popup.kind;
+            self.close_popup();
+            // Its own button only closes it (so the button toggles it).
+            let own = match (kind, hit) {
+                (crate::popup::Kind::App, Hit::Panel(PanelHit::AppMenu)) | (crate::popup::Kind::Window, Hit::Panel(PanelHit::WinMenu)) => true,
+                (crate::popup::Kind::Control, Hit::Panel(PanelHit::Control | PanelHit::Net)) => true,
+                (crate::popup::Kind::Sound, Hit::Panel(PanelHit::Volume)) => true,
+                (crate::popup::Kind::Dock(k), Hit::Panel(PanelHit::Task(t))) => k == t && !left,
+                _ => false,
+            };
+            if own || !matches!(hit, Hit::Panel(_)) {
+                self.refresh_pointer();
+                return;
+            }
+        }
         if self.menu.open && !matches!(hit, Hit::Menu(_)) {
             self.close_menu();
             if !matches!(hit, Hit::Launcher(_)) {
@@ -364,6 +397,14 @@ impl Engine {
         match hit {
             Hit::Switcher(_) | Hit::Menu(None) | Hit::Launcher(LauncherHit::Inside) | Hit::Desktop => {}
             Hit::Menu(Some(i)) => self.grab = Grab::Shell(ShellTarget::Menu(i)),
+            Hit::Popup(None) => {}
+            Hit::Popup(Some(i)) => self.grab = Grab::Shell(ShellTarget::Popup(i)),
+            Hit::Panel(PanelHit::Task(key)) if !left && self.look.is_bay() && button == Button::Right => {
+                if let Some(r) = self.panel.item_screen(PanelHit::Task(key)) {
+                    self.open_popup(crate::popup::Kind::Dock(key), r);
+                }
+            }
+            Hit::Panel(PanelHit::Task(key)) if self.look.is_bay() && button == Button::Middle => self.dock_new_instance(key),
             Hit::Calendar(None) => {}
             Hit::Calendar(Some(h)) => {
                 if left {
@@ -491,6 +532,7 @@ impl Engine {
                     Hit::Panel(h) => Some(ShellTarget::Panel(h)),
                     Hit::Launcher(h) => Some(ShellTarget::Launcher(h)),
                     Hit::Menu(Some(i)) => Some(ShellTarget::Menu(i)),
+                    Hit::Popup(Some(i)) => Some(ShellTarget::Popup(i)),
                     Hit::Calendar(Some(h)) => Some(ShellTarget::Calendar(h)),
                     Hit::Switcher(Some(k)) => Some(ShellTarget::Switcher(k)),
                     _ => None,
@@ -623,6 +665,12 @@ impl Engine {
                     self.open_launcher();
                 }
             }
+            ShellTarget::Panel(PanelHit::Task(key)) if self.look.is_bay() => self.dock_click(key),
+            ShellTarget::Panel(PanelHit::AppMenu) => self.toggle_popup(crate::popup::Kind::App, PanelHit::AppMenu),
+            ShellTarget::Panel(PanelHit::WinMenu) => self.toggle_popup(crate::popup::Kind::Window, PanelHit::WinMenu),
+            ShellTarget::Panel(PanelHit::Control | PanelHit::Net) => self.toggle_popup(crate::popup::Kind::Control, PanelHit::Control),
+            ShellTarget::Panel(PanelHit::Volume) => self.toggle_popup(crate::popup::Kind::Sound, PanelHit::Volume),
+            ShellTarget::Popup(i) => self.popup_activate(i),
             ShellTarget::Panel(PanelHit::Task(id)) => {
                 let Some(i) = self.idx(id) else { return };
                 let top = self.wins.iter().rev().find(|w| w.interactive()).map(|w| w.id);
@@ -636,7 +684,7 @@ impl Engine {
                 if self.menu.open {
                     self.close_menu();
                 } else {
-                    let r = self.panel.power_btn().translate(self.panel.rect.x, self.panel.rect.y);
+                    let r = self.panel.item_screen(PanelHit::Power).unwrap_or(self.panel.rect);
                     self.open_menu(r);
                 }
             }
@@ -688,7 +736,7 @@ impl Engine {
     /// Starts apps-list entry `k` — unless it is `single` and has a window (brought forward,
     /// restored if minimized) or is still starting (nothing: a second click must not open a
     /// second copy before the first one shows).
-    fn start_app(&mut self, k: usize) {
+    pub(crate) fn start_app(&mut self, k: usize) {
         let Some(a) = self.apps.get(k) else { return };
         if a.single {
             if let Some(id) = self.app_window(&a.command) {
@@ -843,6 +891,23 @@ impl Engine {
                 _ => self.close_calendar(),
             }
             self.dirty_calendar();
+            if ev.state == KeyState::Pressed {
+                self.consume(ev.code);
+            }
+            return;
+        }
+        if pressed && !modifier && self.popup.open {
+            match ev.key {
+                Key::Up => self.popup.nav(-1),
+                Key::Down | Key::Tab => self.popup.nav(1),
+                Key::Enter => {
+                    if let Some(i) = self.popup.sel {
+                        self.popup_activate(i);
+                    }
+                }
+                _ => self.close_popup(),
+            }
+            self.damage.add(self.popup.rect);
             if ev.state == KeyState::Pressed {
                 self.consume(ev.code);
             }

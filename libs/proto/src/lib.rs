@@ -100,7 +100,8 @@
 //! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle), `VideoShow` (22), `VideoStop`
 //! (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
-//! (tags 9 and 10), after them.
+//! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
+//! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), last.
 //!
 //! ## Display: resolution and UI scale
 //!
@@ -714,10 +715,35 @@ pub struct Settings {
     /// Change the wallpaper every this many minutes (0: never), up to
     /// [`MAX_WALLPAPER_MINUTES`].
     pub wallpaper_minutes: u16,
+    /// How the compositor draws window frames: [`WINDOW_LAGOON`] or [`WINDOW_BAY`].
+    pub window_style: u8,
+    /// The apps kept in the Bay dock, by launcher name, comma-separated (see [`dock_pins_ok`]).
+    pub dock_pins: String,
 }
 
+/// Longest [`Settings::dock_pins`] text.
+pub const MAX_DOCK_PINS: usize = 1024;
+/// The Bay dock's apps until the user changes them (names missing from the launcher are
+/// skipped).
+pub const DEFAULT_DOCK_PINS: &str = "Files,Terminal,Editor,Calculator,System Monitor,Settings";
+
+/// A valid [`Settings::dock_pins`]: at most [`MAX_DOCK_PINS`] bytes, no control characters
+/// (names are the launcher's; empty: nothing pinned).
+pub fn dock_pins_ok(s: &str) -> bool {
+    s.len() <= MAX_DOCK_PINS && !s.chars().any(char::is_control)
+}
+
+/// [`Settings::window_style`]: the Lagoon frames (app badge, title on the left, controls on
+/// the right).
+pub const WINDOW_LAGOON: u8 = 0;
+/// [`Settings::window_style`]: Bay frames (round coloured controls on the left, centred title,
+/// larger corners, neutral greys).
+pub const WINDOW_BAY: u8 = 1;
+/// The window styles by id, indexed by [`Settings::window_style`] (the default first).
+pub const WINDOW_STYLES: [&str; 2] = ["lagoon", "bay"];
+
 /// The built-in wallpapers by id (drawn by `vibe_brand::wallpapers`), the default first.
-pub const BUILTIN_WALLPAPERS: [&str; 2] = ["lagoon", "rustpi"];
+pub const BUILTIN_WALLPAPERS: [&str; 3] = ["lagoon", "rustpi", "ember"];
 /// Where wallpaper pictures live (PNG files); [`Setting::Wallpaper`] names one by its path.
 pub const WALLPAPER_DIR: &str = "/data/wallpapers";
 /// Longest wallpaper name (a picture's path).
@@ -773,6 +799,8 @@ impl Default for Settings {
             volume: 100,
             wallpaper: String::from(BUILTIN_WALLPAPERS[0]),
             wallpaper_minutes: 0,
+            window_style: WINDOW_LAGOON,
+            dock_pins: String::from(DEFAULT_DOCK_PINS),
         }
     }
 }
@@ -792,6 +820,8 @@ impl Settings {
             Setting::Volume(v) => self.volume = *v,
             Setting::Wallpaper(v) => self.wallpaper = v.clone(),
             Setting::WallpaperMinutes(v) => self.wallpaper_minutes = *v,
+            Setting::WindowStyle(v) => self.window_style = *v,
+            Setting::DockPins(v) => self.dock_pins = v.clone(),
         }
     }
 
@@ -841,6 +871,10 @@ pub enum Setting {
     /// rejected): the desktop then moves to the next wallpaper (built-in ones, then the
     /// pictures in [`WALLPAPER_DIR`] by name) every so often, without saving it.
     WallpaperMinutes(u16),
+    /// The window style: [`WINDOW_LAGOON`] or [`WINDOW_BAY`] (others are rejected).
+    WindowStyle(u8),
+    /// The Bay dock's pinned apps ([`Settings::dock_pins`]; invalid text is rejected).
+    DockPins(String),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1471,6 +1505,14 @@ impl Setting {
                 w.u8(10);
                 w.u16(*v);
             }
+            Setting::WindowStyle(v) => {
+                w.u8(11);
+                w.u8(*v);
+            }
+            Setting::DockPins(v) => {
+                w.u8(12);
+                w.str(v, MAX_DOCK_PINS)?;
+            }
         }
         Ok(())
     }
@@ -1488,6 +1530,8 @@ impl Setting {
             8 => Setting::Volume(r.u8()?),
             9 => Setting::Wallpaper(r.str(MAX_WALLPAPER_NAME)?),
             10 => Setting::WallpaperMinutes(r.u16()?),
+            11 => Setting::WindowStyle(r.u8()?),
+            12 => Setting::DockPins(r.str(MAX_DOCK_PINS)?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1919,6 +1963,8 @@ impl Event {
                 w.u8(settings.volume);
                 w.str(&settings.wallpaper, MAX_WALLPAPER_NAME)?;
                 w.u16(settings.wallpaper_minutes);
+                w.u8(settings.window_style);
+                w.str(&settings.dock_pins, MAX_DOCK_PINS)?;
             }
             Event::VideoSupport { ok } => {
                 w.u8(18);
@@ -2008,6 +2054,8 @@ impl Event {
                     volume: r.u8()?,
                     wallpaper: r.str(MAX_WALLPAPER_NAME)?,
                     wallpaper_minutes: r.u16()?,
+                    window_style: r.u8()?,
+                    dock_pins: r.str(MAX_DOCK_PINS)?,
                 },
             },
             18 => Event::VideoSupport { ok: r.bool()? },

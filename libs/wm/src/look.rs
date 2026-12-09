@@ -10,6 +10,8 @@ pub(crate) struct Look {
     /// The vibe-ui theme at the desktop's scale.
     pub ui: Theme,
     pub dark: bool,
+    /// The window style ([`vibe_proto::WINDOW_LAGOON`] or [`vibe_proto::WINDOW_BAY`]).
+    pub style: u8,
     /// The UI scale every metric here is computed for.
     pub s: Scale,
     /// Title bar height.
@@ -40,10 +42,14 @@ pub(crate) struct Look {
     pub popup_bg: Color,
     pub popup_border: Color,
     pub popup_shadow: Color,
+    /// Bay: the tint over the top bar's frosted glass (the dock's is `panel_bg`).
+    pub bar_bg: Color,
 }
 
 pub(crate) const TITLE_H: i32 = 38;
 pub(crate) const RADIUS: i32 = 10;
+/// Window corner radius of the Bay style.
+pub(crate) const BAY_RADIUS: i32 = 14;
 /// Shadow blur of the focused window / other windows, and their vertical offsets.
 pub(crate) const SHADOW_BLUR_FOCUS: i32 = 30;
 pub(crate) const SHADOW_OFF_FOCUS: i32 = 12;
@@ -57,16 +63,29 @@ pub(crate) const PANEL_MARGIN: i32 = 8;
 pub(crate) const PANEL_RADIUS: i32 = 14;
 /// Screen space reserved at the bottom for the panel.
 pub(crate) const PANEL_RESERVE: i32 = PANEL_H + 2 * PANEL_MARGIN;
+/// Bay: the top bar's height, and the dock (height, margin below it, tile size, radius).
+pub(crate) const TOP_H: i32 = 28;
+pub(crate) const DOCK_H: i32 = 64;
+pub(crate) const DOCK_MARGIN: i32 = 6;
+pub(crate) const DOCK_TILE: i32 = 54;
+pub(crate) const DOCK_RADIUS: i32 = 18;
+/// Bay: screen space reserved at the bottom for the dock.
+pub(crate) const DOCK_RESERVE: i32 = DOCK_H + 2 * DOCK_MARGIN;
 
 impl Look {
-    pub fn new(fonts: Fonts, dark: bool, s: Scale) -> Look {
+    pub fn new(fonts: Fonts, dark: bool, style: u8, s: Scale) -> Look {
         let ui = if dark { Theme::dark(fonts) } else { Theme::light(fonts) }.scaled(s);
+        if style == vibe_proto::WINDOW_BAY {
+            return Look::new_bay(ui, dark, s);
+        }
+        let style = vibe_proto::WINDOW_LAGOON;
         let c = &ui.colors;
         let (title_h, radius, line, reach) = (s.px(TITLE_H), s.px(RADIUS), s.line(), s.px(SHADOW_REACH));
         if dark {
             Look {
                 ui,
                 dark,
+                style,
                 s,
                 title_h,
                 radius,
@@ -89,11 +108,13 @@ impl Look {
                 popup_bg: Color::hex(0x1E2527),
                 popup_border: Color::rgba(170, 210, 210, 36),
                 popup_shadow: Color::rgba(0, 0, 0, 150),
+                bar_bg: Color::TRANSPARENT,
             }
         } else {
             Look {
                 ui,
                 dark,
+                style,
                 s,
                 title_h,
                 radius,
@@ -116,8 +137,83 @@ impl Look {
                 popup_bg: Color::hex(0xFDFEFE),
                 popup_border: Color::rgba(20, 50, 52, 30),
                 popup_shadow: Color::rgba(8, 36, 40, 90),
+                bar_bg: Color::TRANSPARENT,
             }
         }
+    }
+
+    /// The Bay style: neutral greys instead of the Lagoon teal tints, larger corners, round
+    /// coloured controls on the left and a centred title (drawn by `Window::refresh_title`).
+    /// Title bar height and borders are Lagoon's, so switching never resizes a window.
+    fn new_bay(ui: Theme, dark: bool, s: Scale) -> Look {
+        let c = &ui.colors;
+        let (title_h, radius, line, reach) = (s.px(TITLE_H), s.px(BAY_RADIUS), s.line(), s.px(SHADOW_REACH));
+        let style = vibe_proto::WINDOW_BAY;
+        if dark {
+            Look {
+                ui,
+                dark,
+                style,
+                s,
+                title_h,
+                radius,
+                line,
+                reach,
+                border: Color::rgba(255, 255, 255, 34),
+                title_bg: Color::hex(0x2D2D30),
+                title_bg_idle: Color::hex(0x252527),
+                title_fg: Color::hex(0xE8E8EA),
+                title_fg_idle: Color::hex(0x7E7E83),
+                title_sep: Color::rgba(0, 0, 0, 120),
+                content_bg: c.bg,
+                shadow_focus: Color::rgba(0, 0, 0, 170),
+                shadow_idle: Color::rgba(0, 0, 0, 100),
+                btn_hover: Color::rgba(255, 255, 255, 22),
+                btn_press: Color::rgba(255, 255, 255, 40),
+                panel_bg: Color::rgba(40, 40, 44, 130),
+                panel_border: Color::rgba(255, 255, 255, 30),
+                panel_shadow: Color::rgba(0, 0, 0, 120),
+                popup_bg: Color::hex(0x2A2A2D),
+                popup_border: Color::rgba(255, 255, 255, 30),
+                popup_shadow: Color::rgba(0, 0, 0, 160),
+                bar_bg: Color::rgba(30, 30, 34, 120),
+            }
+        } else {
+            Look {
+                ui,
+                dark,
+                style,
+                s,
+                title_h,
+                radius,
+                line,
+                reach,
+                border: Color::rgba(0, 0, 0, 38),
+                title_bg: Color::hex(0xEFEFF1),
+                title_bg_idle: Color::hex(0xF6F6F7),
+                title_fg: Color::hex(0x1D1D1F),
+                title_fg_idle: Color::hex(0xA1A1A6),
+                title_sep: Color::rgba(0, 0, 0, 22),
+                content_bg: c.bg,
+                shadow_focus: Color::rgba(0, 0, 0, 105),
+                shadow_idle: Color::rgba(0, 0, 0, 52),
+                btn_hover: Color::rgba(0, 0, 0, 14),
+                btn_press: Color::rgba(0, 0, 0, 28),
+                panel_bg: Color::rgba(250, 250, 252, 120),
+                panel_border: Color::rgba(255, 255, 255, 160),
+                panel_shadow: Color::rgba(0, 0, 0, 56),
+                popup_bg: Color::hex(0xFBFBFC),
+                popup_border: Color::rgba(0, 0, 0, 30),
+                popup_shadow: Color::rgba(0, 0, 0, 80),
+                bar_bg: Color::rgba(250, 250, 252, 135),
+            }
+        }
+    }
+
+    /// True for the Bay window style.
+    #[inline]
+    pub fn is_bay(&self) -> bool {
+        self.style == vibe_proto::WINDOW_BAY
     }
 
     /// Logical units to pixels at the desktop's scale.
@@ -132,9 +228,14 @@ impl Look {
         self.s.pxf(v)
     }
 
-    /// Screen space reserved at the bottom for the panel.
+    /// Screen space reserved at the bottom for the panel (Bay: the dock).
     pub fn panel_reserve(&self) -> i32 {
-        self.px(PANEL_RESERVE)
+        self.px(if self.is_bay() { DOCK_RESERVE } else { PANEL_RESERVE })
+    }
+
+    /// Screen space reserved at the top (Bay: the top bar; Lagoon: none).
+    pub fn top_reserve(&self) -> i32 {
+        if self.is_bay() { self.px(TOP_H) } else { 0 }
     }
 }
 

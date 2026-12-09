@@ -15,6 +15,7 @@ pub fn builtin_title(id: &str) -> Option<&'static str> {
     match id {
         "lagoon" => Some("Lagoon"),
         "rustpi" => Some("RustPi"),
+        "ember" => Some("Ember"),
         _ => None,
     }
 }
@@ -28,13 +29,16 @@ pub fn title(name: &str) -> String {
     String::from(&file[..file.len().saturating_sub(4)])
 }
 
-/// Draws the built-in wallpaper `id` (Lagoon for an unknown id) at `size`; Lagoon has a light
-/// and a dark version, RustPi one for both.
+/// Draws the built-in wallpaper `id` (Lagoon for an unknown id) at `size`; Lagoon and Ember have
+/// a light and a dark version, RustPi one for both.
 pub fn render_builtin(id: &str, size: Size, dark: bool, fonts: &mut Fonts<'_, '_>) -> Surface<'static> {
     if id == "rustpi" {
         let mut s = Surface::new(size.w, size.h);
         crate::draw_wallpaper(&mut s.canvas(), &mut Rasterizer::new(), fonts);
         return s;
+    }
+    if id == "ember" {
+        return crate::ember::render(size, dark);
     }
     crate::lagoon::render(size, dark)
 }
