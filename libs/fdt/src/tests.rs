@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::tree::{Tree, TreeNode, cells, reg};
-use crate::{DtbError, Fdt, IrqSpec, Trigger};
+use crate::{DtbError, Fdt, IrqSpec, ReservedRegion, Trigger};
 
 /// A device tree dumped by QEMU 11.1 (`-machine virt,gic-version=3,dumpdtb=...` with ramfb and
 /// virtio-gpu-device), trimmed to its `totalsize`.
@@ -211,6 +211,10 @@ fn exercise(data: &[u8]) {
     let _ = f.memory_regions().take(64).count();
     let _ = f.mem_reservations().take(64).count();
     let _ = f.reserved_memory().take(64).count();
+    let _ = f.reserved_regions().take(64).count();
+    for node in f.nodes().take(64) {
+        core::hint::black_box(f.is_available(&node));
+    }
     let _ = f.find_path("/chosen/framebuffer");
     if let Ok(t) = Tree::from_fdt(&f) {
         // Whatever parses writes back to something that parses to the same tree.
@@ -464,4 +468,97 @@ fn ranges_edge_cases() {
     );
     // Too many address cells: untranslatable.
     assert!(run(&build(Some(cells(&[0, 0, 0, 0x8000, 0x1000])), 3)).is_empty());
+}
+
+#[test]
+fn status_and_availability() {
+    let mut t = Tree::new();
+    let cases: [(&str, Option<&[u8]>, bool); 9] = [
+        ("absent", None, true),
+        ("okay", Some(&b"okay\0"[..]), true),
+        ("ok", Some(&b"ok\0"[..]), true),
+        ("disabled", Some(&b"disabled\0"[..]), false),
+        ("reserved", Some(&b"reserved\0"[..]), false),
+        ("fail", Some(&b"fail-sss\0"[..]), false),
+        ("empty", Some(&b""[..]), false),
+        ("unterminated", Some(&b"okay"[..]), false),
+        ("bad-utf8", Some(&b"\xff\0"[..]), false),
+    ];
+    for (name, status, _) in cases {
+        let n = t.ensure(&alloc::format!("/{name}"));
+        n.set_str("compatible", "test,dev");
+        if let Some(s) = status {
+            n.set_prop("status", s);
+        }
+    }
+    // A child that says "okay" under a disabled parent, and one under an available parent.
+    let bus = t.ensure("/bus");
+    bus.set_str("status", "disabled");
+    bus.child_or_insert("dev").set_str("status", "okay");
+    t.ensure("/okbus/dev").set_str("status", "okay");
+    let blob = t.to_blob();
+    let f = Fdt::new(&blob).unwrap();
+    for (name, _, want) in cases {
+        let n = f.find_path(&alloc::format!("/{name}")).unwrap();
+        assert_eq!(n.is_available(), want, "{name}");
+        assert_eq!(f.is_available(&n), want, "{name}");
+    }
+    assert_eq!(f.find_compatible("test,dev").count(), cases.len());
+    let names: Vec<_> = f.find_available("test,dev").map(|n| n.name()).collect();
+    assert_eq!(names, ["absent", "okay", "ok"]);
+    let child = f.find_path("/bus/dev").unwrap();
+    assert!(child.is_available());
+    assert!(!f.is_available(&child));
+    assert!(f.is_available(&f.find_path("/okbus/dev").unwrap()));
+    assert!(f.is_available(&f.root().unwrap()));
+    // The QEMU tree: every node is available, as before.
+    let q = Fdt::new(QEMU_VIRT).unwrap();
+    assert!(q.nodes().all(|n| n.is_available() && q.is_available(&n)));
+}
+
+/// `/reserved-memory` as the Banana Pi M5's mainline tree has it (2/2 cells, empty `ranges`): the
+/// secure monitor's RAM `no-map`, a plain region, and the CMA pool given only by `size`.
+#[test]
+fn reserved_regions_no_map() {
+    let mut t = Tree::new();
+    t.root.set_u32("#address-cells", 2);
+    t.root.set_u32("#size-cells", 2);
+    let rm = t.ensure("/reserved-memory");
+    rm.set_u32("#address-cells", 2);
+    rm.set_u32("#size-cells", 2);
+    rm.set_prop("ranges", &[]);
+    let sm = rm.child_or_insert("secmon@5000000");
+    sm.set_prop("reg", &reg(2, 2, &[(0x0500_0000, 0x30_0000)]));
+    sm.set_prop("no-map", &[]);
+    let plain = rm.child_or_insert("ramoops@7000000");
+    plain.set_prop("reg", &reg(2, 2, &[(0x0700_0000, 0x10_0000)]));
+    let cma = rm.child_or_insert("linux,cma");
+    cma.set_str("compatible", "shared-dma-pool");
+    cma.set_prop("reusable", &[]);
+    cma.set_prop("size", &cells(&[0, 0x1000_0000]));
+    cma.set_prop("alignment", &cells(&[0, 0x40_0000]));
+    cma.set_prop("linux,cma-default", &[]);
+    let blob = t.to_blob();
+    let f = Fdt::new(&blob).unwrap();
+    assert_eq!(
+        f.reserved_regions().collect::<Vec<_>>(),
+        [
+            ReservedRegion {
+                base: 0x0500_0000,
+                size: 0x30_0000,
+                no_map: true
+            },
+            ReservedRegion {
+                base: 0x0700_0000,
+                size: 0x10_0000,
+                no_map: false
+            },
+        ]
+    );
+    assert_eq!(
+        f.reserved_memory().collect::<Vec<_>>(),
+        [(0x0500_0000, 0x30_0000), (0x0700_0000, 0x10_0000)]
+    );
+    // No /reserved-memory at all (QEMU): nothing.
+    assert_eq!(Fdt::new(QEMU_VIRT).unwrap().reserved_regions().count(), 0);
 }

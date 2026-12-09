@@ -1,7 +1,30 @@
 //! Kernel console and logging (`error!`, `warn!`, `info!`, `debug!`).
 //!
-//! Output goes to the UART named by `/chosen/stdout-path` (PL011). Lines are timestamped with
-//! the time since kernel entry and the CPU number.
+//! Output goes to the UART named by `/chosen/stdout-path`, of one of the kinds in [`Kind`]
+//! (PL011, Amlogic Meson UART; dispatched statically by [`uart::Uart`]). Lines are timestamped
+//! with the time since kernel entry and the CPU number. Every line is also kept in the log
+//! history ([`VIBEOS_LOG`], `dmesg`), so a device tree that names no console this driver
+//! drives means no UART, not no log.
+//!
+//! # Attaching the UART
+//! * QEMU `virt`: at once ([`early_init`]), through the boot assembly's device block.
+//! * Where RAM shares the UART's 1 GiB block (Raspberry Pi, BPI-M5), output is *deferred*
+//!   (held in the ring) until [`early_attach`] maps the UART's page as device memory in the boot
+//!   tables, right after the early map is narrowed to RAM; if no table allows it, until
+//!   [`swap_uart`] installs the final mapping in `mm::init`.
+//! * With no device tree at all, QEMU `virt`'s PL011 address, only where the boot assembly
+//!   maps the first GiB as device memory. Never with a device tree.
+//!
+//! # UART kinds
+//! The PL011 takes a burst into an empty FIFO ([`pl011::FIFO_DEPTH`] bytes), and its transmit
+//! interrupt is latched: unmasking it raises it, which is how a line logged with interrupts
+//! masked wakes the drain thread ([`tx_irq`]). The Amlogic UART takes bytes while its FIFO is
+//! not full (64 bytes), has no interrupt status or acknowledge, and its line is edge
+//! triggered: the drain thread writes a burst in pieces, sleeping on the transmit interrupt,
+//! enabled only for that wait and with the FIFO full ([`write_meson`]); the receive side drains
+//! the FIFO empty ([`rx_drain`]); a kick pends the UART's interrupt at the interrupt controller
+//! ([`Console::kick`]). Either way a burst is taken off the ring whole under the lock and
+//! written by the transmitter's holder with the lock released, as below.
 //!
 //! # Transmit path
 //! Every UART register access is a VM exit under virtualization, and QEMU's PL011 hands each
@@ -28,9 +51,9 @@
 //!   no room are served first come, first served (see *Userspace writers* below).
 //! * Kernel lines never block or sleep. A line in thread context with interrupts enabled wakes
 //!   the drain thread itself if it sleeps; one logged with interrupts masked (under a run-queue
-//!   lock, say) unmasks the UART's transmit interrupt instead, whose handler wakes it (interrupt
-//!   handlers run with no lock held on their CPU). See [`tx_irq`] for why that interrupt always
-//!   comes.
+//!   lock, say) raises the UART's interrupt instead (PL011: unmasks its transmit interrupt;
+//!   Amlogic: pends it at the interrupt controller), whose handler wakes it (interrupt handlers
+//!   run with no lock held on their CPU). See [`tx_irq`] for why that interrupt always comes.
 //! * A kernel line that does not fit: in thread context with interrupts enabled, its caller
 //!   writes bursts itself until it fits (interrupts enabled in between); with interrupts masked
 //!   (interrupt handlers, spinlocks held) it is dropped and counted, and the count is reported
@@ -96,19 +119,24 @@
 //! turn. The writers blocked on the console at once are few, and a woken one only reads
 //! [`ROOM_TURN`] before sleeping again, so the line keeps `wake_all`.
 
+mod meson;
 pub mod pl011;
 #[cfg(feature = "selftest")]
 mod tests;
+mod uart;
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::cpu;
-use crate::dtb::Fdt;
+use crate::dtb::{Fdt, Node};
 use crate::mm::layout::DIRECT_MAP_BASE;
 use crate::mm::mmio::MmioRegion;
 use crate::sync::{SpinLock, WaitQueue};
-use pl011::{FIFO_DEPTH, INT_TX, Pl011};
+use meson::Meson;
+use pl011::{INT_TX, Pl011};
+pub use uart::Kind;
+use uart::{BURST_MAX, Uart};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -126,10 +154,10 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     head: 0,
     len: 0,
     pending_lf: false,
-    inflight: [0; FIFO_DEPTH],
+    inflight: [0; BURST_MAX],
     inflight_n: 0,
     drain_asleep: false,
-    imsc: 0,
+    irq_en: 0,
     dropped: 0,
     holder_end: None,
     room_next: 0,
@@ -141,10 +169,13 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
         dropped: 0,
         unreported: 0,
         polls: 0,
+        tx_timeouts: 0,
     },
 });
-/// Copy of the UART base for the panic path (which must not wait on the console lock).
+/// Copy of the UART base for the panic path (which must not wait on the console lock); 0: none.
 static RAW_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Its [`Kind`] (`as u8`), stored before [`RAW_BASE`].
+static RAW_KIND: AtomicU8 = AtomicU8::new(0);
 
 /// Transmit ring size.
 pub const TX_RING: usize = 16 * 1024;
@@ -226,6 +257,22 @@ static QUEUED: AtomicUsize = AtomicUsize::new(0);
 static TX_BUSY: AtomicBool = AtomicBool::new(false);
 /// The TX interrupt fired since the drain thread armed it.
 static TX_IRQ: AtomicBool = AtomicBool::new(false);
+/// The UART's interrupt, once its handler is registered and the interrupt controller can pend
+/// it by software ([`NO_KICK`]: not, or not yet): how a UART without a latched transmit
+/// interrupt (the Amlogic one) is kicked ([`Console::kick`]).
+static KICK_INTID: AtomicU32 = AtomicU32::new(NO_KICK);
+const NO_KICK: u32 = u32::MAX;
+/// A kick pended the UART's interrupt: its handler wakes the drain thread ([`tx_irq`]).
+static KICKED: AtomicBool = AtomicBool::new(false);
+/// How long the drain thread waits for the Amlogic UART's transmit interrupt before it looks
+/// at the FIFO again: a safety net for an interrupt that never comes on real hardware, not a
+/// polling interval (with the interrupt working it never expires). 64 bytes take 5.6 ms at
+/// 115200 baud: this is between three and four FIFO times.
+const TX_ROOM_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(20);
+/// [`TX_ROOM_TIMEOUT`] expired at least once ([`Stats::tx_timeouts`] counts them).
+static TX_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+/// That was reported in the log (once).
+static TX_TIMEOUT_LOGGED: AtomicBool = AtomicBool::new(false);
 /// The drain thread waits here (for output, or for the TX interrupt).
 static DRAIN: WaitQueue = WaitQueue::new();
 /// The first userspace writer in line waits here for room in the ring ([`ROOM_LEVEL`]).
@@ -270,7 +317,7 @@ static ROOM_TURN: AtomicU64 = AtomicU64::new(0);
 
 /// The UART and the transmit ring (bytes not yet written to the UART).
 struct Console {
-    uart: Option<Pl011>,
+    uart: Option<Uart>,
     ring: [u8; TX_RING],
     head: usize,
     len: usize,
@@ -278,15 +325,18 @@ struct Console {
     pending_lf: bool,
     /// The burst last claimed: a stealer sends it again (its holder may have been stopped
     /// before writing it, by a panic on another CPU).
-    inflight: [u8; FIFO_DEPTH],
+    inflight: [u8; BURST_MAX],
     inflight_n: usize,
     /// The drain thread will not look at the ring again by itself: whoever queues output wakes
     /// it ([`Console::kick`], [`Console::wake_drain`]). Set only by the drain thread, under the
-    /// lock, having seen the transmit interrupt latched. (False at boot, like every other field:
-    /// one non-zero initial value would put the whole ring in the kernel image instead of .bss.)
+    /// lock, having seen that a kick will interrupt (PL011: the transmit interrupt latched;
+    /// Amlogic: [`KICK_INTID`] set). (False at boot, like every other field: one non-zero
+    /// initial value would put the whole ring in the kernel image instead of .bss.)
     drain_asleep: bool,
-    /// The UART's interrupt mask, as last written.
-    imsc: u32,
+    /// The UART's interrupt-enable register, as last written (PL011: IMSC; Amlogic: CONTROL,
+    /// which also holds the enables of the transmitter and receiver). Written only under the
+    /// lock.
+    irq_en: u32,
     /// Kernel lines dropped (ring full, interrupts masked) and not reported yet.
     dropped: u64,
     /// A synchronous holder with interrupts masked stops once [`Stats::sent`] gets here
@@ -314,6 +364,9 @@ pub struct Stats {
     pub unreported: u64,
     /// Times the drain thread found the transmit interrupt not latched (see [`Next::Poll`]).
     pub polls: u64,
+    /// Times the drain thread's wait for the Amlogic UART's transmit interrupt expired
+    /// ([`TX_ROOM_TIMEOUT`]).
+    pub tx_timeouts: u64,
 }
 
 impl Console {
@@ -412,16 +465,37 @@ impl Console {
         }
     }
 
-    /// The drain thread is asleep: wake it through the transmit interrupt (latched: unmasking
-    /// it interrupts at once; see [`tx_irq`]). For callers that cannot wake a thread.
+    /// The drain thread is asleep: wake it through the UART's interrupt, whose handler wakes it
+    /// ([`tx_irq`]). For callers that cannot wake a thread: any lock may be held, interrupts
+    /// masked. PL011: unmask the transmit interrupt, latched (unmasking it interrupts at once).
+    /// Amlogic: no latch to rely on, so the interrupt is pended at the interrupt controller
+    /// (one register write, no lock) with [`KICKED`] set for the handler.
     fn kick(&mut self) {
         if !self.drain_asleep {
             return;
         }
         self.drain_asleep = false;
-        if let Some(uart) = self.uart {
-            self.imsc |= INT_TX;
-            uart.set_imsc(self.imsc);
+        match self.uart {
+            Some(Uart::Pl011(uart)) => {
+                self.irq_en |= INT_TX;
+                uart.set_imsc(self.irq_en);
+            }
+            Some(Uart::Meson(_)) => {
+                KICKED.store(true, Ordering::Release);
+                // `drain_asleep` is set for this UART only with KICK_INTID set (`drain_thread`).
+                crate::irq::set_pending(KICK_INTID.load(Ordering::Acquire));
+            }
+            None => {}
+        }
+    }
+
+    /// Whether a [`kick`](Self::kick) would interrupt, so the drain thread may sleep with the
+    /// ring empty (else it polls, [`Next::Poll`]).
+    fn kick_works(&self) -> bool {
+        match self.uart {
+            Some(Uart::Pl011(u)) => u.tx_irq_latched(),
+            Some(Uart::Meson(_)) => KICK_INTID.load(Ordering::Acquire) != NO_KICK,
+            None => true,
         }
     }
 
@@ -431,8 +505,9 @@ impl Console {
         core::mem::replace(&mut self.drain_asleep, false)
     }
 
-    /// Takes one FIFO burst off the ring into `out` (LF -> CRLF); returns its length.
-    fn take_burst(&mut self, out: &mut [u8; FIFO_DEPTH]) -> usize {
+    /// Takes one burst of up to `max` bytes (the UART's FIFO) off the ring into `out`
+    /// (LF -> CRLF); returns its length.
+    fn take_burst(&mut self, out: &mut [u8; BURST_MAX], max: usize) -> usize {
         let mut n = 0;
         if self.pending_lf {
             out[0] = b'\n';
@@ -440,14 +515,14 @@ impl Console {
             self.pending_lf = false;
         }
         let start = self.len;
-        while n < FIFO_DEPTH && self.len > 0 {
+        while n < max && self.len > 0 {
             let b = self.ring[self.head];
             self.head = (self.head + 1) % TX_RING;
             self.len -= 1;
             if b == b'\n' {
                 out[n] = b'\r';
                 n += 1;
-                if n == FIFO_DEPTH {
+                if n == max {
                     self.pending_lf = true;
                     break;
                 }
@@ -464,7 +539,7 @@ impl Console {
     /// transmitter is taken. With no UART, the ring is discarded. Stealing the transmitter
     /// (the panic path only) sends its holder's burst again first (bytes it wrote already come
     /// out twice: better than losing those a stopped CPU held).
-    fn claim(&mut self, out: &mut [u8; FIFO_DEPTH], steal: bool) -> Claim {
+    fn claim(&mut self, out: &mut [u8; BURST_MAX], steal: bool) -> Claim {
         let busy = TX_BUSY.load(Ordering::Acquire);
         if busy
             && steal
@@ -501,7 +576,7 @@ impl Console {
     /// The transmitter's holder takes its next burst. On finding the ring empty it gives the
     /// transmitter up, here under the lock, so output queued while it held it was left to it
     /// ([`write_out`]) and is in this ring. With no UART, the ring is discarded.
-    fn next_burst(&mut self, out: &mut [u8; FIFO_DEPTH]) -> Option<(Pl011, usize)> {
+    fn next_burst(&mut self, out: &mut [u8; BURST_MAX]) -> Option<(Uart, usize)> {
         let uart = match self.uart {
             Some(u) if !self.idle() => u,
             _ => {
@@ -514,7 +589,7 @@ impl Console {
                 return None;
             }
         };
-        let n = self.take_burst(out);
+        let n = self.take_burst(out, uart.burst());
         self.inflight = *out;
         self.inflight_n = n;
         Some((uart, n))
@@ -587,16 +662,7 @@ enum Claim {
     /// Someone else holds the transmitter.
     Busy,
     /// The transmitter and a burst of this many bytes: write them, then clear [`TX_BUSY`].
-    Got(Pl011, usize),
-}
-
-/// Writes a claimed burst, polling for FIFO room (early boot, [`flush`], an overflowing line;
-/// QEMU's FIFO is never busy). The caller then releases the transmitter or goes on with it.
-fn send_polled(uart: Pl011, b: &[u8]) {
-    while !uart.tx_empty() {
-        core::hint::spin_loop();
-    }
-    uart.write_fifo(b);
+    Got(Uart, usize),
 }
 
 /// Gives up the CPU if there is a scheduler to give it to (a holder of the transmitter may be a
@@ -612,7 +678,7 @@ fn pause() {
 /// there is output and the transmitter is free; else waits for the transmitter, giving up the
 /// CPU. Returns `false` once the ring is empty.
 fn transmit_burst() -> bool {
-    let mut buf = [0; FIFO_DEPTH];
+    let mut buf = [0; BURST_MAX];
     let claim = lock().claim(&mut buf, false);
     match claim {
         Claim::Idle => false,
@@ -623,7 +689,7 @@ fn transmit_burst() -> bool {
             true
         }
         Claim::Got(uart, n) => {
-            send_polled(uart, &buf[..n]);
+            uart.write_polled(&buf[..n]);
             TX_BUSY.store(false, Ordering::Release);
             true
         }
@@ -648,7 +714,7 @@ fn transmit_burst() -> bool {
 /// `masked`: the caller's interrupts are masked (known before taking the lock, which masks
 /// them).
 fn write_out(mut c: Held, masked: bool) {
-    let mut buf = [0; FIFO_DEPTH];
+    let mut buf = [0; BURST_MAX];
     loop {
         match c.claim(&mut buf, false) {
             Claim::Got(uart, n) => {
@@ -682,12 +748,12 @@ static SYNC_HOLDER: AtomicBool = AtomicBool::new(false);
 /// taken only to take each, until [`Console::next_burst`] finds it empty and releases the
 /// transmitter, or until [`Console::held_done`] stops it.
 #[inline(never)]
-fn write_held(uart: Pl011, buf: &mut [u8; FIFO_DEPTH], n: usize) {
+fn write_held(uart: Uart, buf: &mut [u8; BURST_MAX], n: usize) {
     let mut next = Some((uart, n));
     while let Some((uart, n)) = next {
         #[cfg(feature = "selftest")]
         SYNC_HOLDER.store(true, Ordering::Relaxed);
-        send_polled(uart, &buf[..n]);
+        uart.write_polled(&buf[..n]);
         #[cfg(feature = "selftest")]
         SYNC_HOLDER.store(false, Ordering::Relaxed);
         let mut c = lock();
@@ -904,25 +970,52 @@ mod section {
     }
 }
 
-/// QEMU `virt` PL011; used only when there is no device tree at all.
+/// QEMU `virt` PL011; used only when there is no valid device tree at all, and only where the
+/// boot assembly maps the first GiB as device memory (the kernel is not in it: QEMU `virt`).
+/// With a device tree, a console that is missing or of a kind not driven here means no UART.
 const FALLBACK_UART_PA: usize = 0x0900_0000;
-/// The boot page tables map the first GiB of physical space as device memory, unless RAM lives
-/// there (then it is Normal memory and must never be used for MMIO).
+/// The boot page tables map the first GiB of physical space as device memory, unless the
+/// kernel lives there (the boot assembly) or RAM does (then it is Normal memory and must never
+/// be used for MMIO).
 const EARLY_DEVICE_LIMIT: usize = 1 << 30;
-/// Output is held in the ring until the final UART mapping is installed ([`swap_uart`]).
+/// Output is held in the ring until a UART mapping is installed: the early one
+/// ([`early_attach`]) or the final one ([`swap_uart`]).
 static DEFERRED: AtomicBool = AtomicBool::new(false);
+/// Every UART kind's registers lie within this much of its base (the early mapping is a page).
+const UART_REGS_SPAN: usize = 0x100;
 
-fn install(regs: MmioRegion) {
-    RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
-    let uart = Pl011::new(regs);
-    uart.init();
+/// The console UART, from the device tree ([`uart_from_dtb`]).
+#[derive(Clone, Copy, Debug)]
+pub struct UartInfo {
+    pub kind: Kind,
+    /// Physical address and size of its registers (translated through the buses' `ranges`).
+    pub pa: usize,
+    pub len: usize,
+}
+
+/// Records the installed UART for the panic path (its kind first: a reader that sees the base
+/// sees the kind that goes with it).
+fn publish_raw(uart: Option<(Kind, MmioRegion)>) {
+    RAW_BASE.store(0, Ordering::Release);
+    if let Some((kind, regs)) = uart {
+        RAW_KIND.store(kind as u8, Ordering::Release);
+        RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
+    }
+}
+
+/// Attaches the UART at `regs` (the early console on QEMU `virt`).
+fn install(kind: Kind, regs: MmioRegion) {
+    let uart = Uart::new(kind, regs);
+    let en = uart.attach();
+    publish_raw(Some((kind, regs)));
     let mut c = lock();
-    c.imsc = uart.imsc();
+    c.irq_en = en;
     c.uart = Some(uart);
 }
 
-/// Physical address of the console UART from `/chosen/stdout-path`.
-pub fn uart_from_dtb(fdt: &Fdt) -> Option<(usize, usize)> {
+/// The console UART's node: the one `/chosen/stdout-path` names, if it is available (it and
+/// its ancestors: `Fdt::is_available`) and of a kind the console drives.
+pub fn uart_node(fdt: &Fdt) -> Option<(Kind, Node<'_>)> {
     let path = fdt.chosen()?.prop_str("stdout-path")?;
     let path = path.split(':').next()?;
     let node = if path.starts_with('/') {
@@ -930,45 +1023,107 @@ pub fn uart_from_dtb(fdt: &Fdt) -> Option<(usize, usize)> {
     } else {
         fdt.alias(path).and_then(|p| fdt.find_path(p))
     }?;
-    if !node.is_compatible("arm,pl011") {
+    if !fdt.is_available(&node) {
         return None;
     }
-    let (pa, len) = fdt.translate_reg(&node).next()?;
-    Some((pa as usize, len as usize))
+    Some((Kind::of(&node)?, node))
 }
 
-/// Earliest console: through the boot device mapping, before the real page tables exist.
-pub fn early_init(fdt: Option<&Fdt>) {
-    let pa = match fdt {
-        None => FALLBACK_UART_PA,
-        Some(fdt) => {
-            let ram_in_block0 = fdt
-                .memory_regions()
-                .any(|(base, _)| base < EARLY_DEVICE_LIMIT as u64);
-            match uart_from_dtb(fdt) {
-                Some((pa, _)) if pa < EARLY_DEVICE_LIMIT && !ram_in_block0 => pa,
-                Some(_) => {
-                    DEFERRED.store(true, Ordering::Release);
-                    return;
-                }
-                // No console named: the QEMU `virt` UART, as before, if that is not RAM.
-                None if !ram_in_block0 => FALLBACK_UART_PA,
-                None => {
-                    DEFERRED.store(true, Ordering::Release);
-                    return;
-                }
-            }
+/// The console UART from `/chosen/stdout-path` ([`uart_node`]).
+pub fn uart_from_dtb(fdt: &Fdt) -> Option<UartInfo> {
+    let (kind, node) = uart_node(fdt)?;
+    let (pa, len) = fdt.translate_reg(&node).next()?;
+    Some(UartInfo {
+        kind,
+        pa: pa as usize,
+        len: len as usize,
+    })
+}
+
+/// Earliest console: through the boot device mapping, before the real page tables exist
+/// (QEMU `virt`). Where the boot tables have no device mapping for it (RAM in the same GiB: the
+/// Raspberry Pi, the BPI-M5), output is *deferred*: held in the ring until [`early_attach`] or
+/// [`swap_uart`]. With a device tree that names no console this console drives, there is no
+/// UART: output goes to the log history only (`dmesg`). `kernel_pa`: the kernel's physical
+/// load address (the boot assembly maps the device block only when it is not in the first
+/// GiB).
+pub fn early_init(fdt: Option<&Fdt>, kernel_pa: usize) {
+    let device_block = kernel_pa >= EARLY_DEVICE_LIMIT;
+    let Some(fdt) = fdt else {
+        if device_block {
+            // SAFETY: the boot page tables map [0, 1 GiB) of physical space as device memory
+            // at DIRECT_MAP_BASE (the kernel is not there) until `swap_uart` replaces them.
+            install(Kind::Pl011, unsafe {
+                MmioRegion::from_raw(DIRECT_MAP_BASE + FALLBACK_UART_PA, 0x1000)
+            });
         }
+        return;
     };
-    // SAFETY: the boot page tables map [0, 1 GiB) of physical space as device memory at
-    // DIRECT_MAP_BASE until `swap_uart` installs the final mapping.
-    install(unsafe { MmioRegion::from_raw(DIRECT_MAP_BASE + pa, 0x1000) });
+    let Some(u) = uart_from_dtb(fdt) else {
+        return;
+    };
+    let ram_in_block0 = fdt
+        .memory_regions()
+        .any(|(base, _)| base < EARLY_DEVICE_LIMIT as u64);
+    if device_block && !ram_in_block0 && u.pa < EARLY_DEVICE_LIMIT {
+        // SAFETY: as above; the device tree puts no RAM in that GiB either.
+        install(u.kind, unsafe {
+            MmioRegion::from_raw(DIRECT_MAP_BASE + u.pa, 0x1000)
+        });
+    } else {
+        DEFERRED.store(true, Ordering::Release);
+    }
+}
+
+/// Ends the deferred mode early (see [`early_init`]): maps the UART's page as device memory in
+/// the boot page tables (`arch::boot::map_early_device`) and attaches the UART through its
+/// direct-map address, then writes out what was held. From then on output is synchronous and
+/// immediate, as on QEMU `virt`; [`swap_uart`] later moves it to the final mapping. Run once
+/// the device tree is parsed and the early map is narrowed to RAM
+/// (`arch::boot::restrict_early_map`: the UART's page must not stay inside a Normal block),
+/// on the boot CPU with interrupts masked. If the boot tables have no room for the page, output
+/// stays deferred. Returns whether it attached.
+pub fn early_attach(fdt: &Fdt, kernel_pa: usize) -> bool {
+    if !DEFERRED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(u) = uart_from_dtb(fdt) else {
+        return false;
+    };
+    let off = u.pa & 0xfff;
+    if off + UART_REGS_SPAN > 0x1000 {
+        return false;
+    }
+    let Some(va) = crate::arch::boot::map_early_device(kernel_pa, u.pa - off) else {
+        crate::info!(
+            "console: no early mapping for the UART at {:#x}: output held until the kernel's page tables",
+            u.pa
+        );
+        return false;
+    };
+    // SAFETY: `map_early_device` mapped the page as device memory at `va`; it stays mapped
+    // until `swap_uart` switches page tables, which replaces this window under the console lock.
+    let regs = unsafe { MmioRegion::from_raw(va + off, 0x1000 - off) };
+    let uart = Uart::new(u.kind, regs);
+    let mut c = lock();
+    c.irq_en = uart.attach();
+    c.uart = Some(uart);
+    publish_raw(Some((u.kind, regs)));
+    DEFERRED.store(false, Ordering::Release);
+    write_out(c, true);
+    crate::info!(
+        "console: {:?} UART at {:#x} attached early (boot page tables)",
+        u.kind,
+        u.pa
+    );
+    true
 }
 
 /// Gives the UART up for good (the Raspberry Pi's Bluetooth driver takes the PL011, the only UART
 /// that reaches the chip): output keeps going to the log ring (`dmesg`, JTAG `rpi3-jtag log`),
 /// the transmit ring is discarded from now on, and a panic no longer writes to it. Waits for a
-/// transmitter holder to finish its burst. Thread context.
+/// transmitter holder to finish its burst. Thread context. Only a PL011 is given up (the Pi's
+/// console): any other UART stays the console, whoever asks.
 pub fn release_uart() {
     loop {
         let mut c = lock();
@@ -977,19 +1132,33 @@ pub fn release_uart() {
             crate::sched::yield_now();
             continue;
         }
-        if let Some(uart) = c.uart.take() {
-            uart.set_imsc(0);
+        match c.uart {
+            Some(Uart::Pl011(uart)) => {
+                uart.set_imsc(0);
+                c.uart = None;
+            }
+            None => {}
+            Some(u) => {
+                drop(c);
+                crate::warn!(
+                    "console: the {:?} UART is not given up (only a Raspberry Pi's PL011 is)",
+                    u.kind()
+                );
+                return;
+            }
         }
-        c.imsc = 0;
+        c.irq_en = 0;
         DEFERRED.store(false, Ordering::Release);
-        RAW_BASE.store(0, Ordering::Release);
+        publish_raw(None);
         return;
     }
 }
 
 /// Runs `switch` (the page-table switch) with the console locked and installs the UART mapping
-/// it returns, so no output can hit the old mapping after it disappears.
-pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {
+/// it returns, so no output can hit the old mapping after it disappears. `uart`: the console
+/// UART's kind and its final mapping; `None` (no console UART): output goes to the log history
+/// only, and what deferred mode held is discarded (it is in the history).
+pub fn swap_uart(uart: Option<(Kind, MmioRegion)>, switch: impl FnOnce()) {
     let mut c = lock();
     // A holder of the transmitter writes through the old mapping with the lock released. There
     // is none: this runs once, on the boot CPU before any other CPU, interrupt or thread, and a
@@ -999,12 +1168,16 @@ pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {
         "console: the transmitter is held across the page-table switch"
     );
     switch();
-    RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
-    let uart = Pl011::new(regs);
+    publish_raw(uart);
+    let Some((kind, regs)) = uart else {
+        c.uart = None;
+        DEFERRED.store(false, Ordering::Release);
+        return;
+    };
+    let uart = Uart::new(kind, regs);
     if DEFERRED.swap(false, Ordering::AcqRel) {
         // Never touched by the early path: set it up now, then write out what was held.
-        uart.init();
-        c.imsc = uart.imsc();
+        c.irq_en = uart.attach();
         c.uart = Some(uart);
         write_out(c, true);
         return;
@@ -1231,14 +1404,94 @@ fn wait_for_room(uart: Pl011) {
                 return;
             }
             TX_IRQ.store(false, Ordering::Release);
-            c.imsc |= INT_TX;
-            uart.set_imsc(c.imsc);
+            c.irq_en |= INT_TX;
+            uart.set_imsc(c.irq_en);
         }
         DRAIN.wait_timeout(
             || TX_IRQ.load(Ordering::Acquire),
             core::time::Duration::from_millis(20),
         );
     }
+}
+
+/// The drain thread writes a claimed burst (interrupts enabled, the transmitter held), sleeping
+/// while the FIFO has no room.
+fn write_async(uart: Uart, b: &[u8]) {
+    match uart {
+        Uart::Pl011(u) => {
+            if !u.tx_empty() {
+                wait_for_room(u);
+            }
+            u.write_fifo(b);
+        }
+        Uart::Meson(u) => write_meson(u, b),
+    }
+}
+
+/// [`write_async`] on the Amlogic UART: the FIFO takes bytes while it is not full (the burst
+/// may go in pieces); when it is full with bytes left, the thread enables the transmit
+/// interrupt (TX_INT_EN, threshold: half the FIFO), looks at TX_FULL again and sleeps until
+/// the interrupt ([`tx_irq`] turns TX_INT_EN off and sets [`TX_IRQ`]).
+///
+/// No wake-up is lost, whether the UART's transmit interrupt is a level (asserted while the
+/// FIFO is at or below the threshold) or a pulse as the level crosses it: TX_INT_EN goes on
+/// with the FIFO full, as the look *after* enabling shows (device accesses to one peripheral
+/// arrive in program order), so the level is above the threshold and its crossing is still to
+/// come, with the enable in force. Nothing else writes to the FIFO meanwhile (this thread holds
+/// the transmitter), so from then on the level only falls: the crossing comes, and with it an
+/// edge on the interrupt line. The handler also accepts any interrupt that finds room
+/// (`!TX_FULL`) while TX_INT_EN is on, in case the line was already high for a received byte.
+/// Enabling it while the condition already holds is never relied on: if the second look finds
+/// room, the interrupt is turned off again and the bytes go in at once.
+///
+/// Fail soft: the wait is bounded by [`TX_ROOM_TIMEOUT`]; when it expires the thread turns the
+/// interrupt off, counts it ([`Stats::tx_timeouts`]) and looks at the flags again. An
+/// interrupt that never comes slows output down to a FIFO per timeout; it never stops it.
+fn write_meson(u: Meson, mut b: &[u8]) {
+    loop {
+        b = &b[u.put(b)..];
+        if b.is_empty() {
+            return;
+        }
+        {
+            let mut c = lock();
+            TX_IRQ.store(false, Ordering::Release);
+            c.irq_en |= meson::CTRL_TX_INT_EN;
+            u.set_control(c.irq_en);
+            if !u.tx_full() {
+                c.irq_en &= !meson::CTRL_TX_INT_EN;
+                u.set_control(c.irq_en);
+                drop(c);
+                repend_after_tx_int_off();
+                continue;
+            }
+        }
+        if DRAIN.wait_timeout(|| TX_IRQ.load(Ordering::Acquire), TX_ROOM_TIMEOUT) {
+            continue;
+        }
+        let mut c = lock();
+        // The handler may have taken the interrupt since the wait expired: then it turned
+        // TX_INT_EN off itself.
+        if !TX_IRQ.load(Ordering::Acquire) {
+            c.irq_en &= !meson::CTRL_TX_INT_EN;
+            u.set_control(c.irq_en);
+            c.stats.tx_timeouts += 1;
+            TX_TIMED_OUT.store(true, Ordering::Relaxed);
+            drop(c);
+            repend_after_tx_int_off();
+        }
+    }
+}
+
+/// Reports, once, that the Amlogic UART's transmit interrupt did not come in time (the drain
+/// thread, with the transmitter released: a line logged while holding it could wait for it).
+#[cold]
+#[inline(never)]
+fn report_tx_timeouts() {
+    crate::warn!(
+        "console: the UART's transmit interrupt did not come within {} ms: output is paced by that timeout from now on when it does not",
+        TX_ROOM_TIMEOUT.as_millis()
+    );
 }
 
 // Out of line: the scheduler code they inline is large, and none of their callers is hot.
@@ -1255,7 +1508,7 @@ fn poll_pause() {
 
 /// What the drain thread does next.
 enum Next {
-    Write(Pl011, usize),
+    Write(Uart, usize),
     /// Someone else holds the transmitter.
     Yield,
     /// The ring is empty and a new line can wake the thread.
@@ -1268,7 +1521,7 @@ enum Next {
 /// Body of the `console-tx` thread: writes the ring out a FIFO burst at a time, with interrupts
 /// enabled, sleeping while it is empty or while the FIFO is busy (until the TX interrupt).
 fn drain_thread() {
-    let mut buf = [0; FIFO_DEPTH];
+    let mut buf = [0; BURST_MAX];
     // Awake (`drain_asleep` false) until the ring is found empty: only then may it sleep.
     loop {
         let mut since = crate::time::now_ns();
@@ -1288,25 +1541,25 @@ fn drain_thread() {
                 match c.claim(&mut buf, false) {
                     Claim::Got(uart, n) => Next::Write(uart, n),
                     Claim::Busy => Next::Yield,
-                    Claim::Idle => match c.uart {
-                        Some(u) if !u.tx_irq_latched() => {
-                            c.stats.polls += 1;
-                            Next::Poll
-                        }
-                        _ => {
-                            c.drain_asleep = true;
-                            Next::Sleep
-                        }
-                    },
+                    Claim::Idle if !c.kick_works() => {
+                        c.stats.polls += 1;
+                        Next::Poll
+                    }
+                    Claim::Idle => {
+                        c.drain_asleep = true;
+                        Next::Sleep
+                    }
                 }
             };
             match next {
                 Next::Write(uart, n) => {
-                    if !uart.tx_empty() {
-                        wait_for_room(uart);
-                    }
-                    uart.write_fifo(&buf[..n]);
+                    write_async(uart, &buf[..n]);
                     TX_BUSY.store(false, Ordering::Release);
+                    if TX_TIMED_OUT.load(Ordering::Relaxed)
+                        && !TX_TIMEOUT_LOGGED.swap(true, Ordering::Relaxed)
+                    {
+                        report_tx_timeouts();
+                    }
                 }
                 Next::Yield => yield_cpu(),
                 Next::Sleep => break,
@@ -1384,17 +1637,63 @@ fn wake_writers(q: &WaitQueue) {
 /// and been counted asleep, cleared the latch, so the next kick raised nothing and the thread
 /// was counted awake while asleep: output stopped for good. A late interrupt is now harmless:
 /// it wakes the thread, which finds nothing to do (wake-ups are sticky, conditions re-checked).
-pub fn tx_irq() {
+///
+/// Amlogic UART (no latch, no interrupt status; an edge-triggered line): a kick pends the
+/// interrupt at the controller with [`KICKED`] set, and this wakes the thread when it finds
+/// that flag. Invariant: while `drain_asleep` is set, [`KICK_INTID`] is set (the thread sleeps
+/// only then), so a kick sets the flag and pends the interrupt, whose handler runs (a pending
+/// interrupt stays pending until taken, even while disabled at the controller) and finds the
+/// flag set or already taken by an earlier run that woke the thread: either way the wake-up
+/// happens after the line was queued. Transmit side: with TX_INT_EN on and room in the FIFO,
+/// it turns TX_INT_EN off and wakes the thread waiting in [`write_meson`].
+///
+/// The UART has one interrupt line for both directions, edge triggered at the controller: a
+/// condition that comes while the other one holds the line high raises no edge. So the
+/// handler (`fs::console`) drains RFIFO first, then calls this, and drains RFIFO again for as
+/// long as this returns `true` (it turned TX_INT_EN off: a byte may have arrived while the
+/// transmit condition held the line high). The pass that ends saw RFIFO empty, then TX_INT_EN
+/// off or the FIFO full (with TX_INT_EN on nothing writes to the FIFO, so it was full and the
+/// transmit condition false at the earlier look too): the line was low at that look, and any
+/// later condition raises an edge. Whoever else turns TX_INT_EN off ([`write_meson`]) pends
+/// the interrupt afterwards, so a handler pass follows it too. Returns `false` for the PL011
+/// (a level-triggered line: nothing to look at again).
+pub fn tx_irq() -> bool {
     let mut c = lock();
-    let Some(uart) = c.uart else { return };
-    if c.imsc & INT_TX == 0 || !uart.tx_irq_pending() {
-        return;
+    match c.uart {
+        Some(Uart::Pl011(uart)) => {
+            if c.irq_en & INT_TX == 0 || !uart.tx_irq_pending() {
+                return false;
+            }
+            c.irq_en &= !INT_TX;
+            uart.set_imsc(c.irq_en);
+            drop(c);
+            TX_IRQ.store(true, Ordering::Release);
+            DRAIN.wake_all();
+            false
+        }
+        Some(Uart::Meson(uart)) => {
+            let room = c.irq_en & meson::CTRL_TX_INT_EN != 0 && !uart.tx_full();
+            if room {
+                c.irq_en &= !meson::CTRL_TX_INT_EN;
+                uart.set_control(c.irq_en);
+                TX_IRQ.store(true, Ordering::Release);
+            }
+            drop(c);
+            if KICKED.swap(false, Ordering::AcqRel) || room {
+                DRAIN.wake_all();
+            }
+            room
+        }
+        None => false,
     }
-    c.imsc &= !INT_TX;
-    uart.set_imsc(c.imsc);
-    drop(c);
-    TX_IRQ.store(true, Ordering::Release);
-    DRAIN.wake_all();
+}
+
+/// [`write_meson`] turned TX_INT_EN off itself: a handler pass follows (see [`tx_irq`]).
+fn repend_after_tx_int_off() {
+    let intid = KICK_INTID.load(Ordering::Acquire);
+    if intid != NO_KICK {
+        crate::irq::set_pending(intid);
+    }
 }
 
 /// Switches output to the ring and its drain thread. Called once the UART interrupt is
@@ -1444,22 +1743,29 @@ fn flush_inner(panicking: bool) {
     };
     // Before the clock is set up, time does not move: attempts bound the waits instead.
     let clockless = crate::time::frequency() == 0;
-    let mut buf = [0; FIFO_DEPTH];
+    let mut buf = [0; BURST_MAX];
     let mut end = None;
     let mut seen = u64::MAX;
     let mut since = crate::time::now_ns();
     let mut attempts = 0u32;
+    // The run of failed attempts at the lock going on (when it began, how many): only that is
+    // bounded by the 500 ms, not the wait for a holder that makes no progress (bounded below),
+    // which one lock taken meanwhile by another CPU's log line must not cut short.
+    let mut locked_out: Option<(u64, u32)> = None;
     loop {
-        let waited = crate::time::now_ns().saturating_sub(since);
+        let now = crate::time::now_ns();
+        let waited = now.saturating_sub(since);
         let Some(mut c) = try_lock() else {
-            if waited >= 500_000_000 || (clockless && attempts >= 100_000_000) {
+            let (t0, tries) = locked_out.get_or_insert((now, 0));
+            *tries += 1;
+            if now.saturating_sub(*t0) >= 500_000_000 || (clockless && *tries >= 100_000_000) {
                 FLUSH_GAVE_UP.store(true, Ordering::Release);
                 return;
             }
-            attempts += 1;
             core::hint::spin_loop();
             continue;
         };
+        locked_out = None;
         let end = *end.get_or_insert(c.stats.sent + (c.len + TX_RING) as u64);
         if c.stats.sent >= end {
             return;
@@ -1488,7 +1794,7 @@ fn flush_inner(panicking: bool) {
                 }
             }
             Claim::Got(uart, n) => {
-                send_polled(uart, &buf[..n]);
+                uart.write_polled(&buf[..n]);
                 TX_BUSY.store(false, Ordering::Release);
                 since = crate::time::now_ns();
                 attempts = 0;
@@ -1505,26 +1811,58 @@ fn holder_wait_ns() -> u64 {
     HOLDER_WAIT_NS
 }
 
-/// Enables UART receive interrupts.
-pub fn rx_enable() {
-    let mut c = lock();
-    if let Some(u) = c.uart {
-        c.imsc = u.enable_rx(c.imsc);
+/// Enables UART receive interrupts. `intid`: the UART's interrupt, its handler (which calls
+/// [`rx_drain`], then [`tx_irq`]) registered and enabled; kept for kicking a UART with no
+/// latched transmit interrupt, if the interrupt controller can pend it.
+pub fn rx_enable(intid: u32) {
+    let can_pend = crate::irq::can_set_pending();
+    if can_pend {
+        KICK_INTID.store(intid, Ordering::Release);
+    }
+    let uart = {
+        let mut c = lock();
+        let Some(u) = c.uart else { return };
+        c.irq_en = u.enable_rx(c.irq_en);
+        u
+    };
+    if matches!(uart, Uart::Meson(_)) && can_pend {
+        // Bytes that arrived before RX_INT_EN was set may raise no edge of their own: run the
+        // handler once, which drains RFIFO.
+        crate::irq::set_pending(intid);
     }
 }
 
-/// Drains received bytes into `f` and acknowledges the RX interrupt (IRQ context). Reading
-/// needs no lock (the receive registers are this handler's alone).
+/// Drains received bytes into `f` (IRQ context). Reading needs no lock (the receive registers
+/// are this handler's alone). PL011: acknowledges the RX interrupt. Amlogic UART: no
+/// acknowledge exists and the line is edge triggered, so RFIFO is drained until RX_EMPTY: a
+/// byte that arrives after that look raises an edge of its own (pulse or level semantics:
+/// the condition was false at the look). Errors are cleared under the console lock (CONTROL
+/// is the console's), and a byte received with a parity or frame error is dropped.
 pub fn rx_drain(mut f: impl FnMut(u8)) {
     let uart = lock().uart;
-    if let Some(u) = uart {
-        // Acknowledge first: a byte arriving after the last FIFO-empty check re-raises the
-        // interrupt. Acknowledging after draining would clear its interrupt and leave it in
-        // the FIFO until the next byte arrives (a lost Enter at the shell prompt).
-        u.ack_rx();
-        while let Some(b) = u.read_byte() {
-            f(b);
+    match uart {
+        Some(Uart::Pl011(u)) => {
+            // Acknowledge first: a byte arriving after the last FIFO-empty check re-raises the
+            // interrupt. Acknowledging after draining would clear its interrupt and leave it in
+            // the FIFO until the next byte arrives (a lost Enter at the shell prompt).
+            u.ack_rx();
+            while let Some(b) = u.read_byte() {
+                f(b);
+            }
         }
+        Some(Uart::Meson(u)) => {
+            while let Some(rx) = u.rx_poll() {
+                if rx.clear_errors {
+                    let c = lock();
+                    u.clear_errors(c.irq_en);
+                }
+                let b = u.read_rx();
+                if !rx.bad {
+                    f(b);
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -1548,19 +1886,25 @@ pub fn panic_write(args: fmt::Arguments) {
     }
     /// Panic output goes to the UART directly and to the history, which may be the only way
     /// to see it (no serial cable: read over JTAG).
-    struct PanicOut(Option<Pl011>);
+    struct PanicOut(Option<Uart>);
     impl Write for PanicOut {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             VIBEOS_LOG.record(s.as_bytes());
-            match &mut self.0 {
-                Some(u) => u.write_str(s),
-                None => Ok(()),
+            if let Some(u) = &self.0 {
+                u.write_bytes(s.as_bytes());
             }
+            Ok(())
         }
     }
     let base = RAW_BASE.load(Ordering::Acquire);
-    // SAFETY: RAW_BASE always holds the currently installed (mapped) UART window.
-    let uart = (base != 0).then(|| Pl011::new(unsafe { MmioRegion::from_raw(base, 0x1000) }));
+    let uart = (base != 0)
+        .then(|| {
+            // SAFETY: RAW_BASE always holds the currently installed (mapped) UART window, of
+            // the kind in RAW_KIND (stored before it).
+            let regs = unsafe { MmioRegion::from_raw(base, 0x1000) };
+            Uart::from_raw_kind(RAW_KIND.load(Ordering::Acquire), regs)
+        })
+        .flatten();
     let _ = PanicOut(uart).write_fmt(args);
 }
 

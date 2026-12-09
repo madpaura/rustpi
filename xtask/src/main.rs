@@ -2,6 +2,7 @@
 
 mod agentkey;
 mod benchpeer;
+mod bpim5;
 mod capture;
 mod consolecheck;
 mod disk;
@@ -109,6 +110,17 @@ commands:
                         start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo from FWDIR
                         (nothing is downloaded); `--release` for the release profile; `--jtag` writes
                         the JTAG boot card instead (jtagstub.img parks core 0 for `rpi3-jtag boot`)
+  bpi-m5-sd OUTDIR      build the Banana Pi BPI-M5 boot files for a card that already boots mainline
+                        U-Boot (Armbian, ...): extlinux/extlinux.conf, rustpi/Image, rustpi/system.img,
+                        README.txt, to copy to the boot filesystem's root or /boot/ (docs/bpi-m5.md);
+                        `--release` for the release profile; --append and the desktop options add to
+                        the command line (work in progress: serial shell and a picture only)
+  bpi-m5-image --bootloader FILE
+                        build a whole BPI-M5 microSD card image: target/vibeos/<profile>/
+                        rustpi-bpi-m5.img and .img.gz (`-o FILE` elsewhere): the board's boot chain
+                        taken from FILE (an Armbian BPI-M5 .img or .img.xz, a dump of a card's
+                        start, or u-boot.bin.sd.bin; never in the repository), one FAT32 boot
+                        partition with the files of bpi-m5-sd; options as bpi-m5-sd
   disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`
                         tool: ls, cat, put, get, fsck, mkfs, ...; `cargo xtask disk help`)
 
@@ -867,6 +879,188 @@ fn rpi3_sd(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `cargo xtask bpi-m5-sd OUTDIR [--release] [--append ARGS] [desktop options]`.
+fn bpi_m5_sd(args: &[String]) -> Result<ExitCode, String> {
+    let out = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or("bpi-m5-sd needs an output directory: cargo xtask bpi-m5-sd OUTDIR [--release]")?;
+    let o = parse(&args[1..])?;
+    if o.board != Board::Virt || o.firmware.is_some() {
+        return Err(
+            "bpi-m5-sd builds for the Banana Pi BPI-M5: --board and --firmware do not apply".into(),
+        );
+    }
+    let mut cmd = cmdline(&o, bpim5::DEFAULT_CMDLINE);
+    // This PC's timezone as the desktop's default (the board has no clock of its own to say).
+    if !o.tz_given
+        && let Some(m) = host_utc_offset()
+    {
+        cmd = format!("hosttz={m} {cmd}");
+    }
+    bpim5::check_cmdline(&cmd)?;
+    let kernel = build(&o)?;
+    let system = userland::image_path(&root(), o.release);
+    let out = Path::new(out);
+    let info = bpim5::write_sd(out, &kernel, &system, &cmd)?;
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "xtask: BPI-M5 boot files written to {}: {}/{} ({} KiB, image_size {:#x}, booti runs it at {:#x}), {}/{} ({} KiB), {}",
+        out.display(),
+        bpim5::DIR,
+        bpim5::KERNEL,
+        size(&kernel).div_ceil(1024),
+        info.image_size,
+        info.entry,
+        bpim5::DIR,
+        bpim5::SYSTEM,
+        size(&system).div_ceil(1024),
+        bpim5::CONF
+    );
+    eprintln!("xtask: command line \"{cmd}\"");
+    eprintln!(
+        "xtask: next: copy extlinux/ and {}/ to the root or /boot/ of the boot filesystem of a card",
+        bpim5::DIR
+    );
+    eprintln!(
+        "xtask: that boots mainline U-Boot on the BPI-M5 (README.txt there, docs/bpi-m5.md); serial"
+    );
+    eprintln!(
+        "xtask: console on header CON2 at 115200 8N1, HDMI plugged in before power-on for a picture."
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `cargo xtask bpi-m5-image --bootloader FILE [-o FILE] [--release] [--append ARGS] [desktop
+/// options]`: a whole card image around the bootloader in FILE (`bpim5::read_bootloader`).
+fn bpi_m5_image(args: &[String]) -> Result<ExitCode, String> {
+    let mut bootloader = None;
+    let mut out = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--bootloader" => {
+                bootloader = Some(PathBuf::from(it.next().ok_or(
+                    "--bootloader needs a file: an Armbian image for the BPI-M5 (.img or .img.xz), \
+                     a dump of a card's first 4 MiB, or u-boot.bin.sd.bin",
+                )?));
+            }
+            "-o" | "--output" => {
+                out = Some(PathBuf::from(it.next().ok_or("-o needs a file name")?));
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let bootloader = bootloader.ok_or(
+        "bpi-m5-image needs --bootloader FILE: the board's boot chain (Amlogic's BL2/BL31 and \
+         U-Boot) is not part of RustPi. Give the Armbian image for the BPI-M5 you downloaded \
+         (.img or .img.xz), a dump of a BPI-M5 card's first 4 MiB, or u-boot.bin.sd.bin \
+         (docs/bpi-m5.md)",
+    )?;
+    let o = parse(&rest)?;
+    if o.board != Board::Virt || o.firmware.is_some() {
+        return Err(
+            "bpi-m5-image builds for the Banana Pi BPI-M5: --board and --firmware do not apply"
+                .into(),
+        );
+    }
+    let mut cmd = cmdline(&o, bpim5::DEFAULT_CMDLINE);
+    if !o.tz_given
+        && let Some(m) = host_utc_offset()
+    {
+        cmd = format!("hosttz={m} {cmd}");
+    }
+    bpim5::check_cmdline(&cmd)?;
+    // The bootloader first: nothing is built for a file that cannot be used.
+    let (bl, xz) = bpim5::read_bootloader(&bootloader)?;
+    eprintln!(
+        "xtask: bootloader from {}{}: {}",
+        bootloader.display(),
+        if xz {
+            " (xz, read up to what is needed)"
+        } else {
+            ""
+        },
+        bl.describe()
+    );
+    let kernel = build(&o)?;
+    let system = userland::image_path(&root(), o.release);
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (kernel_bytes, system_bytes) = (read(&kernel)?, read(&system)?);
+    let (img, layout) = bpim5::card_image(&bl, &kernel_bytes, &system_bytes, &cmd)?;
+    let out = out.unwrap_or_else(|| {
+        root()
+            .join("target")
+            .join("vibeos")
+            .join(if o.release { "release" } else { "debug" })
+            .join(bpim5::IMAGE_NAME)
+    });
+    let gz = rpi3card::write(&out, &img)?;
+    let start = layout.partition_start as usize;
+    match bpim5::host_check(&out, &img[start * bpim5::SECTOR..])? {
+        Some(note) => eprintln!("xtask: boot partition checked: {note}"),
+        None => eprintln!("xtask: no fsck.fat on this host: boot partition not checked"),
+    }
+    let gz_len = std::fs::metadata(&gz).map(|m| m.len()).unwrap_or(0);
+    eprintln!("xtask: layout:");
+    eprintln!(
+        "xtask:   sector 0      bytes 0..{} boot code (from the file), {}..444 disk signature \"{}\", \
+         446.. one MBR entry, 0x55AA",
+        bpim5::BOOT_CODE,
+        bpim5::BOOT_CODE,
+        String::from_utf8_lossy(&bpim5::DISK_SIGNATURE)
+    );
+    eprintln!(
+        "xtask:   sectors 1..{}  the boot chain from the file ({} bytes), zeros after it",
+        bl.end_sector(),
+        bl.end - bpim5::SECTOR
+    );
+    eprintln!(
+        "xtask:   partition 1   sectors {}..{} ({} MiB at {} MiB), FAT32 (0x{:02x}), bootable, label {}: \
+         extlinux/extlinux.conf, {}/{} ({} KiB), {}/{} ({} KiB), README.txt ({} KiB of it in use)",
+        start,
+        start + layout.partition_sectors as usize,
+        layout.partition_sectors >> 11,
+        start >> 11,
+        bpim5::PART_TYPE,
+        bpim5::LABEL,
+        bpim5::DIR,
+        bpim5::KERNEL,
+        kernel_bytes.len().div_ceil(1024),
+        bpim5::DIR,
+        bpim5::SYSTEM,
+        system_bytes.len().div_ceil(1024),
+        layout.used.div_ceil(1024)
+    );
+    eprintln!(
+        "xtask: card image {} ({} MiB), compressed {} ({} MiB)",
+        out.display(),
+        img.len() >> 20,
+        gz.display(),
+        gz_len.div_ceil(1 << 20)
+    );
+    eprintln!("xtask: command line \"{cmd}\"");
+    eprintln!(
+        "xtask: it holds the bootloader taken from {}: for your own use, not part of RustPi.",
+        bootloader.display()
+    );
+    eprintln!(
+        "xtask: next: write the .img or .img.gz to a microSD card (balenaEtcher, Rufus, Raspberry Pi"
+    );
+    eprintln!(
+        "xtask: Imager, or dd), plug HDMI in, power on; serial console on CON2 at 115200 8N1. Later"
+    );
+    eprintln!(
+        "xtask: updates: copy {0}/{1} and {0}/{2} onto the card's {3} partition (docs/bpi-m5.md).",
+        bpim5::DIR,
+        bpim5::KERNEL,
+        bpim5::SYSTEM,
+        bpim5::LABEL
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run(o: &Opts) -> Result<ExitCode, String> {
     let mut o = o.clone();
     if o.board == Board::Rpi3 {
@@ -1291,6 +1485,8 @@ fn main() -> ExitCode {
         "relay" => Some(relay::main(&args[1..])),
         "bench-peer" => Some(benchpeer::main(&args[1..])),
         "rpi3-sd" => Some(rpi3_sd(&args[1..])),
+        "bpi-m5-sd" => Some(bpi_m5_sd(&args[1..])),
+        "bpi-m5-image" => Some(bpi_m5_image(&args[1..])),
         "rpi3-image" => Some(rpi3_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
         "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),

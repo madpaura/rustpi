@@ -17,7 +17,7 @@ static BCM: Once<Bcm2836> = Once::new();
 
 /// Finds the interrupt controller in the device tree and initialises it plus the boot CPU.
 pub fn init(fdt: &Fdt) -> Result<IrqChip, &'static str> {
-    let chip = if let Some(l1) = fdt.find_compatible("brcm,bcm2836-l1-intc").next() {
+    let chip = if let Some(l1) = fdt.find_available("brcm,bcm2836-l1-intc").next() {
         let b = BCM
             .set(Bcm2836::from_dtb(fdt, &l1)?)
             .map_err(|_| "interrupt controller initialised twice")?;
@@ -114,6 +114,24 @@ impl IrqChip {
     pub fn set_target(&self, intid: u32, cpu: usize) {
         if let IrqChip::Gic(g) = self {
             g.set_target(intid, cpu);
+        }
+    }
+
+    /// Whether [`set_pending`](Self::set_pending) works (a GIC; the BCM controllers cannot).
+    pub fn can_set_pending(&self) -> bool {
+        matches!(self, IrqChip::Gic(_))
+    }
+
+    /// Marks SPI `intid` pending by software, so its handler runs as if the device had raised
+    /// it (once, even if it is edge triggered). One register write, no lock: callable with any
+    /// lock held and interrupts masked. Returns `false` where the controller cannot.
+    pub fn set_pending(&self, intid: u32) -> bool {
+        match self {
+            IrqChip::Gic(g) => {
+                g.set_pending(intid);
+                true
+            }
+            IrqChip::Bcm2836(_) => false,
         }
     }
 

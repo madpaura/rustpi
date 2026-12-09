@@ -57,7 +57,19 @@ fn restrict_early_map(
         keep[n] = r;
         n += 1;
     }
-    arch::boot::restrict_early_map(kernel_pa, &keep[..n])
+    // `no-map` reserved memory stays out (as in the final direct map, `mm::init`). More ranges
+    // than this are left to `mm::init` alone.
+    let mut avoid = [(0u64, 0u64); 8];
+    let mut m = 0;
+    for r in fdt
+        .reserved_regions()
+        .filter(|r| r.no_map)
+        .take(avoid.len())
+    {
+        avoid[m] = (r.base, r.size);
+        m += 1;
+    }
+    arch::boot::restrict_early_map(kernel_pa, &keep[..n], &avoid[..m])
 }
 
 /// Rust entry point on the boot CPU, MMU on (boot page tables), IRQs masked.
@@ -69,9 +81,13 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
     // SAFETY: the boot page tables map the 1 GiB block holding the DTB through the direct map;
     // the blob is reserved from the frame allocator and never modified.
     let fdt = unsafe { dtb::init((DIRECT_MAP_BASE + dtb_pa) as *const u8) };
-    console::early_init(fdt.as_ref().ok().copied());
+    console::early_init(fdt.as_ref().ok().copied(), kernel_pa);
     let fdt = fdt.unwrap_or_else(|e| panic!("invalid device tree at {dtb_pa:#x}: {e:?}"));
     let early_map = restrict_early_map(fdt, dtb_pa, kernel_pa);
+    // Where the boot tables could not map the UART (RAM in its GiB: the Pi, the BPI-M5), it is
+    // mapped now that the early map is narrowed: output is immediate from here, not held until
+    // `mm::init`.
+    console::early_attach(fdt, kernel_pa);
     bootargs::init(fdt.bootargs());
     if bootargs::has("debug") {
         console::set_max_level(console::Level::Debug);
@@ -87,9 +103,9 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
         bootargs::get()
     );
     debug!("boot: early map narrowed to RAM: {:?}", early_map);
-    if early_map.kept_whole + early_map.rounded_chunks > 0 {
+    if early_map.kept_whole + early_map.rounded_chunks + early_map.no_map_chunks > 0 {
         warn!(
-            "boot: early map not fully narrowed to RAM ({:?}): device memory may be mapped Normal until the final tables",
+            "boot: early map not fully narrowed to RAM ({:?}): device or no-map memory may be mapped Normal until the final tables",
             early_map
         );
     }

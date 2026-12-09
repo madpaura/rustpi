@@ -36,9 +36,9 @@ pub const fn rstc_full_reset(rstc: u32) -> u32 {
 /// Finds and maps the watchdog. Returns whether one is present.
 pub fn init(fdt: &Fdt) -> bool {
     let node = fdt
-        .find_compatible("brcm,bcm2835-pm-wdt")
+        .find_available("brcm,bcm2835-pm-wdt")
         .next()
-        .or_else(|| fdt.find_compatible("brcm,bcm2835-pm").next());
+        .or_else(|| fdt.find_available("brcm,bcm2835-pm").next());
     let Some(node) = node else { return false };
     let Some((pa, _)) = fdt.translate_reg(&node).next() else {
         warn!("wdt: PM node without a translatable reg");

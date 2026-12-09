@@ -32,7 +32,7 @@ struct Bcm2835Rng {
 /// Maps and starts the RNG, registering it as an entropy source. Returns whether one was found.
 /// Call from thread context (the `rng` late-init stage).
 pub fn init(fdt: &Fdt) -> bool {
-    let Some(node) = fdt.find_compatible("brcm,bcm2835-rng").next() else {
+    let Some(node) = fdt.find_available("brcm,bcm2835-rng").next() else {
         return false;
     };
     let Some((pa, _)) = fdt.translate_reg(&node).next() else {

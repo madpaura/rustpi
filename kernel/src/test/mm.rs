@@ -224,6 +224,69 @@ ktest!(
 );
 
 ktest!(
+    fn direct_map_leaves_no_map_out() {
+        use crate::mm::direct_map_plan_for_test as plan;
+        const M: usize = 1 << 20;
+        // The Banana Pi M5: RAM from 0, the secure monitor's 3 MiB at 80 MiB `no-map`, the
+        // kernel at 128 MiB with 2 MiB of text and rodata.
+        let ram = [(0, 3840 * M)];
+        let (k, ro) = (128 * M, 130 * M);
+        assert_eq!(
+            plan(&ram, &[(80 * M, 83 * M)], k, ro),
+            [
+                (0, 80 * M, false),
+                (83 * M, k, false),
+                (k, ro, true),
+                (ro, 3840 * M, false)
+            ]
+        );
+        // Nothing `no-map` (QEMU, the Pi): the whole of RAM, as before.
+        assert_eq!(
+            plan(&ram, &[], k, ro),
+            [(0, k, false), (k, ro, true), (ro, 3840 * M, false)]
+        );
+        // Overlapping ranges, one across a RAM bank's end, one outside RAM.
+        let banks = [(0, 100 * M), (200 * M, 300 * M)];
+        assert_eq!(
+            plan(
+                &banks,
+                &[
+                    (10 * M, 20 * M),
+                    (15 * M, 30 * M),
+                    (90 * M, 210 * M),
+                    (400 * M, 401 * M)
+                ],
+                k,
+                ro
+            ),
+            [
+                (0, 10 * M, false),
+                (30 * M, 90 * M, false),
+                (210 * M, 300 * M, false)
+            ]
+        );
+        // The live tables: no page of a `no-map` range is mapped, RAM around it is.
+        let fdt = crate::dtb::get();
+        let pt = kernel_space();
+        let (ram0, _) = fdt.memory_regions().next().expect("no RAM");
+        let page = |pa: u64| crate::mm::PhysAddr::new(pa as usize & !(PAGE_SIZE - 1)).to_virt();
+        assert_eq!(pt.count_mapped(page(ram0), PAGE_SIZE), 1);
+        let mut n = 0;
+        for r in fdt.reserved_regions().filter(|r| r.no_map) {
+            let (s, e) = (
+                r.base as usize & !(PAGE_SIZE - 1),
+                (r.base + r.size) as usize,
+            );
+            let len = (e - s).next_multiple_of(PAGE_SIZE);
+            assert_eq!(pt.count_mapped(page(s as u64), len), 0, "{:#x} mapped", s);
+            n += 1;
+        }
+        drop(pt);
+        crate::kprint!("  {} no-map ranges in the device tree\n", n);
+    }
+);
+
+ktest!(
     fn frame_metadata_placement() {
         use crate::mm::place_top_for_test as place;
         const G: usize = 1 << 30;

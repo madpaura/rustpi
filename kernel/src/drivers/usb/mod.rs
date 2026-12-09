@@ -12,7 +12,7 @@ pub mod smsc95xx;
 pub mod storage;
 
 use crate::drivers::bcm2835_mbox;
-use crate::dtb::{self, Fdt};
+use crate::dtb::{self, Fdt, Node};
 use crate::mm::mmio::MmioRegion;
 use crate::{irq, mm, sched, warn};
 
@@ -23,10 +23,7 @@ const POWER_USB_HCD: u32 = 3;
 /// Finds the controller and starts the `usb` thread. Thread context, never blocks for long.
 pub fn init() {
     let fdt = dtb::get();
-    let Some(node) = COMPATIBLE
-        .iter()
-        .find_map(|c| fdt.find_compatible(c).next())
-    else {
+    let Some(node) = host_controller(fdt) else {
         return;
     };
     let Some((pa, len)) = fdt.translate_reg(&node).next() else {
@@ -88,9 +85,18 @@ fn usb_irq(_intid: u32, _ctx: usize) {
     }
 }
 
+/// The first controller this host stack may take: available ([`Fdt::is_available`]) and not
+/// wired as a device-only port. `dr_mode = "peripheral"` is the Banana Pi M5's DWC2 (the device
+/// side of its OTG port; its host ports are on a DWC3/xHCI this stack does not drive); `"host"`,
+/// `"otg"` or no `dr_mode` (the Raspberry Pi's trees) is a host.
+fn host_controller(fdt: &Fdt) -> Option<Node<'_>> {
+    COMPATIBLE.iter().find_map(|c| {
+        fdt.find_available(c)
+            .find(|n| n.prop_str("dr_mode") != Some("peripheral"))
+    })
+}
+
 /// Whether the device tree has a USB controller this stack drives.
 pub fn present(fdt: &Fdt) -> bool {
-    COMPATIBLE
-        .iter()
-        .any(|c| fdt.find_compatible(c).next().is_some())
+    host_controller(fdt).is_some()
 }

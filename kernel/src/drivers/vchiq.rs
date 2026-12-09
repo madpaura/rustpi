@@ -788,9 +788,9 @@ fn for_each_range(
 pub(crate) fn dma_bus(pa: u64) -> Option<u32> {
     let fdt = dtb::get();
     let node = fdt
-        .find_compatible("brcm,bcm2835-vchiq")
+        .find_available("brcm,bcm2835-vchiq")
         .next()
-        .or_else(|| fdt.find_compatible("brcm,bcm2836-vchiq").next())?;
+        .or_else(|| fdt.find_available("brcm,bcm2836-vchiq").next())?;
     dtb::dma_address(fdt, &node, pa).and_then(|b| u32::try_from(b).ok())
 }
 
@@ -810,9 +810,9 @@ pub fn init() {
     }
     let fdt = dtb::get();
     let Some(node) = fdt
-        .find_compatible("brcm,bcm2835-vchiq")
+        .find_available("brcm,bcm2835-vchiq")
         .next()
-        .or_else(|| fdt.find_compatible("brcm,bcm2836-vchiq").next())
+        .or_else(|| fdt.find_available("brcm,bcm2836-vchiq").next())
     else {
         return;
     };

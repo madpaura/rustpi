@@ -39,7 +39,7 @@ static GIC: Once<Gic> = Once::new();
 /// Finds the interrupt controller in the device tree and initialises the distributor plus the
 /// boot CPU's interface.
 pub fn init(fdt: &Fdt) -> Result<&'static Gic, &'static str> {
-    let gic = if let Some(node) = fdt.find_compatible("arm,gic-v3").next() {
+    let gic = if let Some(node) = fdt.find_available("arm,gic-v3").next() {
         Gic::V3(v3::GicV3::new(&node)?)
     } else if let Some(node) = [
         "arm,cortex-a15-gic",
@@ -48,7 +48,7 @@ pub fn init(fdt: &Fdt) -> Result<&'static Gic, &'static str> {
         "arm,cortex-a7-gic",
     ]
     .iter()
-    .find_map(|c| fdt.find_compatible(c).next())
+    .find_map(|c| fdt.find_available(c).next())
     {
         Gic::V2(v2::GicV2::new(&node)?)
     } else {

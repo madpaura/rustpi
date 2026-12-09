@@ -125,10 +125,10 @@ fn timer_irq(_intid: u32, _ctx: usize) {
 pub fn init(fdt: &Fdt) {
     // The Pi's device tree says "arm,armv7-timer" for the same architected timer.
     let node = fdt
-        .find_compatible("arm,armv8-timer")
+        .find_available("arm,armv8-timer")
         .next()
-        .or_else(|| fdt.find_compatible("arm,armv7-timer").next())
-        .expect("no arm,armv8-timer node in device tree");
+        .or_else(|| fdt.find_available("arm,armv7-timer").next())
+        .expect("no available arm,armv8-timer node in device tree");
     // interrupts: secure phys, non-secure phys, virtual, hypervisor.
     let spec =
         crate::dtb::irq_spec(fdt, &node, 2).expect("timer node without virtual timer interrupt");

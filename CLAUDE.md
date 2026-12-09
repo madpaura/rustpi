@@ -155,6 +155,17 @@ only on context switch between user threads.
 - Devices: PL011 UART (serial console / log), GIC (v2 and/or v3, whatever HVF + TCG require), ARM generic
   timer, PSCI (power off, reset, secondary CPUs), virtio-mmio transport with virtio-gpu, virtio-input
   (keyboard + tablet), virtio-blk, virtio-rng, virtio-net, PL031 RTC. Later: virtio-sound.
+- A probe uses a device only if its node is available (`Fdt::find_available`: `status` of the node and its
+  ancestors), with the documented Pi exceptions; `no-map` reserved memory is never mapped; a bus without
+  `dma-ranges` has bus address = physical address.
+- The console UART is the one `/chosen/stdout-path` names, of a kind `kernel/src/console/uart.rs` drives:
+  PL011, or the Amlogic UART (`console/meson.rs`, no emulator: see its docs for what it relies on). A tree
+  with no such console means no UART (log history only), never a fallback address. Where the boot tables
+  cannot reach the UART (RAM in its 1 GiB block: the Pi, the BPI-M5) it is mapped as one device page right
+  after the early map is narrowed (`console::early_attach`), so output is live before `mm::init`.
+- Banana Pi BPI-M5 (Amlogic S905X3; work in progress, no QEMU model): booted by mainline U-Boot's `booti`
+  with U-Boot's own device tree; console and entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`)
+  so far. Facts with their sources: `docs/bpi-m5-port.md`; user guide: `docs/bpi-m5.md`.
 - PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every
@@ -175,7 +186,8 @@ only on context switch between user threads.
 Small monolithic kernel with a handle-based object model (drivers live in the kernel; policy lives in
 userspace).
 
-- **Memory**: 4 KiB pages, 48-bit VA. Kernel in the upper half (TTBR1) with a direct map of physical RAM;
+- **Memory**: 4 KiB pages, 48-bit VA. Kernel in the upper half (TTBR1) with a direct map of physical RAM
+  (less the device tree's `no-map` reserved memory, which is never mapped);
   each process owns a lower-half address space (TTBR0, ASID-tagged). W^X everywhere; kernel text read-only.
   Physical frames: a buddy allocator (`mm/buddy.rs`, `mm/frame.rs`); user pages come from it directly. Kernel
   pages (heap slabs, page tables, kernel stacks, VMO tree nodes) come from `mm/kpage.rs`: 2 MiB arenas taken at
@@ -254,8 +266,10 @@ userspace).
   readiness batches and `NET_SOCKETS` work in page-sized pieces; loopback segments shrink to a page when no
   larger block is free.
 - **Randomness** (`kernel/src/random.rs`): one kernel CSPRNG (`vibe_crypto::rand::Csprng`, ChaCha20 with
-  fast key erasure) seeded from virtio-rng (`drivers/entropy.rs`) on first use and reseeded at most once a
-  minute; each request expands a one-use key outside the lock. `RANDOM` (160) fills a user buffer
+  fast key erasure) seeded from the machine's entropy source (`drivers/entropy.rs`: virtio-rng, the Pi's
+  `bcm2835_rng`, or the BPI-M5's `meson_rng`: one 32-bit register with no status bit, so every 32 bytes are
+  the SHA-256 of 64 health-checked readings and a generator that looks dead is never registered; its clock
+  gate through `meson_clk`) on first use and reseeded at most once a minute; each request expands a one-use key outside the lock. `RANDOM` (160) fills a user buffer
   (`vibe_rt::random::fill`). It **fails closed**: no entropy source, `UNSUPPORTED`, never weak bytes. Kernel
   code takes randomness from `random::fill`, not from the entropy driver. The network stack gets two separate
   draws: its ISN/port SipHash key and the seed of the generator for values sent in the clear (`vibe_net::rng`).
@@ -608,6 +622,10 @@ cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release
                              # a blank vibeOS data partition (MBR type 0xda) that the SD driver extends to the end of
                              # the card at first boot (only while blank and last) before it is formatted as /data
 cargo xtask rpi3-flash /dev/sdX   # build it and write it to a removable, unmounted disk (Linux; asks first)
+cargo xtask bpi-m5-sd DIR    # Banana Pi BPI-M5 (WIP): extlinux/extlinux.conf + rustpi/{Image,system.img} for a card
+                             # that already boots mainline U-Boot (docs/bpi-m5.md); U-Boot's own device tree
+cargo xtask bpi-m5-image --bootloader FILE   # BPI-M5 card image rustpi-bpi-m5.img(.gz): the user's boot chain
+                             # (Armbian .img/.img.xz, card dump or u-boot.bin.sd.bin; never in the repo) + FAT32 boot partition
 cargo xtask input --pi HOST "move 35 1047; click; type settings; key enter"   # mouse/keyboard for a board built
                              # with --remote-input (compositor debug server, port 7070, no authentication)
 cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222) forwarded; authorizes FILE.pub

@@ -107,12 +107,15 @@ pub fn irq_spec(fdt: &Fdt, node: &Node, index: usize) -> Option<IrqSpec> {
 }
 
 /// The address a DMA master on `node`'s bus uses for physical address `pa`: the parent bus's
-/// `dma-ranges` (child = bus address, parent = CPU physical address). Without `dma-ranges` the
-/// Raspberry Pi's 0xc000_0000 alias (the uncached view the VideoCore and the USB controller use).
+/// `dma-ranges` (child = bus address, parent = CPU physical address). Without `dma-ranges`, or
+/// with an empty one, the bus address is the physical address (the device tree's rule). The
+/// Raspberry Pi's 0xc000_0000 alias (the uncached view the VideoCore and its USB controller use)
+/// comes from its `/soc` `dma-ranges`, in the firmware's tree and in xtask's (`rpi3::tree`).
 pub fn dma_address(fdt: &Fdt, node: &Node, pa: u64) -> Option<u64> {
     let bus = fdt.parent_of(node)?;
-    let Some(ranges) = bus.prop("dma-ranges") else {
-        return Some(0xc000_0000 + pa);
+    let ranges = match bus.prop("dma-ranges") {
+        None | Some([]) => return Some(pa),
+        Some(r) => r,
     };
     let (cac, csc) = bus.child_cells();
     let pac = fdt.parent_of(&bus).map_or(2, |p| p.child_cells().0);

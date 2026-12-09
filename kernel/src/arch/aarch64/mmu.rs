@@ -91,6 +91,19 @@ pub const fn desc_addr(desc: u64) -> u64 {
     desc & ADDR_MASK
 }
 pub const BOOT_DEVICE_BLOCK: u64 = DESC_BLOCK | (MT_DEVICE_NGNRNE << ATTR_SHIFT) | AF | PXN | UXN;
+/// Early 4 KiB page of device memory (same attributes as [`BOOT_DEVICE_BLOCK`]): the early
+/// console's UART where the boot tables cannot map a whole device block.
+pub const BOOT_DEVICE_PAGE: u64 = DESC_PAGE | (MT_DEVICE_NGNRNE << ATTR_SHIFT) | AF | PXN | UXN;
+
+/// Whether `desc` (a level 0..2 entry) points to a next-level table.
+pub const fn is_table_desc(desc: u64) -> bool {
+    desc & DESC_TYPE_MASK == DESC_TABLE
+}
+
+/// Whether `desc` is invalid (maps nothing).
+pub const fn is_invalid_desc(desc: u64) -> bool {
+    desc & DESC_VALID == 0
+}
 
 /// Above this many pages a range operation flushes the whole ASID / TLB instead of per page.
 const TLB_FLUSH_ALL_THRESHOLD: usize = 32;

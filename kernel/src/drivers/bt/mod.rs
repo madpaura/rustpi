@@ -41,7 +41,7 @@ static UART: Once<Uart> = Once::new();
 pub fn takes_uart() -> bool {
     bootargs::value("bt").is_some_and(|v| v == "on")
         && dtb::get()
-            .find_compatible("brcm,bcm2835-gpio")
+            .find_available("brcm,bcm2835-gpio")
             .next()
             .is_some()
 }
@@ -64,7 +64,7 @@ fn bt_irq(_intid: u32, _ctx: usize) {
 
 fn thread() {
     let fdt = dtb::get();
-    let Some(node) = fdt.find_compatible("arm,pl011").next() else {
+    let Some(node) = fdt.find_available("arm,pl011").next() else {
         warn!("bt: no PL011 in the device tree");
         return;
     };

@@ -12,6 +12,8 @@
 //!   allocates.
 //! * [`bcm2835_rng`] / [`bcm2835_wdt`] — Raspberry Pi hardware RNG (entropy) and PM watchdog (reset /
 //!   power off without PSCI).
+//! * [`meson_rng`] / [`meson_clk`] — Banana Pi BPI-M5 (Amlogic S905X3) hardware RNG (entropy) and
+//!   the peripheral clock gates its drivers switch on.
 //! * [`rtc`] — wall-clock time from the PL031 real-time clock, when present.
 //! * [`pci`] — PCI host bridges (ECAM), enumeration, BAR assignment, INTx and MSI-X.
 //! * [`virtio`] — the virtio-mmio and virtio-pci transports, split virtqueues and the
@@ -41,6 +43,8 @@ pub mod fw_cfg;
 mod gfxdemo;
 pub mod input;
 pub mod lfb;
+pub mod meson_clk;
+pub mod meson_rng;
 pub mod net;
 pub mod observer;
 pub mod partition;

@@ -93,6 +93,10 @@ Every driver below was written for this port, in Rust:
 ### What you need
 
 - A **Raspberry Pi 3 Model B** (the B+ and other models are not supported yet; Pi 4 and 5 are next)
+  - Work in progress: the **Banana Pi BPI-M5** (Amlogic S905X3), to a serial shell and a picture
+    only: `cargo xtask bpi-m5-image --bootloader Armbian_...Bananapim5...img.xz` makes a card
+    image with the bootloader taken from an Armbian image you downloaded (or `bpi-m5-sd` for a
+    card that already boots U-Boot): [BPI-M5 guide](docs/bpi-m5.md)
 - A microSD card of 1 GB or more (everything on it is erased)
 - An HDMI screen, and a USB keyboard and mouse (Bluetooth ones can be paired later)
 

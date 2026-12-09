@@ -36,11 +36,7 @@ pub fn init() {
     // WiFi chip); mainline calls it "brcm,bcm2835-sdhci".
     let node = ["brcm,bcm2835-mmc", "brcm,bcm2835-sdhci"]
         .iter()
-        .flat_map(|c| fdt.find_compatible(c))
-        .find(|n| {
-            n.prop_str("status")
-                .is_none_or(|s| s == "okay" || s == "ok")
-        });
+        .find_map(|c| fdt.find_available(c).next());
     let Some(node) = node else { return };
     let Some((pa, _)) = fdt.translate_reg(&node).next() else {
         warn!("wifi: controller without a translatable reg");

@@ -28,6 +28,14 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "virtio",
         run: crate::drivers::virtio::init,
     },
+    // Right after virtio-rng's stage: the M5's only entropy source, in place before storage,
+    // USB and the network ask for randomness.
+    InitStage {
+        name: "meson-rng",
+        run: || {
+            crate::drivers::meson_rng::init(crate::dtb::get());
+        },
+    },
     InitStage {
         name: "partitions",
         run: crate::drivers::partition::init,

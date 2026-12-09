@@ -28,6 +28,11 @@
 //!   the root. An empty `ranges` is the identity mapping; an **absent** `ranges` on a non-root
 //!   bus, an address outside every range, or unsupported cell counts (more than 2) make the
 //!   address untranslatable (`None` / skipped), never silently wrong.
+//!
+//! A `find_compatible` hit is not permission to touch the device: [`Node::is_available`] reads
+//! the node's `status`, [`Fdt::is_available`] also that of every ancestor, and
+//! [`Fdt::find_available`] is `find_compatible` keeping only usable nodes.
+//! [`Fdt::reserved_regions`] says which reserved ranges are `no-map` (never to be mapped).
 
 #![no_std]
 
@@ -178,6 +183,13 @@ impl<'d> Fdt<'d> {
     /// Nodes whose `compatible` list contains `compat`.
     pub fn find_compatible<'a>(&'a self, compat: &'a str) -> impl Iterator<Item = Node<'a>> + 'a {
         self.nodes().filter(move |n| n.is_compatible(compat))
+    }
+
+    /// [`Fdt::find_compatible`] restricted to the nodes an OS may use ([`Fdt::is_available`]):
+    /// what a driver should probe.
+    pub fn find_available<'a>(&'a self, compat: &'a str) -> impl Iterator<Item = Node<'a>> + 'a {
+        self.find_compatible(compat)
+            .filter(move |n| self.is_available(n))
     }
 
     /// Node by absolute path, e.g. `/chosen` or `/cpus/cpu@0`. A component without `@unit`
@@ -335,11 +347,41 @@ impl<'d> Fdt<'d> {
 
     /// `reg` ranges of the children of `/reserved-memory`.
     pub fn reserved_memory<'a>(&'a self) -> impl Iterator<Item = (u64, u64)> + 'a {
+        self.reserved_regions().map(|r| (r.base, r.size))
+    }
+
+    /// Every `reg` range of the children of `/reserved-memory`, with the child's `no-map` flag.
+    /// Dynamic regions (only `size`, placed by an OS allocator) have no `reg` and are not
+    /// listed. A child's `status` is ignored: keeping a disabled region away from the allocator
+    /// is the safe reading.
+    pub fn reserved_regions<'a>(&'a self) -> impl Iterator<Item = ReservedRegion> + 'a {
         self.find_path("/reserved-memory")
             .into_iter()
             .flat_map(|n| n.children())
-            .flat_map(|c| c.reg())
+            .flat_map(|c| {
+                let no_map = c.prop("no-map").is_some();
+                c.reg()
+                    .map(move |(base, size)| ReservedRegion { base, size, no_map })
+            })
     }
+
+    /// Whether `node` may be used: it and every ancestor are [`Node::is_available`] (the
+    /// children of a disabled bus or controller are not usable either, whatever their own
+    /// `status`). One scan from the root; `false` when `node` is not in this tree.
+    pub fn is_available<'a>(&'a self, node: &Node<'a>) -> bool {
+        self.ancestry(node)
+            .is_some_and(|a| a.nodes[..=a.depth].iter().flatten().all(Node::is_available))
+    }
+}
+
+/// One `reg` range of a `/reserved-memory` child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservedRegion {
+    pub base: u64,
+    pub size: u64,
+    /// The node has `no-map`: the OS must not map the range at all (typically the secure
+    /// monitor's memory, where a speculative access from the normal world can be fatal).
+    pub no_map: bool,
 }
 
 /// Path from the root to a node: `nodes[0..=depth]`.
@@ -480,6 +522,16 @@ impl<'a> Node<'a> {
 
     pub fn is_compatible(&self, compat: &str) -> bool {
         self.prop_strs("compatible").any(|c| c == compat)
+    }
+
+    /// Whether the node's own `status` lets an OS use the device: absent, `"okay"` or `"ok"`.
+    /// Anything else (`"disabled"`, `"reserved"`, `"fail"`, `"fail-sss"`, a value that is not a
+    /// string) means hands off. Ancestors are not looked at: see [`Fdt::is_available`].
+    pub fn is_available(&self) -> bool {
+        match self.prop("status") {
+            None => true,
+            Some(v) => matches!(cstr(v, 0), Some("okay" | "ok")),
+        }
     }
 
     /// `#address-cells`/`#size-cells` this node declares for its children.

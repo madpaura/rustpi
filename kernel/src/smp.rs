@@ -89,12 +89,20 @@ pub fn init() {
     }
 }
 
-/// Whether the 8 bytes at `pa` are RAM (so the direct map reaches them).
+/// Whether the 8 bytes at `pa` are RAM the direct map reaches (not `no-map` reserved memory,
+/// which `mm::init` leaves unmapped page by page).
 fn in_ram(fdt: &dtb::Fdt, pa: u64) -> bool {
+    let (page, page_end) = (
+        pa & !(mm::PAGE_SIZE as u64 - 1),
+        (pa | (mm::PAGE_SIZE as u64 - 1)).saturating_add(1),
+    );
     pa.is_multiple_of(8)
         && fdt
             .memory_regions()
             .any(|(b, s)| pa >= b && pa + 8 <= b + s)
+        && !fdt
+            .reserved_regions()
+            .any(|r| r.no_map && page < r.base.saturating_add(r.size) && r.base < page_end)
 }
 
 /// Releases a spin-table CPU. The CPU is parked (any EL, MMU off) in a `wfe` loop re-reading

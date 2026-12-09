@@ -68,7 +68,7 @@ static MBOX: Once<Mailbox> = Once::new();
 /// Maps the mailbox, if the device tree has one, and enables its reply interrupt. Thread context
 /// (late init, before the display stage).
 pub fn init(fdt: &Fdt) -> bool {
-    let Some(node) = fdt.find_compatible("brcm,bcm2835-mbox").next() else {
+    let Some(node) = fdt.find_available("brcm,bcm2835-mbox").next() else {
         return false;
     };
     let Some((pa, _)) = fdt.translate_reg(&node).next() else {

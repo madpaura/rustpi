@@ -197,6 +197,45 @@ fn place_top(ram: &[(usize, usize)], holes: &[(usize, usize)], need: usize) -> O
     best
 }
 
+/// The direct map's pieces: every RAM range (`ram`, sorted) less the `no-map` reserved ranges
+/// (`no_map`, sorted, page aligned), with the kernel's text and rodata `[kernel_pa, ro_end_pa)`
+/// read-only (W^X across aliases) and the rest read-write. `f(start, end, flags)` per piece.
+fn direct_map_plan(
+    ram: &[(usize, usize)],
+    no_map: &[(usize, usize)],
+    kernel_pa: usize,
+    ro_end_pa: usize,
+    mut f: impl FnMut(usize, usize, MapFlags),
+) {
+    for &(s, e) in ram {
+        subtract(s, e, no_map, |s, e| {
+            let mut map = |s: usize, e: usize, flags| {
+                if s < e {
+                    f(s, e, flags);
+                }
+            };
+            map(s, e.min(kernel_pa), MapFlags::RW);
+            map(s.max(kernel_pa), e.min(ro_end_pa), MapFlags::READ);
+            map(s.max(ro_end_pa), e, MapFlags::RW);
+        });
+    }
+}
+
+/// Self-tests of the direct map's plan: `(start, end, read_only)` per piece.
+#[cfg(feature = "selftest")]
+pub fn direct_map_plan_for_test(
+    ram: &[(usize, usize)],
+    no_map: &[(usize, usize)],
+    kernel_pa: usize,
+    ro_end_pa: usize,
+) -> alloc::vec::Vec<(usize, usize, bool)> {
+    let mut v = alloc::vec::Vec::new();
+    direct_map_plan(ram, no_map, kernel_pa, ro_end_pa, |s, e, f| {
+        v.push((s, e, f == MapFlags::READ))
+    });
+    v
+}
+
 const fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
 }
@@ -248,6 +287,34 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         reserved.push_reserved(s, e);
     }
     reserved.sort();
+    // `no-map` reserved memory (the secure monitor's RAM on Amlogic boards): reserved above
+    // like any other, and also left out of the direct map, so the CPU never reaches it, not
+    // even speculatively (a normal-world access to secure RAM can raise an SError).
+    let mut no_map = Ranges::<16>::new();
+    for r in fdt.reserved_regions().filter(|r| r.no_map) {
+        let (s, e) = page_out(r.base, r.base.saturating_add(r.size));
+        no_map.push_reserved(s, e);
+    }
+    no_map.sort();
+    let dtb_end = dtb_pa + fdt.total_size();
+    for &(s, e) in no_map.as_slice() {
+        let hit = |a: usize, b: usize| a < e && s < b;
+        assert!(
+            !hit(kernel_pa, kernel_end_pa) && !hit(dtb_pa, dtb_end),
+            "mm: the kernel or the device tree was loaded inside no-map reserved memory {s:#x}..{e:#x}"
+        );
+        if let Some((is, ie)) = fdt.initrd() {
+            assert!(
+                !hit(is as usize, ie as usize),
+                "mm: the initrd was loaded inside no-map reserved memory {s:#x}..{e:#x}"
+            );
+        }
+        crate::info!(
+            "mm: {:#x}..{:#x} is no-map reserved memory: not mapped",
+            s,
+            e
+        );
+    }
 
     // Early bump allocator: right after the image, inside the boot-mapped 1 GiB block, below
     // the next reserved range and inside the RAM region holding the kernel.
@@ -270,18 +337,16 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     // Final kernel page tables.
     let mut kpt = PageTable::new_kernel().expect("mm: no memory for kernel page table");
     let ro_end_pa = kernel_pa + (rodata_end() - kstart());
-    for &(s, e) in ram.as_slice() {
-        let mut map = |s: usize, e: usize, flags| {
-            if s < e {
-                kpt.map_huge(PhysAddr::new(s).to_virt(), PhysAddr::new(s), e - s, flags)
-                    .expect("mm: direct map");
-            }
-        };
-        // Kernel text/rodata are aliased read-only in the direct map (W^X across aliases).
-        map(s, e.min(kernel_pa), MapFlags::RW);
-        map(s.max(kernel_pa), e.min(ro_end_pa), MapFlags::READ);
-        map(s.max(ro_end_pa), e, MapFlags::RW);
-    }
+    direct_map_plan(
+        ram.as_slice(),
+        no_map.as_slice(),
+        kernel_pa,
+        ro_end_pa,
+        |s, e, flags| {
+            kpt.map_huge(PhysAddr::new(s).to_virt(), PhysAddr::new(s), e - s, flags)
+                .expect("mm: direct map");
+        },
+    );
     let sections = [
         (kstart(), text_end(), MapFlags::RX),
         (text_end(), rodata_end(), MapFlags::READ),
@@ -296,8 +361,11 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     vm::set_kernel_space(kpt);
 
     // Translated through the buses' `ranges` (the Pi describes its UART at a bus address).
-    let (upa, ulen) = crate::console::uart_from_dtb(fdt).unwrap_or((0x0900_0000, 0x1000));
-    let uart = vm::ioremap(upa, ulen.max(0x1000)).expect("mm: ioremap console");
+    // No console UART the console drives: none is mapped (output goes to the log history).
+    let uart = crate::console::uart_from_dtb(fdt).map(|u| {
+        let regs = vm::ioremap(u.pa, u.len.max(0x1000)).expect("mm: ioremap console");
+        (u.kind, regs)
+    });
     let empty = frame::alloc_zeroed_frame().expect("mm: no memory for empty TTBR0");
     vm::set_empty_ttbr0(empty.as_u64());
     crate::console::swap_uart(uart, || {

@@ -279,6 +279,9 @@ fn ram_buffers(mode: ModeInfo) -> Option<([Framebuffer; 2], [u32; 2])> {
 impl Hvs {
     fn new(mode: ModeInfo) -> Result<Hvs, &'static str> {
         let fdt = dtb::get();
+        // `status` deliberately not checked: the firmware's tree says "disabled" for the HVS
+        // and PixelValve 2 (they are Linux's vc4 driver's to take; the firmware drives the
+        // display without it). Only a Pi's tree has these compatibles.
         let hvs_node = fdt
             .find_compatible("brcm,bcm2835-hvs")
             .next()

@@ -29,7 +29,7 @@ static RTC: Once<Rtc> = Once::new();
 /// `LATE_INIT` stage: finds and maps the PL031.
 pub fn init() {
     let fdt = dtb::get();
-    let Some(node) = fdt.find_compatible("arm,pl031").next() else {
+    let Some(node) = fdt.find_available("arm,pl031").next() else {
         info!("rtc: no PL031, wall clock unavailable");
         return;
     };

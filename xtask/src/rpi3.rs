@@ -539,6 +539,82 @@ mod tests {
         assert_eq!(soc.prop("dma-ranges").map(<[u8]>::len), Some(12));
     }
 
+    /// The kernel's `dtb::dma_address` reads the parent bus's `dma-ranges` and, without one, takes
+    /// bus address = physical address. Both Pi trees (the one this file generates for QEMU and the
+    /// firmware's) must therefore describe the VideoCore's 0xc000_0000 alias on `/soc`, the bus
+    /// of every node the kernel asks for a DMA address; and the nodes the kernel probes with a
+    /// `status` check must be available in them.
+    #[test]
+    fn pi_trees_dma_ranges_and_status() {
+        let firmware = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../firmware/rpi3/boot/bcm2710-rpi-3-b.dtb"),
+        )
+        .expect("firmware/rpi3/boot/bcm2710-rpi-3-b.dtb");
+        let generated = tree().to_blob();
+        // The callers of dtb::dma_address: mailbox, USB, VCHIQ, HVS.
+        let dma = [
+            "brcm,bcm2835-mbox",
+            "brcm,bcm2835-usb",
+            "brcm,bcm2708-usb",
+            "brcm,bcm2835-vchiq",
+            "brcm,bcm2835-hvs",
+        ];
+        // Probed with Fdt::find_available (I2C, SPI, PWM, HVS are deliberately not: the
+        // firmware's tree has them "disabled").
+        let gated = [
+            "brcm,bcm2836-l1-intc",
+            "brcm,bcm2836-armctrl-ic",
+            "arm,armv7-timer",
+            "brcm,bcm2835-mbox",
+            "brcm,bcm2835-gpio",
+            "brcm,bcm2835-rng",
+            "brcm,bcm2835-pm-wdt",
+            "brcm,bcm2835-sdhost",
+            "arm,pl011",
+        ];
+        for (name, blob, need) in [
+            (
+                "firmware",
+                &firmware[..],
+                &["brcm,bcm2835-vchiq", "brcm,bcm2835-mmc"][..],
+            ),
+            ("generated", &generated[..], &["brcm,bcm2835-sdhci"][..]),
+        ] {
+            let f = Fdt::new(blob).unwrap();
+            let mut seen = 0;
+            for c in dma {
+                for n in f.find_compatible(c) {
+                    let bus = f.parent_of(&n).unwrap();
+                    assert_eq!(bus.name(), "soc", "{name}: {c}");
+                    let r = bus.prop("dma-ranges").expect("dma-ranges on /soc");
+                    // <child parent size>, 1 cell each: the first maps RAM at 0 to 0xc000_0000.
+                    let cell =
+                        |i: usize| u32::from_be_bytes(r[4 * i..4 * i + 4].try_into().unwrap());
+                    assert_eq!((cell(0), cell(1)), (0xc000_0000, 0), "{name}");
+                    assert!(
+                        cell(2) >= 0x3c00_0000,
+                        "{name}: dma-ranges size {:#x}",
+                        cell(2)
+                    );
+                    seen += 1;
+                }
+            }
+            assert!(seen >= 2, "{name}: {seen} DMA masters");
+            for c in gated.iter().chain(need) {
+                assert!(
+                    f.find_available(c).next().is_some(),
+                    "{name}: no available {c}"
+                );
+            }
+            // The DWC2 host driver's choice: available, not a device-only port.
+            let usb = ["brcm,bcm2835-usb", "brcm,bcm2708-usb"]
+                .iter()
+                .find_map(|c| f.find_available(c).next())
+                .unwrap_or_else(|| panic!("{name}: no USB controller"));
+            assert_ne!(usb.prop_str("dr_mode"), Some("peripheral"), "{name}");
+        }
+    }
+
     #[test]
     fn sd_layout_and_missing_firmware() {
         let base = std::env::temp_dir().join(format!("vibe-rpi3-sd-{}", std::process::id()));

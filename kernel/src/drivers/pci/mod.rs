@@ -315,7 +315,7 @@ pub fn init() {
     let fdt = dtb::get();
     let mut hosts = Vec::new();
     let mut devs: Vec<PciDevice> = Vec::new();
-    for node in fdt.find_compatible("pci-host-ecam-generic") {
+    for node in fdt.find_available("pci-host-ecam-generic") {
         let Some(h) = Host::from_node(fdt, &node) else {
             warn!("pci: {}: unusable host bridge node", node.name());
             continue;

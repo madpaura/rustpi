@@ -565,7 +565,7 @@ fn grow_data_partition(card: &SdCard, mbr: &mut [u8], blocks: u64) {
 /// the clock divider needs the core clock). Thread context.
 pub fn init() {
     let fdt = dtb::get();
-    let Some(node) = fdt.find_compatible("brcm,bcm2835-sdhost").next() else {
+    let Some(node) = fdt.find_available("brcm,bcm2835-sdhost").next() else {
         return;
     };
     let Some((pa, _)) = fdt.translate_reg(&node).next() else {
