@@ -1,14 +1,30 @@
 # RustPi
 
-**vibeOS on the Raspberry Pi 3** — an OS for Raspberry Pi, written in Rust.
+**vibeOS on the Raspberry Pi 3**: an operating system for the Raspberry Pi, written from scratch in Rust.
 
 ![The RustPi desktop on a Raspberry Pi 3 Model B](docs/media/rustpi-desktop.png)
 
 RustPi is a port of [vibeOS](https://github.com/DimitriFourny/vibeOS) (upstream, MIT) to real
 hardware: a Raspberry Pi 3 Model B (BCM2837, four Cortex-A53 cores, 1 GiB). It boots from its
-own SD card (or next to Raspberry Pi OS on a shared one) to a full desktop: like vibeOS, it uses
-no third-party code (the Pi's own closed firmware files aside). The port was written by **Claude Opus 5.5** in Claude Code, directed
-and tested on the bench Pi by Vishwa.
+own SD card to a full desktop with WiFi, Bluetooth, USB, SSH and hardware-decoded 1080p video.
+Like vibeOS, it uses no third-party code (the Pi's own closed firmware files aside). The port was
+written by **Claude Opus 5.5** in Claude Code, directed and tested on the bench Pi by Vishwa.
+
+- [Videos](#videos)
+- [On the Pi](#on-the-pi): boot times, performance, hardware support
+- [Getting started](#getting-started): install from the release image, or build from source
+- [Development](#development): QEMU, the JTAG loop, tests
+- [The port in numbers](#the-port-in-numbers)
+- [Releases](#releases)
+
+## Videos
+
+| [![Trailer (2:30)](docs/media/rustpi-video-trailer.jpg)](https://youtu.be/5s2JxWBVrAY) | [![Full demo (11:41)](docs/media/rustpi-video-demo.jpg)](https://youtu.be/K5FAeUllJmw) |
+|---|---|
+| **[Trailer](https://youtu.be/5s2JxWBVrAY)** (2:30): from first boot to HD video | **[Full demo](https://youtu.be/K5FAeUllJmw)** (11:41): every feature, in chapters |
+
+Also as a [one-minute Short](https://youtube.com/shorts/V4m-hCZXhvA). Video clips in the demos:
+Big Buck Bunny and Sintel, © Blender Foundation (CC BY 3.0).
 
 <p align="center">
   <img src="docs/media/rustpi-boot.gif" alt="The RustPi boot animation: the cog, the raspberry, the wordmark" width="480">
@@ -16,44 +32,81 @@ and tested on the bench Pi by Vishwa.
 
 ## On the Pi
 
+### Boot
+
 Measured on the bench Pi 3B booted from its card (kernel entry = 0):
 
-| | |
+| Milestone | Time |
 |---|---|
 | All four CPUs online | 0.09 s |
 | Kernel ready, first program running | 0.98 s |
-| USB stick mounted as `/data` | 1.8 s |
+| Desktop on screen | **2.6 s** (5.8 s with a 4K photo as wallpaper) |
 | WiFi joined (saved network), address by DHCP | 5.3 s, 6.5 s |
-| Desktop on screen (the boot animation ends as soon as the desktop is ready) | 2.6 s (5.8 s with a 4K photo as wallpaper) |
 
-What runs on the board, every driver written for this port:
+### Performance
 
-| | |
+Measured with `bench` (release build, RustPi 0.7.1, Raspberry Pi 3 Model B Rev 1.2). Run it
+yourself: `bench` in a terminal, or the Benchmark app.
+
+| Area | Measurement | Result |
+|---|---|---|
+| CPU | SHA-256, 1 core / 4 cores together | 38.8 MB/s / 155 MB/s (3.99× scaling) |
+| CPU | inflate (gzip decompression), 1 core | 72.6 MB/s |
+| CPU | sort 1M u32 keys, 1 core | 9.10 Mkeys/s |
+| Memory | read / fill / copy 64 MiB, 1 core | 1.92 / 1.52 / 0.97 GB/s |
+| Memory | load latency L1 / L2 / RAM | 5.83 / 17.7 / 194 ns |
+| System | null system call | 216 ns |
+| System | channel round trip, across CPUs | 8.89 µs |
+| System | thread start + join / process start + exit + wait | 30 µs / 0.07 ms |
+| Disk | sequential read / write + sync (USB 2.0 stick as `/data`) | 30.6 / 6.78 MB/s |
+| Disk | create 1000 files of 1 KiB | 16,217 files/s |
+| Network | TCP loopback | 62.5 MB/s, 10,012 connections/s |
+| Network | TCP over WiFi to a PC: download / upload | 28.0 / 17.9 Mbit/s |
+| Crypto | ChaCha20-Poly1305 (TLS, SSH) / AES-128-GCM | 73.5 / 18.3 MB/s |
+| Crypto | X25519 / Ed25519 sign / Ed25519 verify | 1911 / 1675 / 1548 ops/s |
+| Graphics | window blend, full frame: scalar / NEON | 60.1 / 113 Mpx/s |
+| Graphics | translucent fill, full frame: scalar / NEON | 99.0 / 218 Mpx/s |
+| Video | H.264 decode on the VideoCore | two 1080p videos at once, zero copies |
+
+### Hardware support
+
+Every driver below was written for this port, in Rust:
+
+| Area | Support |
 |---|---|
-| CPU | 4 × Cortex-A53 at 1.2 GHz (firmware mailbox clock), spin-table SMP, BCM2836 interrupt controllers, watchdog reset/power-off |
-| Display | firmware framebuffer, 1920×1080 over HDMI, EDID read (monitor name, preferred mode), shadow-buffered presents |
-| USB | DWC2 host controller (split transactions through the LAN9514 hub): keyboard and mouse (HID), USB sticks (mass storage) |
+| CPU | 4 × Cortex-A53 at 1.2 GHz, spin-table SMP, BCM2836 interrupt controllers, clocks, watchdog reset and power-off |
+| Display | HVS hardware planes with page flips and a hardware cursor, HDMI modes from EDID (switched live up to 1920×1080), UI scale 100–200 % |
+| Video and sound | VCHIQ and MMAL: H.264 decoded by the VideoCore and shown on video planes (zero copy, several videos at once); AAC decoded in Rust; sound to HDMI or the headphone jack |
+| USB | DWC2 host controller with split transactions through the LAN9514 hub: keyboards, mice (HID), USB sticks (mass storage) |
 | Wired network | the on-board LAN9514 Ethernet |
-| WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join (the chip's own supplicant), saved network rejoined at boot (password kept in the kernel's part of the secret store), interrupt driven; Settings → Network picks Automatic / Wired / WiFi |
+| WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join, the saved network rejoined at boot, interrupt driven |
+| Bluetooth | the BCM43430A1 over the PL011 UART: Bluetooth LE keyboards and mice (HID over GATT), pairing, reconnect |
 | Storage | SD card (SDHOST): the persistent `/data` volume on the card's second partition, sized to the card at first boot (or on a USB stick) |
-| Clock | NTP (no RTC on the Pi), timezone from Settings |
-| Identity | the RustPi wallpaper, boot animation and About window (`vibe-brand`), the board's own hardware report (`hwinfo`, About: revision, serial, SoC temperature, throttling, clocks, memory split, devices) |
-| Tools | `dmesg`, `htop`, `hwinfo`, `wifi`, plus everything vibeOS has (shell, TLS 1.3 `curl`/`wget`, editor, files, system monitor, SSH server, ...) |
+| Clock and entropy | NTP (the Pi has no RTC), hardware random number generator |
+| Tools | `hwinfo`, `wifi`, `bt`, `dmesg`, `htop`, `bench`, plus everything vibeOS has: shell, TLS 1.3 `curl`/`wget`, editor, files, system monitor, SSH server, ... |
 
 ![A tour: System Monitor, htop, a download, Files and the theme switch](docs/media/rustpi-desktop-tour.gif)
 
-## Quick start
+## Getting started
 
-You need a **Raspberry Pi 3 Model B** (the B+ and other boards are not supported yet), a microSD
-card of 1 GB or more (everything on it is erased), an HDMI screen, and a USB keyboard and mouse
-(Bluetooth ones can be paired later).
+### What you need
 
-**Without building anything:** download `rustpi-<version>-rpi3b.img.gz` from the
-[latest release](https://github.com/madpaura/rustpi/releases/latest) and write it to the card with
-[Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Choose OS" → "Use custom") or
-[balenaEtcher](https://etcher.balena.io/). Skip the Imager's OS customisation: RustPi does not use it.
+- A **Raspberry Pi 3 Model B** (the B+ and other models are not supported yet; Pi 4 and 5 are next)
+- A microSD card of 1 GB or more (everything on it is erased)
+- An HDMI screen, and a USB keyboard and mouse (Bluetooth ones can be paired later)
 
-**From source** (Linux; on macOS build the image, then write it with the Imager):
+### Install from the release image
+
+1. Download `rustpi-<version>-rpi3b.img.gz` from the
+   [latest release](https://github.com/madpaura/rustpi/releases/latest).
+2. Write it to the card with [Raspberry Pi Imager](https://www.raspberrypi.com/software/)
+   ("Choose OS" → "Use custom") or [balenaEtcher](https://etcher.balena.io/). Skip the Imager's
+   OS customisation: RustPi does not use it.
+3. Put the card in the Pi and power it on.
+
+### Build from source
+
+Linux (on macOS, build the image, then write it with the Imager):
 
 ```sh
 # 1. Rust: https://rustup.rs (the pinned toolchain and targets install themselves), plus a C
@@ -68,9 +121,11 @@ cargo xtask rpi3-image
 cargo xtask rpi3-flash /dev/sdX
 ```
 
-**First boot:** put the card in the Pi and power it on. After the rainbow screen and the boot
-animation (about 7 s) you get the desktop; the first boot also makes the card's data partition
-fill the card and formats it as `/data` (a few seconds more). There is no login.
+### First boot
+
+After the rainbow screen and the boot animation you get the desktop, a few seconds after power-on.
+The first boot also makes the card's data partition fill the card and formats it as `/data` (a
+few seconds more). There is no login.
 
 - **WiFi:** Settings → Network → WiFi; the network is joined again at every boot. Ethernet works
   as soon as a cable is in.
@@ -81,15 +136,18 @@ fill the card and formats it as `/data` (a few seconds more). There is no login.
   `ssh vibe@PI-ADDRESS 'cat > /data/movie.mp4' < movie.mp4`. Settings → Sound picks the headphone
   jack or HDMI.
 - **SSH:** Settings → Remote Login (public-key login: paste your `ssh-ed25519` key there).
-- **Time zone, theme, resolution, keyboard layout:** Settings.
+- **Benchmarks:** the Benchmark app, or `bench` in a terminal.
+- **Time zone, theme, wallpaper, resolution, keyboard layout:** Settings.
 
-**Updating:** pull and flash again (this erases `/data`). To keep `/data`, run
+### Updating
+
+Flash the new image (this erases `/data`). To keep `/data`, run
 `cargo xtask rpi3-sd DIR --release` and copy `kernel8.img` and `system.img` from `DIR` over the
 ones on the card's boot partition.
 
-**If something is wrong:**
+### Troubleshooting
 
-| | |
+| Symptom | What to do |
 |---|---|
 | Rainbow screen, nothing else | The card's boot partition lacks a file: write the image again. |
 | Black screen, green LED blinking a pattern | The Pi cannot read the card: try another card or reader. |
@@ -97,13 +155,59 @@ ones on the card's boot partition.
 | WiFi lists no networks | The WiFi firmware is missing from the build: see [firmware/rpi3](firmware/rpi3/README.md). |
 | Anything else | Connect a 3.3 V USB-serial adapter to GPIO14/15 and GND (115200 8N1): the kernel log and a shell. |
 
-More: [sharing a card with Raspberry Pi OS, `/data` on a USB stick, the boot options](docs/rpi3-card.md);
-[development (QEMU, JTAG, tests)](docs/development.md); the port's notes, decisions and measurements:
-[docs/rpi3-port.md](docs/rpi3-port.md).
+More: [sharing a card with Raspberry Pi OS, `/data` on a USB stick, the boot options](docs/rpi3-card.md).
 
-Releases: `rustpi-0.1.0` (the Pi over JTAG), `rustpi-0.2.0` (standalone boot from the card), ..., `rustpi-0.6.0`
-(one card image to flash, with the firmware in the repository; images for other Raspberry Pi models will come
-as separate files).
+## Development
+
+Most work happens in QEMU, and the Pi itself is driven over JTAG: the card is written once,
+and every new kernel goes straight into RAM.
+
+```sh
+cargo xtask run --board rpi3        # the Pi's kernel and drivers on QEMU's raspi3b
+cargo xtask test                    # kernel self-tests, then the userspace suite
+cargo xtask rpi3-jtag boot --system # build, load kernel + system image over JTAG, follow the log
+cargo xtask rpi3-jtag log           # the kernel log of a running (or crashed) board
+cargo xtask rpi3-jtag gdb -batch -ex bt   # gdb on the live board
+```
+
+The JTAG adapter is an FT232H breakout wired to the Pi's GPIO header (config:
+[`xtask/jtag/rpi3-ft232h.cfg`](xtask/jtag/rpi3-ft232h.cfg)). Debug builds can also stream the
+screen and take mouse and keyboard input over the network (`cargo xtask capture`,
+`cargo xtask input`), so a change can be checked on the board without touching it.
+
+Details: [docs/development.md](docs/development.md) (QEMU, JTAG, firmware, releases) and the
+port's notes, decisions and measurements in [docs/rpi3-port.md](docs/rpi3-port.md). The rules
+every change follows are in [CLAUDE.md](CLAUDE.md).
+
+## The port in numbers
+
+From the first commit of the port (5 December 2026) to 0.7.1:
+
+| | |
+|---|---|
+| Commits | 64 |
+| Commits that changed the kernel | 40 (10 of them changed nothing but the kernel) |
+| Bug fixes | 12: 10 in the kernel, 2 in the JTAG tool |
+| Bug fixes that were purely kernel changes | 2: flushing the TLB when leaving the boot identity map; one USB control transfer at a time per device |
+| Lines changed: kernel / everything else | 16.8k / 35.2k |
+| First boot on the board to hardware HD video | 31 hours |
+
+Most hardware bugs showed up only on the real board, never in QEMU: USB host registers written
+before the controller switched to host mode, stale TLB entries from the boot identity map, an SD
+controller that needed its stop command first, WiFi credits, USB DMA races.
+
+## Releases
+
+All on the [releases page](https://github.com/madpaura/rustpi/releases), each with a card image:
+
+| Version | Highlights |
+|---|---|
+| 0.7.1 | the desktop in 2.6 s; JTAG cards; gdb leaves the Pi running |
+| 0.7.0 | wallpapers and slideshow, the Benchmark app, USB and network fixes |
+| 0.6.x | one card image with the firmware in the repository; hardware video with sound; single-window apps |
+| 0.4.0 – 0.5.0 | HVS display: tear-free page flips, hardware cursor, resolution switching |
+| 0.2.0 – 0.3.0 | standalone boot from the card; faster JTAG loading |
+| 0.1.0 | first release, booted over JTAG: USB, Ethernet, WiFi, the RustPi look |
 
 ---
 
