@@ -279,9 +279,10 @@ fn terminal_and_monitor(
     }
     let img = shot(s, "netui-05-monitor-traffic", out)?;
     let after = count(&img, graph, net_ink);
-    // A burst draws at least a line rising half the graph's height: a fast download can fall
-    // into one sample (one thin spike, ~1x the height in pixels), a slower one into two (more).
-    r.check(after > before + (graph.h / 2) as u32, || {
+    // A burst draws at least one clear spike over the idle line. A fast download falls into one
+    // sample: one thin spike, about 85 pixels at 1280x800 (the plot is smaller than the region
+    // measured); a slower one into two samples, more. An idle graph adds none.
+    r.check(after > before + 40, || {
         format!("monitor network graph: {before} -> {after} graph pixels after an 8 MiB download")
     });
     let peak_in = s
