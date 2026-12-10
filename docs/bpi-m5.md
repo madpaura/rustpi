@@ -8,9 +8,10 @@ you what to expect.
 **What works** (seen on a BPI-M2 Pro): the kernel log and a shell on the serial console, all
 four cores and, with HDMI plugged in at power-on, the desktop on the screen (drawn into the
 picture U-Boot set up) with the Banana Pi's own look (the banana in the cog: wallpaper, logo,
-boot animation). **USB**: the port's power, PHYs and hub come up and see a device; the xHCI
-driver behind them (keyboard, mouse, hubs, USB sticks) is proven on QEMU's controller and has
-not been seen on the board yet. USB 2 speeds only.
+boot animation). **USB**: the on-board hub and, behind it, a wireless keyboard and mouse
+receiver (a full-speed device through the hub's transaction translator) are found and
+registered as keyboard and mouse; external hubs, USB sticks and hot plugging are proven on QEMU's
+controller and not yet tried on the board. USB 2 speeds only.
 **Not yet:** the SD card and eMMC as storage (no `/data`: nothing is kept across reboots, unless
 a USB stick holds it), Ethernet, WiFi, sound, video decoding, the real-time clock. Each of
 these needs a driver of its own.

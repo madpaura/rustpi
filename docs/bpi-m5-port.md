@@ -576,7 +576,7 @@ As of 2026-12-10, nothing below has run on the board yet.
 | Entropy | `drivers/meson_rng.rs`: gate HHI_GCLK_MPEG0 bit 12 set and read back; every 32 bytes = SHA-256 of 64 paced, health-checked words; not registered if the first sample fails. Its boot line says whether the gate was already on |
 | Card | `cargo xtask bpi-m5-sd`: `extlinux/extlinux.conf` + `rustpi/Image` + `rustpi/system.img` for a card with mainline U-Boot; U-Boot's own device tree |
 | Display | Expected to work through the existing `simple-framebuffer` driver if U-Boot filled the node (HDMI at power-on); untested |
-| USB | Platform bring-up (`drivers/dwc3.rs`, `meson_usb.rs`, `meson_pwrc.rs`, `meson_reset.rs`, `meson_gpio.rs`: power domain, clock, resets, glue, both USB2 PHYs, hub power and reset, DWC3 core in host mode) **seen working on a BPI-M2 Pro**: the on-board port reports a connected device. The xHCI driver (`drivers/usb/xhci/`) is proven on QEMU's `qemu-xhci`; not yet seen on the board |
+| USB | Platform bring-up (`drivers/dwc3.rs`, `meson_usb.rs`, `meson_pwrc.rs`, `meson_reset.rs`, `meson_gpio.rs`: power domain, clock, resets, glue, both USB2 PHYs, hub power and reset, DWC3 core in host mode) and the xHCI driver (`drivers/usb/xhci/`) **seen working on a BPI-M2 Pro**: the on-board hub, a full-speed keyboard and mouse receiver behind its transaction translator, the WiFi module. Storage, hot plug and external hubs are proven on QEMU's `qemu-xhci` only |
 | Not started | SD/eMMC, Ethernet, general GPIO/pinctrl, header buses, WiFi (RTL8821CU on USB, on the M2 Pro) |
 
 ### Seen on a BPI-M2 Pro (2026-12-10, U-Boot 2024.07 from Armbian's BPI-M5 image, M5 device tree)
@@ -593,6 +593,15 @@ USB: the power domain was **off** at hand-over (the clock gate on); DWC3 3.20a, 
 buffer, 32-bit addressing only, 64-byte contexts, no port power control, a Legacy Support
 capability; root port 1 reads PORTSC 0x000206e1 (connected, link Polling) within 1.5 s of the
 hub's reset release.
+
+With the xHCI driver (same board, same day): the controller runs on its level interrupt (INTID
+62) with rings in uncached memory; root port 1 resets to high speed (PORTSC 0x00200e03) and is
+the on-board hub `2109:2817` (VIA VL817, 4 ports; its SuperSpeed half on root port 3 never
+connects, as the USB3 PHY is left alone). Behind it: hub port 1, a wireless keyboard and mouse
+receiver at full speed through the hub's transaction translator (two HID interfaces, polled every
+8 ms, registered as `input0` keyboard and `input1` mouse); hub port 2, `0bda:c820` at high speed, the M2 Pro's
+on-board WiFi and Bluetooth module (RTL8821CU; no driver). Every command succeeded on the first
+boot; from the hub's reset release to the keyboard being usable takes about 2 s.
 
 To settle on the first boots (from the serial log): entry at EL2; the `/memory` range and the
 reservations U-Boot passes; `CNTFRQ_EL0`; whether PSCI `CPU_ON` takes the device tree's CPU
