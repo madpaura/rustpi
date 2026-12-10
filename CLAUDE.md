@@ -40,7 +40,10 @@ libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, 
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standard/hub descriptors, port status, HID
                              report descriptors and report decoding to evdev events, HID usage -> Linux key codes
-                             (the kernel's DWC2 host stack in `kernel/src/drivers/usb/` uses it)
+                             and the pure half of the xHCI driver (`xhci/`: registers, TRBs, contexts, rings,
+                             host-tested against the specification); the kernel's USB host stack in
+                             `kernel/src/drivers/usb/` uses it: the host-controller interface `hcd.rs`, the Pi's
+                             DWC2 behind it (`dwc2_hcd.rs`), and xHCI (`xhci/`)
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
                              `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
@@ -164,8 +167,19 @@ only on context switch between user threads.
   cannot reach the UART (RAM in its 1 GiB block: the Pi, the BPI-M5) it is mapped as one device page right
   after the early map is narrowed (`console::early_attach`), so output is live before `mm::init`.
 - Banana Pi BPI-M5 (Amlogic S905X3; work in progress, no QEMU model): booted by mainline U-Boot's `booti`
-  with U-Boot's own device tree; console and entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`)
-  so far. Facts with their sources: `docs/bpi-m5-port.md`; user guide: `docs/bpi-m5.md`.
+  with U-Boot's own device tree; console, entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`) and
+  USB so far. Facts with their sources: `docs/bpi-m5-port.md`, `docs/bpi-m5-usb.md`; user guide:
+  `docs/bpi-m5.md`. The same image runs the BPI-M2 Pro (same SoC and USB wiring).
+- USB host controllers (`kernel/src/drivers/usb/mod.rs` picks one per machine: a host-mode DWC2 in the
+  tree, else the DWC3, else a PCI xHCI): the Pi's DWC2; xHCI (`usb/xhci/`) on PCI (QEMU `qemu-xhci`,
+  `cargo xtask run --usb [--usb-disk FILE]`: hub, keyboard, tablet, optional mouse and stick in place of
+  the virtio input devices) and on the Banana Pi's DWC3, which the `dwc3` late-init stage brings up first
+  (`drivers/dwc3.rs`: Amlogic power domain, clock, resets, glue and USB2 PHYs, the hub's GPIOs, the core in
+  host mode; USB 2 speeds only, the USB3 PHY is left alone) and hands over as `dwc3::host()`. The boards'
+  controller memory is not cache-coherent: rings and contexts live in uncached mappings, data goes through
+  bounce buffers with cache maintenance (`xhci=noncoherent` forces that path on QEMU). The bus and class
+  drivers reach a controller only through `usb/hcd.rs`; SuperSpeed hubs are refused (their USB 2 half
+  works).
 - PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every

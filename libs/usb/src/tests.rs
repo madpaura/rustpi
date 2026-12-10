@@ -279,6 +279,98 @@ fn configuration_quirks() {
 }
 
 #[test]
+fn superspeed_companions() {
+    // A SuperSpeed bulk-only mass storage interface plus an interrupt endpoint (USB 3.2
+    // 9.6.6/9.6.7 layouts): each endpoint is followed by its companion, except the last one,
+    // whose companion is separated from it by an unknown descriptor and so describes nothing.
+    #[rustfmt::skip]
+    let cfg: [u8; 62] = [
+        9, 2, 62, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 3, 8, 6, 0x50, 0,
+        7, 5, 0x81, 2, 0x00, 0x04, 0,   // bulk IN, 1024
+        6, 0x30, 15, 0, 0, 0,           // burst 16
+        7, 5, 0x02, 2, 0x00, 0x04, 0,   // bulk OUT, 1024
+        6, 0x30, 7, 4, 0, 0,            // burst 8, 2^4 streams
+        7, 5, 0x83, 3, 0x02, 0x00, 8,   // interrupt IN, 2 bytes
+        5, 0x77, 0, 0, 0,               // unknown
+        6, 0x30, 0, 0, 2, 0,            // orphan companion
+    ];
+    let c = Configuration::parse(&cfg).unwrap();
+    let i = c.interfaces[0].unwrap();
+    let e: [Endpoint; 3] = [
+        i.endpoints[0].unwrap(),
+        i.endpoints[1].unwrap(),
+        i.endpoints[2].unwrap(),
+    ];
+    assert_eq!(
+        (e[0].address, e[0].max_packet, e[0].extra_transactions),
+        (0x81, 1024, 0)
+    );
+    let c0 = e[0].companion.unwrap();
+    assert_eq!(
+        (c0.max_burst, c0.attributes, c0.bytes_per_interval),
+        (15, 0, 0)
+    );
+    let c1 = e[1].companion.unwrap();
+    assert_eq!((c1.max_burst, c1.max_streams_exp()), (7, 4));
+    assert_eq!(e[2].companion, None);
+    assert_eq!((e[2].transfer, e[2].interval), (TransferType::Interrupt, 8));
+
+    // Standalone parse: wBytesPerInterval little-endian, isochronous Mult in bits 0..1.
+    let comp = SsEndpointCompanion::parse(&[6, 0x30, 3, 0x82, 0x00, 0x0c]).unwrap();
+    assert_eq!((comp.bytes_per_interval, comp.mult()), (0x0c00, 2));
+    assert_eq!(
+        SsEndpointCompanion::parse(&[6, 0x30, 0, 0, 0]),
+        Err(DescError::Short)
+    );
+    assert_eq!(
+        SsEndpointCompanion::parse(&[5, 0x30, 0, 0, 0, 0]),
+        Err(DescError::BadLength)
+    );
+
+    // A malformed companion is skipped like any unknown descriptor, not an error.
+    let mut bad = cfg;
+    bad[25] = 4; // first companion claims 4 bytes...
+    bad[29] = 2; // ...and the remaining 2 become a 2-byte filler descriptor
+    bad[30] = 0x77;
+    let c = Configuration::parse(&bad).unwrap();
+    let i = c.interfaces[0].unwrap();
+    assert_eq!(i.endpoints[0].unwrap().companion, None);
+    assert!(i.endpoints[1].unwrap().companion.is_some());
+
+    // A companion after an endpoint that was not stored (alternate setting 1) attaches to
+    // nothing, in particular not to the last stored endpoint.
+    #[rustfmt::skip]
+    let alt: [u8; 47] = [
+        9, 2, 47, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 3, 0, 0, 0,
+        7, 5, 0x81, 3, 8, 0, 4,
+        9, 4, 0, 1, 1, 3, 0, 0, 0,
+        7, 5, 0x82, 3, 8, 0, 4,
+        6, 0x30, 9, 0, 8, 0,
+    ];
+    let c = Configuration::parse(&alt).unwrap();
+    assert_eq!(
+        c.interfaces[0].unwrap().endpoints[0].unwrap().companion,
+        None
+    );
+
+    // High-speed high-bandwidth isochronous: wMaxPacketSize 0x1400 = 2 extra transactions of
+    // 1024 bytes (USB 2.0 9.6.6).
+    #[rustfmt::skip]
+    let hb: [u8; 25] = [
+        9, 2, 25, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0xe, 2, 0, 0,
+        7, 5, 0x81, 1, 0x00, 0x14, 1,
+    ];
+    let e = Configuration::parse(&hb).unwrap().interfaces[0]
+        .unwrap()
+        .endpoints[0]
+        .unwrap();
+    assert_eq!((e.max_packet, e.extra_transactions), (1024, 2));
+}
+
+#[test]
 fn hub_descriptor() {
     let h = HubDescriptor::parse(&QEMU_HUB_DESC).unwrap();
     assert_eq!(

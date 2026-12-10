@@ -101,6 +101,44 @@ pub enum TransferType {
     Interrupt,
 }
 
+/// `bDescriptorType` of the SuperSpeed Endpoint Companion descriptor (USB 3.2 section 9.6.7).
+pub const SS_ENDPOINT_COMPANION: u8 = 0x30;
+
+/// SuperSpeed Endpoint Companion descriptor (USB 3.2 section 9.6.7, Table 9-27): follows every
+/// endpoint descriptor of a SuperSpeed configuration and carries what the xHCI endpoint context
+/// needs beyond the endpoint descriptor (burst, streams/mult, bytes per service interval).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SsEndpointCompanion {
+    /// `bMaxBurst`: packets per burst minus one (0..15).
+    pub max_burst: u8,
+    /// `bmAttributes`: bulk: bits 0..4 MaxStreams; isochronous: bits 0..1 Mult, bit 7 SSP
+    /// isochronous companion follows.
+    pub attributes: u8,
+    /// `wBytesPerInterval`: bytes per service interval of a periodic endpoint.
+    pub bytes_per_interval: u16,
+}
+
+impl SsEndpointCompanion {
+    pub fn parse(b: &[u8]) -> Result<Self, DescError> {
+        check(b, 6, SS_ENDPOINT_COMPANION)?;
+        Ok(SsEndpointCompanion {
+            max_burst: b[2],
+            attributes: b[3],
+            bytes_per_interval: le16(b, 4),
+        })
+    }
+
+    /// Isochronous `Mult` (bits 0..1): bursts per service interval minus one.
+    pub fn mult(&self) -> u8 {
+        self.attributes & 3
+    }
+
+    /// Bulk `MaxStreams` (bits 0..4): log2 of the number of streams (0 = no streams).
+    pub fn max_streams_exp(&self) -> u8 {
+        self.attributes & 0x1f
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub address: u8,
@@ -108,6 +146,11 @@ pub struct Endpoint {
     /// Bits 0..10 of `wMaxPacketSize` (the high bits are the high-speed transaction count).
     pub max_packet: u16,
     pub interval: u8,
+    /// Bits 11..12 of `wMaxPacketSize`: additional transactions per microframe of a high-speed
+    /// periodic endpoint (0..2; 3 is reserved and kept as read).
+    pub extra_transactions: u8,
+    /// The SuperSpeed Endpoint Companion descriptor that followed this endpoint, if any.
+    pub companion: Option<SsEndpointCompanion>,
 }
 
 impl Endpoint {
@@ -175,6 +218,11 @@ impl Configuration {
         let mut pos = usize::from(b[0]);
         // Slot of the interface (alt 0) that following endpoint/HID descriptors belong to.
         let mut cur: Option<usize> = None;
+        // (interface slot, endpoint slot) of the endpoint just stored, which a SuperSpeed
+        // companion descriptor right after it describes. Any other descriptor in between, or an
+        // endpoint that was not stored, breaks the link so a companion never lands on the wrong
+        // endpoint.
+        let mut last_ep: Option<(usize, usize)> = None;
         while pos < body.len() {
             let rest = &body[pos..];
             let len = usize::from(rest[0]);
@@ -182,6 +230,7 @@ impl Configuration {
                 return Err(DescError::BadLength);
             }
             let d = &rest[..len];
+            let companion_of = last_ep.take();
             match d[1] {
                 desc_type::INTERFACE if len >= 9 => {
                     cur = None;
@@ -203,9 +252,9 @@ impl Configuration {
                     }
                 }
                 desc_type::ENDPOINT if len >= 7 => {
-                    let iface = cur.and_then(|s| cfg.interfaces[s].as_mut());
-                    if let Some(slot) =
-                        iface.and_then(|i| i.endpoints.iter_mut().find(|e| e.is_none()))
+                    let iface = cur.and_then(|s| cfg.interfaces[s].as_mut().map(|i| (s, i)));
+                    if let Some((s, i)) = iface
+                        && let Some(e) = i.endpoints.iter().position(|e| e.is_none())
                     {
                         let transfer = match d[3] & 3 {
                             0 => TransferType::Control,
@@ -213,12 +262,24 @@ impl Configuration {
                             2 => TransferType::Bulk,
                             _ => TransferType::Interrupt,
                         };
-                        *slot = Some(Endpoint {
+                        i.endpoints[e] = Some(Endpoint {
                             address: d[2],
                             transfer,
                             max_packet: le16(d, 4) & 0x7ff,
                             interval: d[6],
+                            extra_transactions: ((le16(d, 4) >> 11) & 3) as u8,
+                            companion: None,
                         });
+                        last_ep = Some((s, e));
+                    }
+                }
+                SS_ENDPOINT_COMPANION => {
+                    if let Some((s, e)) = companion_of
+                        && let Ok(c) = SsEndpointCompanion::parse(d)
+                        && let Some(Some(i)) = cfg.interfaces.get_mut(s)
+                        && let Some(Some(ep)) = i.endpoints.get_mut(e)
+                    {
+                        ep.companion = Some(c);
                     }
                 }
                 desc_type::HID if len >= 9 => {

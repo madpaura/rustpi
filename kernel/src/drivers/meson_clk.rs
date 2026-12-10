@@ -22,7 +22,6 @@ use crate::sync::{Once, SpinLock};
 use crate::{mm, warn};
 
 pub const HHI_GCLK_MPEG0: usize = 0x140;
-#[allow(dead_code)] // for the other M5 drivers' gates
 pub const HHI_GCLK_MPEG1: usize = 0x144;
 #[allow(dead_code)] // for the other M5 drivers' gates
 pub const HHI_GCLK_MPEG2: usize = 0x148;
@@ -51,6 +50,11 @@ impl Gate {
 
 /// The hardware RNG's bus clock (Linux `CLKID_RNG0`, `g12a_rng0`).
 pub const RNG0: Gate = Gate::new(HHI_GCLK_MPEG0, 12);
+
+/// The USB glue's bus clock (Linux `CLKID_USB`, `g12a_usb_general`; the glue node's only
+/// clock): the `amlogic,meson-g12a-usb-ctrl` block and the DWC3 behind it. The USB2 PHYs run
+/// from the always-on 24 MHz crystal and have no gate. Linux marks it `CLK_IGNORE_UNUSED`.
+pub const USB: Gate = Gate::new(HHI_GCLK_MPEG1, 26);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClkError {

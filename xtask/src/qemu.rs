@@ -164,6 +164,11 @@ pub struct QemuConfig {
     pub dtb: Option<PathBuf>,
     /// `raspi3b`: the SD card image (`-drive if=sd`).
     pub sd_card: Option<PathBuf>,
+    /// `virt`: input over USB instead of virtio (`--usb`): a `qemu-xhci` controller, a hub on
+    /// its root port 1 with the keyboard (1.1), the tablet (1.2) and the mouse (1.3) behind it.
+    pub usb: bool,
+    /// `virt`: a USB stick (`usb-storage`) on the xHCI's root port 2 (`--usb-disk`).
+    pub usb_disk: Option<PathBuf>,
 }
 
 impl QemuConfig {
@@ -196,14 +201,18 @@ impl QemuConfig {
             Gpu::Ramfb => d.extend(["-device".into(), "ramfb".into()]),
             Gpu::None => {}
         }
-        d.extend([
-            "-device".into(),
-            self.virtio("keyboard", false),
-            "-device".into(),
-            self.virtio("tablet", true),
-        ]);
-        if self.mouse {
-            d.extend(["-device".into(), self.virtio("mouse", false)]);
+        if self.usb || self.usb_disk.is_some() {
+            d.extend(self.usb_devices());
+        } else {
+            d.extend([
+                "-device".into(),
+                self.virtio("keyboard", false),
+                "-device".into(),
+                self.virtio("tablet", true),
+            ]);
+            if self.mouse {
+                d.extend(["-device".into(), self.virtio("mouse", false)]);
+            }
         }
         if self.rng && self.bus == Bus::Pci {
             d.extend([
@@ -246,6 +255,34 @@ impl QemuConfig {
                 format!("if=none,id=boot,format=raw,file={}", u.disk.display()),
                 "-device".into(),
                 format!("{},drive=boot,bootindex=0", self.virtio("blk", false)),
+            ]);
+        }
+        d
+    }
+
+    /// `--usb` / `--usb-disk` on `virt`: QEMU's xHCI (4 USB 2 and 4 USB 3 root ports; a
+    /// SuperSpeed-capable device, such as `usb-storage`, appears on the USB 3 port of the same
+    /// number), the input devices behind a (full-speed) hub, the stick on its own root port.
+    /// Ids `xhci`, `hub0`, `kbd0`, `tablet0`, `mouse0`, `stick0` for the QEMU monitor
+    /// (`device_del`/`device_add`).
+    fn usb_devices(&self) -> Vec<String> {
+        let mut d: Vec<String> = Vec::new();
+        let mut dev = |s: String| d.extend(["-device".into(), s]);
+        dev("qemu-xhci,id=xhci".into());
+        if self.usb {
+            dev("usb-hub,bus=xhci.0,port=1,id=hub0".into());
+            dev("usb-kbd,bus=xhci.0,port=1.1,id=kbd0".into());
+            dev("usb-tablet,bus=xhci.0,port=1.2,id=tablet0".into());
+            if self.mouse {
+                dev("usb-mouse,bus=xhci.0,port=1.3,id=mouse0".into());
+            }
+        }
+        if let Some(stick) = &self.usb_disk {
+            d.extend([
+                "-drive".into(),
+                format!("if=none,id=stick,format=raw,file={}", stick.display()),
+                "-device".into(),
+                "usb-storage,bus=xhci.0,port=2,drive=stick,id=stick0".into(),
             ]);
         }
         d

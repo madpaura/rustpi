@@ -70,6 +70,12 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "vchiq",
         run: crate::drivers::vchiq::init,
     },
+    // The M5's USB host up to live xHCI registers (power, clocks, PHYs, hub, DWC3 core), for
+    // the `usb` stage after it. Silent elsewhere.
+    InitStage {
+        name: "dwc3",
+        run: crate::drivers::dwc3::init,
+    },
     InitStage {
         name: "usb",
         run: crate::drivers::usb::init,

@@ -14,6 +14,9 @@
 //!   power off without PSCI).
 //! * [`meson_rng`] / [`meson_clk`] — Banana Pi BPI-M5 (Amlogic S905X3) hardware RNG (entropy) and
 //!   the peripheral clock gates its drivers switch on.
+//! * [`dwc3`] — the BPI-M5's USB host up to live xHCI registers ([`dwc3::host`]): the DWC3 core
+//!   in host mode, and in front of it the Amlogic glue and USB2 PHYs ([`meson_usb`]), the power
+//!   domain ([`meson_pwrc`]), resets ([`meson_reset`]) and the hub's GPIOs ([`meson_gpio`]).
 //! * [`rtc`] — wall-clock time from the PL031 real-time clock, when present.
 //! * [`pci`] — PCI host bridges (ECAM), enumeration, BAR assignment, INTx and MSI-X.
 //! * [`virtio`] — the virtio-mmio and virtio-pci transports, split virtqueues and the
@@ -36,6 +39,7 @@ pub mod bcm2835_rng;
 pub mod bcm2835_wdt;
 pub mod block;
 pub mod display;
+pub mod dwc3;
 pub mod edid;
 pub mod entropy;
 pub mod fw_cfg;
@@ -44,7 +48,11 @@ mod gfxdemo;
 pub mod input;
 pub mod lfb;
 pub mod meson_clk;
+pub mod meson_gpio;
+pub mod meson_pwrc;
+pub mod meson_reset;
 pub mod meson_rng;
+pub mod meson_usb;
 pub mod net;
 pub mod observer;
 pub mod partition;

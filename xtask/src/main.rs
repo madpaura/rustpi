@@ -144,6 +144,12 @@ options:
   --kbd us|fr           desktop keyboard layout (kernel cmdline `kbd=`)
   --theme light|dark    desktop theme (`theme=`)
   --swcursor            desktop draws the pointer itself (visible in screenshots)
+  --usb                 virt: keyboard, tablet (and --mouse) are USB devices behind a USB hub on
+                        QEMU's xHCI (`qemu-xhci` on PCI) instead of virtio-input; for run, test,
+                        screenshot (QEMU monitor ids: xhci, hub0, kbd0, tablet0, mouse0)
+  --usb-disk FILE       virt: a USB stick (usb-storage, created 64 MiB if missing) on the xHCI's
+                        root port 2 (SuperSpeed); `run` mounts it as /data (`data=sda`) instead of
+                        the default virtio disk. Implies the xHCI; add --usb for USB input too
   --mouse               a relative mouse next to the tablet (as on the Pi: the kernel moves the
                         hardware cursor from its moves); screenshot scripts move it with `rmove`
   --res WxH             screen resolution: the virtio-gpu boots in this mode (default
@@ -241,6 +247,10 @@ struct Opts {
     gpu_given: bool,
     /// `rpi3-sd --firmware`.
     firmware: Option<String>,
+    /// `--usb`: input devices on QEMU's xHCI.
+    usb: bool,
+    /// `--usb-disk`: a USB stick on QEMU's xHCI.
+    usb_disk: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -277,6 +287,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         mem_given: false,
         gpu_given: false,
         firmware: None,
+        usb: false,
+        usb_disk: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -355,6 +367,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
             "--mouse" => o.mouse = true,
+            "--usb" => {
+                o.usb = true;
+                // One key event per 8 ms poll, at most 16 queued: 4 events per character.
+                screenshot::KEY_PACE_MS.store(40, Ordering::Relaxed);
+            }
+            "--usb-disk" => o.usb_disk = Some(val("--usb-disk")?),
             "--res" => {
                 let v = val("--res")?;
                 o.screen = parse_res(&v).ok_or_else(|| format!("bad --res {v} (WIDTHxHEIGHT)"))?;
@@ -670,6 +688,17 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
                 std::process::exit(1)
             })
         }),
+        usb: o.usb && o.board == Board::Virt,
+        usb_disk: o
+            .usb_disk
+            .as_ref()
+            .filter(|_| o.board == Board::Virt)
+            .map(|d| {
+                disk::user_drive(d).map(|d| d.path).unwrap_or_else(|e| {
+                    eprintln!("xtask: {e}");
+                    std::process::exit(1)
+                })
+            }),
         sd_card: (o.board == Board::Rpi3).then(|| {
             let p = root().join("target").join("vibeos").join("rpi3-card.img");
             rpi3::card_image(&p).unwrap_or_else(|e| {
@@ -724,6 +753,8 @@ fn check_rpi3(o: &Opts) -> Result<(), String> {
         (!o.hostfwd.is_empty(), "--hostfwd (no network card)"),
         (o.relay, "--relay (no network card)"),
         (o.agent_key.is_some(), "--agent-key (no data disk)"),
+        (o.usb, "--usb (its input is USB already)"),
+        (o.usb_disk.is_some(), "--usb-disk (add it with -- -device usb-storage,...)"),
     ];
     for (bad, what) in refused {
         if bad {
@@ -1072,6 +1103,13 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     {
         // A default only: the zone saved in the desktop preferences wins over it.
         o.desktop.push(format!("hosttz={tz}"));
+    }
+    if o.usb_disk.is_some() && o.board == Board::Virt {
+        // The stick is the data volume.
+        o.no_disk = o.disk.is_none();
+        if !o.append.split_whitespace().any(|a| a.starts_with("data=")) {
+            o.desktop.push("data=sda".into());
+        }
     }
     if o.disk.is_none() && !o.no_disk {
         o.disk = Some(disk::default_drive()?.path.display().to_string());

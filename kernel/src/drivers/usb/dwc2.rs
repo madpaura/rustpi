@@ -24,14 +24,14 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
+use super::hcd::{ReportFn, Speed, XferError};
 use crate::arch::cpu;
 use crate::drivers::virtio::dma::DmaBuf;
 use crate::mm::mmio::MmioRegion;
 use crate::sync::{Event, Once, SpinLock};
 use crate::time::Instant;
 use crate::time::timer::{self, TimerAction};
-use crate::{info, sched, warn};
-use vibe_usb::desc::Speed;
+use crate::{info, sched};
 
 // Global registers.
 const GAHBCFG: usize = 0x008;
@@ -177,24 +177,6 @@ pub struct Target {
     /// behind a high-speed hub.
     pub tt: Option<(u8, u8)>,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum XferError {
-    Stall,
-    /// Transaction errors past the retries (CRC, timeout, bit stuffing), babble, toggle errors.
-    Transaction(u32),
-    /// The controller could not reach memory.
-    Bus,
-    Timeout,
-    NoChannel,
-    TooLong,
-    /// The port went away (or the channel was stopped).
-    Gone,
-}
-
-/// Called in interrupt context with each interrupt-IN report (or with the error that ended the
-/// pipe; the pipe is stopped then).
-pub type ReportFn = fn(ctx: usize, data: Result<&[u8], XferError>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Split {
@@ -659,7 +641,7 @@ impl Dwc2 {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(XferError::NoChannel);
+                return Err(XferError::NoResources);
             }
             self.freed.wait_timeout(deadline - now);
         }
@@ -826,7 +808,7 @@ impl Dwc2 {
             stopped: false,
             serial: 0,
         };
-        let c = self.claim(job).ok_or(XferError::NoChannel)?;
+        let c = self.claim(job).ok_or(XferError::NoResources)?;
         let g = self.channels[c].job.lock();
         self.kick(c, g.as_ref().expect("claimed"));
         Ok(c)
@@ -856,12 +838,5 @@ impl Dwc2 {
 fn poll_timer(arg: usize) {
     if let Some(hc) = HC.get() {
         hc.repoll(arg & (MAX_CHANNELS - 1), arg >> 4);
-    }
-}
-
-/// Warns once about a transfer error worth seeing in the log.
-pub fn log_error(what: &str, e: XferError) {
-    if e != XferError::Stall {
-        warn!("usb: {}: {:?}", what, e);
     }
 }

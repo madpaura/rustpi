@@ -575,7 +575,23 @@ As of 2026-12-10, nothing below has run on the board yet.
 | Entropy | `drivers/meson_rng.rs`: gate HHI_GCLK_MPEG0 bit 12 set and read back; every 32 bytes = SHA-256 of 64 paced, health-checked words; not registered if the first sample fails. Its boot line says whether the gate was already on |
 | Card | `cargo xtask bpi-m5-sd`: `extlinux/extlinux.conf` + `rustpi/Image` + `rustpi/system.img` for a card with mainline U-Boot; U-Boot's own device tree |
 | Display | Expected to work through the existing `simple-framebuffer` driver if U-Boot filled the node (HDMI at power-on); untested |
-| Not started | USB (xHCI + Amlogic glue + PHYs + hub GPIOs), SD/eMMC, Ethernet, GPIO/pinctrl, header buses |
+| USB | Platform bring-up (`drivers/dwc3.rs`, `meson_usb.rs`, `meson_pwrc.rs`, `meson_reset.rs`, `meson_gpio.rs`: power domain, clock, resets, glue, both USB2 PHYs, hub power and reset, DWC3 core in host mode) **seen working on a BPI-M2 Pro**: the on-board port reports a connected device. The xHCI driver (`drivers/usb/xhci/`) is proven on QEMU's `qemu-xhci`; not yet seen on the board |
+| Not started | SD/eMMC, Ethernet, general GPIO/pinctrl, header buses, WiFi (RTL8821CU on USB, on the M2 Pro) |
+
+### Seen on a BPI-M2 Pro (2026-12-10, U-Boot 2024.07 from Armbian's BPI-M5 image, M5 device tree)
+
+Entry at EL2, kernel at 0x0820_0000, device tree at 0x3F20_2000 and initrd at 0x3F21_8000 (U-Boot
+says "DRAM: 1 GiB (effective 2 GiB)" and relocates below 1 GiB). `/memory` gives 2044 MiB; the
+two `no-map` ranges 0x0500_0000..0x0530_0000 and 0x0530_0000..0x0730_0000 are left unmapped.
+GICv2 with 256 lines, timer 24 MHz, PSCI over SMC: all four CPUs start with the device tree's
+`reg` values (1, 2, 3). The Amlogic UART works for output (no transmit-interrupt timeout) and
+input; the early console attaches before `mm::init`. The RNG's clock gate was on. U-Boot's
+framebuffer: 1280x720 `x8r8g8b8` at 0x7FC6_C000, outside `/memory`; first desktop frame at 1.3 s.
+USB: the power domain was **off** at hand-over (the clock gate on); DWC3 3.20a, host-only; xHCI
+1.10 with 64 slots, 3 root ports (USB 2: 1..2, USB 3: 3), one interrupter, one scratchpad
+buffer, 32-bit addressing only, 64-byte contexts, no port power control, a Legacy Support
+capability; root port 1 reads PORTSC 0x000206e1 (connected, link Polling) within 1.5 s of the
+hub's reset release.
 
 To settle on the first boots (from the serial log): entry at EL2; the `/memory` range and the
 reservations U-Boot passes; `CNTFRQ_EL0`; whether PSCI `CPU_ON` takes the device tree's CPU
