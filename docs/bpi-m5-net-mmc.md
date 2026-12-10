@@ -1165,6 +1165,54 @@ for this board and boot chain.
   gateway 0.5 ms. With `rgmii-txid` the PHY adds the TX delay and nothing adds an RX delay: that
   is enough at 100 Mbit/s; gigabit is not proven.
 
+### DHCP and the first seconds of a link (2026-12-10 afternoon, BPI-M2 Pro, a home router)
+
+Seen with the `debug` boot argument (the DHCP client's `dhcp:` trace lines) and the driver's
+link reports (`dwmac: at link-up:`, `5 s after link-up:`, `30 s after link-up:`: MAC, DMA,
+MMC and glue registers, the driver's counters, the PHY's registers including EEE), over a
+dozen boots; addresses are not recorded here.
+
+- **A fresh link passes nothing for 4.5 to 7 s.** After the PHY reports the link (100 Mbit/s
+  full duplex), the MAC receives no frame at all (MMC receive counter 0 at +5 s on a busy home
+  network) and nothing sent gets an answer: pings to the gateway from the board and to the
+  board from a PC on the same router both fail for that long, then none is lost (80 pings at
+  0.2 s: the first 20 to 31 lost, all the rest answered in 0.5 ms). The same with
+  `dwmac=fast` (10/100 only: link in 3 s instead of 14 s, no gigabit fall-back), so the
+  fall-back is not the cause. U-Boot, which only advertises 10/100 on this bench, needs 5 to 8
+  BOOTP broadcasts (about 10 s) after its own autonegotiation restart: the same window. It is
+  on the far side or in the PHY, not in the MAC (whose counters show nothing arriving).
+- **The router answers in one form**: limited broadcast (IP 255.255.255.255 to the Ethernet
+  broadcast address) with the BROADCAST flag echoed (`flags 0x8000`), from its own address,
+  server id = that address, no relay. An OFFER comes within 50 ms of the first DISCOVER sent
+  after the window.
+- **It ignores REQUESTs for about 2 s after its OFFER** (every boot: the REQUEST sent with the
+  OFFER and the one a second later get nothing; the next, 1.9 to 2.4 s after the OFFER, is
+  ACKed within 3 ms). Presumably it checks that the offered address is free first.
+- So the lease comes 7.8 to 9.0 s after `net: link up` (six boots: 8.5, 7.8, 8.8, 8.3, 8.4,
+  9.0), the window plus the router's 2 s; with the earlier client (1 s, 2 s, 4 s back-off) it
+  was 10.4 to 10.7 s, and with RFC 2131's 4 s, 8 s back-off from link-up it was 17.9 s (one boot). An
+  address within 3 s of link-up is not possible on this network. The client now retransmits
+  every second (±250 ms) for the first 10 s after link-up, then RFC 2131's back-off.
+- **A link flap** (`dwmac=flap`, autonegotiation restarted 10 s after link-up, with the lease
+  bound): the link is down for 14 s (the PHY tries gigabit again and falls back again), the
+  address stays configured meanwhile (`ifconfig`: DOWN, still `dhcp bound`), and at link-up the
+  client confirms the lease by INIT-REBOOT: broadcast REQUESTs for the address, one a second;
+  the first sent after the dead window (6.7 s after link-up) is ACKed within 3 ms, without the
+  2 s the router takes after an OFFER. Keeping the lease across reboots (it is not stored)
+  would let a boot do the same.
+- **Transmit**: in these boots every frame sent after the window arrived (the earlier "DHCP
+  stuck in `selecting` with RX rising and TX 6, then 8" and "pings 100 % lost" boots were not
+  reproduced; one of them was a cable that was out). The link reports would show such a boot:
+  TDES0 of failed transmissions is logged (`dwmac: transmit error in descriptor`), and the
+  MAC, DMA and PHY state at link-up, +5 s and +30 s. Facts from them: the MMC **transmit**
+  counters (0x118, 0x168 and the error counters) stay 0 even while frames demonstrably leave;
+  the receive ones count. The partner advertises no EEE (MMD 7.61 = 0), so EEE is not in use
+  although the RTL8211F advertises it (MMD 7.60 = 0x0006) and has PHY-mode EEE on (page 0xA43
+  register 0x19 = 0x0863, bit 5). PRG_ETH0 0x1601, PRG_ETH1 0 at every link-up.
+- Bench options (`dwmac=` takes a list): `fast` advertises 10/100 only, `slow` 10 only,
+  `noeee` turns EEE off (advertisement and PHY-mode EEE), `flap` restarts autonegotiation once
+  10 s after the first link-up (a link flap without touching the cable).
+
 ### SD and eMMC
 
 | What | After U-Boot's probe | After U-Boot initialised the card |

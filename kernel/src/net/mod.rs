@@ -42,7 +42,7 @@ use vibe_net::{Config, Ipv4Addr, Link, Readiness, SocketId, Stack};
 use crate::drivers::net::NetDevice;
 use crate::sync::{Mutex, Once, SpinLock, WaitQueue};
 use crate::time::{self, Instant};
-use crate::{bootargs, info, sched, warn};
+use crate::{bootargs, debug, info, sched, warn};
 
 /// The stack's randomness: the ISN/port SipHash key and the seed of the generator for values
 /// sent in the clear, two separate CSPRNG draws (see `vibe_net::rng` for why they must stay
@@ -569,8 +569,16 @@ impl core::fmt::Display for OptIp {
 
 fn worker() {
     let Some(net) = NET.get() else { return };
+    // `debug`: the DHCP client's trace (each message sent and received, drops with their
+    // reason, state changes with the next deadline), printed outside the stack lock.
+    let trace = crate::console::enabled(crate::console::Level::Debug);
+    if trace {
+        net.inner.lock().stack.set_dhcp_trace(true);
+    }
+    let mut notes: Vec<vibe_net::dhcp::Note> = Vec::new();
     loop {
         let mut more = false;
+        let mut lost = 0;
         let deadline = {
             let mut g = net.inner.lock();
             let now = time::now_ns();
@@ -584,10 +592,19 @@ fn worker() {
             }
             net.after(&mut g, now);
             net.log_changes(&mut g, now);
+            if trace {
+                lost = g.stack.take_dhcp_notes(&mut notes);
+            }
             let d = g.stack.next_deadline();
             ARMED.store(d.unwrap_or(u64::MAX), Ordering::Release);
             d
         };
+        if lost > 0 {
+            debug!("dhcp: {} trace entries lost (more than 64 waited)", lost);
+        }
+        for n in notes.drain(..) {
+            debug!("dhcp: {}", n);
+        }
         if more {
             continue;
         }

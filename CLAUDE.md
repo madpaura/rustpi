@@ -231,7 +231,8 @@ only on context switch between user threads.
   U-Boot left, and reads the PHY once a second for link changes: the one deliberate timer in a driver
   (the PHY's interrupt goes through a GPIO interrupt controller nothing drives). Receive and transmit
   are interrupt driven like virtio-net's. The speed is always the one the PHY reports (it gives up
-  gigabit by itself on a cable that cannot carry it, after more than 10 s). `dwmac=off|promisc`.
+  gigabit by itself on a cable that cannot carry it, after more than 10 s). `dwmac=off|promisc`, bench options as a list `dwmac=fast,slow,noeee,flap` (10/100 only, 10 only, EEE off,
+  autonegotiation restarted once 10 s after the first link-up); link reports (MAC/DMA/MMC/glue/PHY) at link-up, +5 s, +30 s.
 - PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every
@@ -371,7 +372,13 @@ userspace).
   userspace: see TLS below). The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
   Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
-  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`. Name
+  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`.
+  DHCP (`vibe_net::dhcp`): retransmissions a second apart for the first 10 s after link-up (a fresh link passed no frame
+  for 4.5 to 7 s on the Banana Pi bench), then RFC 2131's back-off (4 s doubling to 64 s, each ±1 s); nothing is sent without a
+  link; at link-up the exchange starts over at once (new transaction id, back-off reset) and a lease still running is
+  kept and confirmed by INIT-REBOOT (ACK keeps it, NAK drops it, silence keeps it); replies are taken broadcast, unicast
+  to the offered address or subnet-broadcast. `debug` logs the client's trace (`dhcp:` lines: each message sent and
+  received with xid, flags and addressing, drops with their reason, state changes with the next deadline). Name
   resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. Whoever shows
   the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes, never for traffic)
   instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in `vibe_http::netconf`;

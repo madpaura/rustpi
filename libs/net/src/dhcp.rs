@@ -1,10 +1,24 @@
 //! DHCPv4 client (RFC 2131 / 2132): DISCOVER → OFFER → REQUEST → ACK, renewal at T1
 //! (unicast to the server), rebinding at T2 (broadcast), expiry, NAK handling.
 //!
-//! Retransmissions back off exponentially (1 s, 2 s, 4 s ... capped at 32 s) with a little
-//! jitter; once bound, the only timer is T1 (hours with typical leases), so a configured,
-//! idle interface takes no wakeups.
+//! Retransmissions: a second apart for the first [`SETTLE`] seconds after the link came up
+//! (a fresh link may pass no frames for seconds: measured on the Banana Pi bench), then RFC
+//! 2131 4.1: 4 s, doubling up to 64 s, each randomised by ±1 s.
+//! Once bound, the only timer is T1 (hours with typical leases), so a configured, idle
+//! interface takes no wakeups.
+//!
+//! The link: nothing is sent while it is down. When it comes up, the exchange starts over at
+//! once (new transaction id, back-off reset); a lease still running is kept and confirmed by
+//! INIT-REBOOT (RFC 2131 3.2: a broadcast REQUEST for the address, no server id; ACK keeps
+//! it, NAK drops it and discovers, silence keeps it for the rest of its time).
+//!
+//! Replies are taken in every form RFC 2131 4.1 lets a server use: broadcast (we set the
+//! BROADCAST flag while we have no address), or unicast to the offered address and our MAC
+//! (servers that ignore the flag), or a subnet broadcast; the stack hands the client any
+//! UDP datagram from port 67 to 68 while it has no address. A trace of what was sent,
+//! received, dropped and decided is kept on request ([`Client::set_trace`], [`Note`]).
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::addr::{Ipv4Addr, MacAddr};
@@ -99,6 +113,204 @@ pub enum Event {
     Lost,
 }
 
+/// How a received message reached us (for the trace and the acceptance rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rx {
+    /// IPv4 source and destination.
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    /// The Ethernet destination was the broadcast address (else our own).
+    pub eth_broadcast: bool,
+}
+
+/// One entry of the client's trace ([`Client::set_trace`]): what was sent, what was received
+/// and what became of it, and state changes, each stamped with the time it happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    Sent {
+        at: u64,
+        kind: u8,
+        xid: u32,
+        /// The BROADCAST flag we set (ask the server to answer by broadcast).
+        broadcast_flag: bool,
+        ciaddr: Ipv4Addr,
+        requested: Option<Ipv4Addr>,
+        server: Option<Ipv4Addr>,
+        dst: Ipv4Addr,
+        secs: u16,
+        /// Messages sent in this exchange, this one included.
+        attempt: u32,
+        /// When the next retransmission (or timer) is due.
+        next: Option<u64>,
+    },
+    Received {
+        at: u64,
+        kind: u8,
+        xid: u32,
+        /// The xid we were waiting for.
+        ours: u32,
+        flags: u16,
+        yiaddr: Ipv4Addr,
+        giaddr: Ipv4Addr,
+        server: Option<Ipv4Addr>,
+        rx: Rx,
+        /// `None`: taken; else why it was dropped.
+        dropped: Option<&'static str>,
+    },
+    /// Dropped before the client could look inside (the stack's checks).
+    DroppedEarly {
+        at: u64,
+        rx: Rx,
+        why: &'static str,
+    },
+    State {
+        at: u64,
+        from: State,
+        to: State,
+        why: &'static str,
+        next: Option<u64>,
+    },
+}
+
+/// Entries kept until the caller takes them (older ones are dropped and counted).
+const TRACE_MAX: usize = 64;
+
+fn kind_name(k: u8) -> &'static str {
+    match k {
+        DISCOVER => "DISCOVER",
+        OFFER => "OFFER",
+        REQUEST => "REQUEST",
+        4 => "DECLINE",
+        ACK => "ACK",
+        NAK => "NAK",
+        7 => "RELEASE",
+        8 => "INFORM",
+        0 => "(no type)",
+        _ => "(unknown type)",
+    }
+}
+
+struct Ms(u64);
+
+impl core::fmt::Display for Ms {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{:03} s", self.0 / S, (self.0 % S) / 1_000_000)
+    }
+}
+
+struct NextAt(Option<u64>, u64);
+
+impl core::fmt::Display for NextAt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            None => f.write_str("no timer"),
+            Some(u64::MAX) => f.write_str("no timer (infinite lease)"),
+            Some(t) => write!(f, "next at {} (in {})", Ms(t), Ms(t.saturating_sub(self.1))),
+        }
+    }
+}
+
+impl core::fmt::Display for Note {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Note::Sent {
+                at,
+                kind,
+                xid,
+                broadcast_flag,
+                ciaddr,
+                requested,
+                server,
+                dst,
+                secs,
+                attempt,
+                next,
+            } => {
+                write!(
+                    f,
+                    "{}: sent {} #{} xid {:#010x} to {}, flags {}, ciaddr {}, secs {}",
+                    Ms(at),
+                    kind_name(kind),
+                    attempt,
+                    xid,
+                    dst,
+                    if broadcast_flag { "BROADCAST" } else { "0" },
+                    ciaddr,
+                    secs
+                )?;
+                if let Some(r) = requested {
+                    write!(f, ", requested {}", r)?;
+                }
+                if let Some(s) = server {
+                    write!(f, ", server id {}", s)?;
+                }
+                write!(f, "; {}", NextAt(next, at))
+            }
+            Note::Received {
+                at,
+                kind,
+                xid,
+                ours,
+                flags,
+                yiaddr,
+                giaddr,
+                server,
+                rx,
+                dropped,
+            } => {
+                write!(
+                    f,
+                    "{}: received {} xid {:#010x}{} from {} to {} ({} frame), flags {:#06x}, yiaddr {}",
+                    Ms(at),
+                    kind_name(kind),
+                    xid,
+                    if xid == ours { "" } else { " (not ours)" },
+                    rx.src,
+                    rx.dst,
+                    if rx.eth_broadcast { "broadcast" } else { "unicast" },
+                    flags,
+                    yiaddr
+                )?;
+                if !giaddr.is_unspecified() {
+                    write!(f, ", relay {}", giaddr)?;
+                }
+                match server {
+                    Some(s) => write!(f, ", server id {}", s)?,
+                    None => f.write_str(", no server id")?,
+                }
+                match dropped {
+                    None => f.write_str(": taken"),
+                    Some(why) => write!(f, ": DROPPED, {}", why),
+                }
+            }
+            Note::DroppedEarly { at, rx, why } => write!(
+                f,
+                "{}: DHCP reply from {} to {} ({} frame) DROPPED by the stack: {}",
+                Ms(at),
+                rx.src,
+                rx.dst,
+                if rx.eth_broadcast { "broadcast" } else { "unicast" },
+                why
+            ),
+            Note::State {
+                at,
+                from,
+                to,
+                why,
+                next,
+            } => write!(
+                f,
+                "{}: {} -> {}: {}; {}",
+                Ms(at),
+                from.name(),
+                to.name(),
+                why,
+                NextAt(next, at)
+            ),
+        }
+    }
+}
+
 pub struct Client {
     pub state: State,
     mac: MacAddr,
@@ -109,16 +321,57 @@ pub struct Client {
     started: u64,
     offer: Option<(Ipv4Addr, Ipv4Addr)>,
     pub lease: Option<Lease>,
+    /// Requesting the lease we hold again after the link came back (RFC 2131 INIT-REBOOT):
+    /// `state` reads `Requesting`.
+    reboot: bool,
+    /// Until then (the first seconds after the link came up or the client started),
+    /// retransmissions are a second apart instead of RFC 2131's back-off.
+    settle_until: u64,
+    /// Messages of this exchange sent on the RFC back-off (after the settling window).
+    backoff_n: u32,
+    trace: bool,
+    notes: VecDeque<Note>,
+    notes_lost: u32,
+}
+
+/// RFC-paced REQUESTs after an OFFER before starting over (4 s, 8 s, then 16 s later: about
+/// 28 s after the settling window).
+const REQUEST_TRIES: u32 = 3;
+/// RFC-paced REQUESTs confirming a lease after the link came back before keeping it
+/// unconfirmed (as above; the address stays in use meanwhile).
+const REBOOT_TRIES: u32 = 3;
+
+/// The settling window after link-up. Measured on the Banana Pi bench (a home router): for
+/// 4.5 to 7 s after the PHY reports the link, no frame passes in either direction (the MAC
+/// receives nothing, pings both ways are lost), whether the link came up through gigabit's
+/// fallback to 100 Mbit/s or at 10/100 directly; afterwards none is lost. RFC 2131's 4 s, 8 s
+/// back-off puts the first DISCOVER that can be answered at 12 s; a message a second while the
+/// link settles (at most ten small broadcasts) gets the lease within about a second of the
+/// network passing frames. The RFC back-off applies after it.
+pub const SETTLE: u64 = 10 * S;
+/// Retransmission interval while settling (randomised by ±250 ms).
+pub const SETTLE_STEP: u64 = S;
+
+/// Delay before retransmitting the `tries`-th message of an exchange (>= 1): RFC 2131 4.1,
+/// 4 s doubling up to 64 s, randomised by a uniform ±1 s (so two clients that started
+/// together drift apart).
+fn retransmit_delay(tries: u32, rng: &mut Rng) -> u64 {
+    let base = (4 * S) << tries.saturating_sub(1).min(4);
+    base - S + rng.below(2 * S + 1)
 }
 
 /// Parsed message (only what we use).
 struct Msg {
     op: u8,
     xid: u32,
+    flags: u16,
+    ciaddr: Ipv4Addr,
     yiaddr: Ipv4Addr,
+    giaddr: Ipv4Addr,
     chaddr: [u8; 6],
     kind: u8,
     server: Option<Ipv4Addr>,
+    requested: Option<Ipv4Addr>,
     subnet: Option<Ipv4Addr>,
     router: Option<Ipv4Addr>,
     dns: [Option<Ipv4Addr>; MAX_DNS],
@@ -140,10 +393,14 @@ fn parse(b: &[u8]) -> Option<Msg> {
     let mut m = Msg {
         op: b[0],
         xid: be32(b, 4),
+        flags: u16::from_be_bytes([b[10], b[11]]),
+        ciaddr: ip_at(b, 12),
         yiaddr: ip_at(b, 16),
+        giaddr: ip_at(b, 24),
         chaddr,
         kind: 0,
         server: None,
+        requested: None,
         subnet: None,
         router: None,
         dns: [None; MAX_DNS],
@@ -169,6 +426,7 @@ fn parse(b: &[u8]) -> Option<Msg> {
         match code {
             OPT_MSG_TYPE if len == 1 => m.kind = v[0],
             OPT_SERVER_ID if len == 4 => m.server = ip,
+            OPT_REQUESTED_IP if len == 4 => m.requested = ip,
             OPT_SUBNET if len == 4 => m.subnet = ip,
             OPT_ROUTER => m.router = ip,
             OPT_DNS => {
@@ -199,37 +457,168 @@ impl Client {
             started: 0,
             offer: None,
             lease: None,
+            reboot: false,
+            settle_until: 0,
+            backoff_n: 0,
+            trace: false,
+            notes: VecDeque::new(),
+            notes_lost: 0,
         }
     }
 
-    /// (Re)starts from scratch: DISCOVER now.
+    /// Keeps a trace of what the client sends, receives and decides ([`Note`]), for the
+    /// caller to take with [`take_notes`](Self::take_notes). Off by default.
+    pub fn set_trace(&mut self, on: bool) {
+        self.trace = on;
+        if !on {
+            self.notes.clear();
+        }
+    }
+
+    /// Moves the trace into `out`; returns how many entries were dropped (the oldest, when
+    /// more than 64 waited) since the last call.
+    pub fn take_notes(&mut self, out: &mut Vec<Note>) -> u32 {
+        out.extend(self.notes.drain(..));
+        core::mem::take(&mut self.notes_lost)
+    }
+
+    fn note(&mut self, n: Note) {
+        if !self.trace {
+            return;
+        }
+        if self.notes.len() >= TRACE_MAX {
+            self.notes.pop_front();
+            self.notes_lost = self.notes_lost.saturating_add(1);
+        }
+        self.notes.push_back(n);
+    }
+
+    fn note_state(&mut self, from: State, why: &'static str, now: u64) {
+        if from != self.state {
+            let n = Note::State {
+                at: now,
+                from,
+                to: self.state,
+                why,
+                next: self.retry_at,
+            };
+            self.note(n);
+        }
+    }
+
+    fn note_sent(&mut self, o: &Outgoing, now: u64) {
+        if !self.trace {
+            return;
+        }
+        let Some(m) = parse(&o.payload) else { return };
+        let n = Note::Sent {
+            at: now,
+            kind: m.kind,
+            xid: m.xid,
+            broadcast_flag: m.flags & 0x8000 != 0,
+            ciaddr: m.ciaddr,
+            requested: m.requested,
+            server: m.server,
+            dst: o.dst,
+            secs: u16::from_be_bytes([o.payload[8], o.payload[9]]),
+            attempt: self.tries,
+            next: self.retry_at,
+        };
+        self.note(n);
+    }
+
+    /// A reply the stack dropped before handing it over (bad checksum, not addressed to us).
+    pub fn note_dropped(&mut self, rx: Rx, why: &'static str, now: u64) {
+        self.note(Note::DroppedEarly { at: now, rx, why });
+    }
+
+    fn note_received(&mut self, m: &Msg, rx: Rx, dropped: Option<&'static str>, now: u64) {
+        let n = Note::Received {
+            at: now,
+            kind: m.kind,
+            xid: m.xid,
+            ours: self.xid,
+            flags: m.flags,
+            yiaddr: m.yiaddr,
+            giaddr: m.giaddr,
+            server: m.server,
+            rx,
+            dropped,
+        };
+        self.note(n);
+    }
+
+    /// (Re)starts from scratch: DISCOVER now, with a new transaction and the back-off reset.
     pub fn start(&mut self, now: u64, rng: &mut Rng) {
+        self.start_why(now, rng, "start");
+    }
+
+    fn start_why(&mut self, now: u64, rng: &mut Rng, why: &'static str) {
+        let before = self.state;
         self.state = State::Init;
         self.lease = None;
         self.offer = None;
+        self.reboot = false;
         self.new_exchange(now, rng);
+        self.settle_until = now.saturating_add(SETTLE);
+        self.note_state(before, why, now);
     }
 
-    /// The link came back: renew the lease we have (if any) right away.
+    /// The link went down: nothing is sent until it is back (the caller stops polling), and
+    /// what happens then is [`link_up`](Self::link_up)'s decision.
+    pub fn link_down(&mut self, now: u64) {
+        if self.state != State::Stopped {
+            let n = Note::State {
+                at: now,
+                from: self.state,
+                to: self.state,
+                why: "link down: waiting for the link",
+                next: None,
+            };
+            self.note(n);
+        }
+    }
+
+    /// The link came (back) up: whatever was in progress belonged to another link state, so
+    /// the exchange starts over at once with a new transaction id and the back-off reset.
+    /// With a lease still running, the address is kept and confirmed first (RFC 2131 3.2,
+    /// INIT-REBOOT: a broadcast REQUEST for it, no server id), since the link may now lead
+    /// to another network; without one, DISCOVER.
     pub fn link_up(&mut self, now: u64, rng: &mut Rng) {
         match self.state {
             State::Stopped => {}
-            State::Bound | State::Renewing | State::Rebinding => {
-                self.state = State::Renewing;
-                self.new_exchange(now, rng);
-            }
-            _ => self.start(now, rng),
+            _ => match self.lease {
+                Some(l) if now < l.expires_at => {
+                    let before = self.state;
+                    self.state = State::Requesting;
+                    self.reboot = true;
+                    self.offer = None;
+                    self.new_exchange(now, rng);
+                    self.settle_until = now.saturating_add(SETTLE);
+                    let n = Note::State {
+                        at: now,
+                        from: before,
+                        to: self.state,
+                        why: "link up: confirming the lease (INIT-REBOOT)",
+                        next: self.retry_at,
+                    };
+                    self.note(n);
+                }
+                _ => self.start_why(now, rng, "link up: starting over"),
+            },
         }
     }
 
     pub fn stop(&mut self) {
         self.state = State::Stopped;
         self.retry_at = None;
+        self.reboot = false;
     }
 
     fn new_exchange(&mut self, now: u64, rng: &mut Rng) {
         self.xid = rng.next_u32();
         self.tries = 0;
+        self.backoff_n = 0;
         self.started = now;
         self.retry_at = Some(now);
     }
@@ -241,12 +630,9 @@ impl Client {
         self.retry_at
     }
 
-    /// Backoff for the next retransmission (RFC 2131 4.1: 4 s doubling up to 64 s with ±1 s;
-    /// we start at 1 s so a lost first packet does not cost seconds of boot).
-    fn backoff(&self, rng: &mut Rng) -> u64 {
-        // `tries` counts the message just sent (>= 1).
-        let base = S << self.tries.saturating_sub(1).min(5);
-        base + rng.below(S / 4)
+    /// True while confirming a lease after the link came back (shown as `requesting`).
+    pub fn confirming(&self) -> bool {
+        self.reboot
     }
 
     /// Timer work: returns a message to send when one is due.
@@ -257,76 +643,136 @@ impl Client {
         if now < at {
             return (None, Event::None);
         }
+        let before = self.state;
+        let mut why = "retransmission";
         // Lease timers first.
         if let Some(l) = self.lease {
             if now >= l.expires_at {
-                self.start(now, rng);
-                return (Some(self.message(DISCOVER, now)), Event::Lost);
+                self.start_why(now, rng, "lease expired");
+                let o = self.send(DISCOVER, now, rng);
+                return (Some(o), Event::Lost);
             }
             if self.state == State::Bound && now >= l.t1_at {
                 self.state = State::Renewing;
+                why = "T1: renewing with the server";
                 self.new_exchange(now, rng);
             }
             if self.state == State::Renewing && now >= l.t2_at {
                 self.state = State::Rebinding;
+                why = "T2: rebinding with any server";
                 self.new_exchange(now, rng);
             }
         }
-        let msg = match self.state {
+        let kind = match self.state {
             State::Init | State::Selecting => {
                 self.state = State::Selecting;
-                Some(self.message(DISCOVER, now))
+                why = "discovering";
+                DISCOVER
             }
-            State::Requesting => {
-                if self.tries >= 4 {
-                    // The server went silent after offering: start over.
-                    self.start(now, rng);
-                    Some(self.message(DISCOVER, now))
-                } else {
-                    Some(self.message(REQUEST, now))
-                }
+            State::Requesting if self.reboot && self.backoff_n >= REBOOT_TRIES => {
+                // RFC 2131 3.2: no answer to INIT-REBOOT: the lease may be used for the rest
+                // of its time. Back to its timers.
+                let l = self.lease.expect("confirming a lease");
+                self.reboot = false;
+                self.state = State::Bound;
+                self.retry_at = Some(l.t1_at.max(now));
+                self.note_state(before, "no answer while confirming: keeping the lease", now);
+                return (None, Event::None);
             }
-            State::Renewing | State::Rebinding => Some(self.message(REQUEST, now)),
-            State::Bound | State::Stopped => None,
+            State::Requesting if !self.reboot && self.backoff_n >= REQUEST_TRIES => {
+                // The server went silent after offering: start over.
+                self.start_why(now, rng, "no ACK after the OFFER: starting over");
+                self.state = State::Selecting;
+                why = "discovering";
+                DISCOVER
+            }
+            State::Requesting | State::Renewing | State::Rebinding => REQUEST,
+            State::Bound | State::Stopped => return (None, Event::None),
         };
+        let o = self.send(kind, now, rng);
+        self.note_state(before, why, now);
+        (Some(o), Event::None)
+    }
+
+    /// Builds message `kind`, counts it and sets the retransmission time: a second apart
+    /// while the link settles ([`SETTLE`]), then RFC 2131 4.1 (4 s, doubling up to 64 s,
+    /// each randomised by ±1 s); while renewing or rebinding, 4.4.5 (half the time left, at
+    /// least a minute, never past the next stage).
+    fn send(&mut self, kind: u8, now: u64, rng: &mut Rng) -> Outgoing {
+        let o = self.message(kind, now);
         self.tries += 1;
-        self.retry_at = match (self.state, self.lease) {
-            (State::Bound, Some(l)) => Some(l.t1_at),
-            // RFC 2131 4.4.5: retry at half the remaining time, at least a minute apart, but
-            // never past the next stage.
-            (State::Renewing, Some(l)) => Some(retry_before(now, l.t2_at)),
-            (State::Rebinding, Some(l)) => Some(retry_before(now, l.expires_at)),
-            _ => Some(now + self.backoff(rng)),
-        };
-        (msg, Event::None)
+        self.retry_at = Some(match (self.state, self.lease) {
+            (State::Renewing, Some(l)) => retry_before(now, l.t2_at),
+            (State::Rebinding, Some(l)) => retry_before(now, l.expires_at),
+            _ if now < self.settle_until => now + SETTLE_STEP - S / 4 + rng.below(S / 2 + 1),
+            _ => {
+                self.backoff_n += 1;
+                now + retransmit_delay(self.backoff_n, rng)
+            }
+        });
+        self.note_sent(&o, now);
+        o
     }
 
     /// Handles a message received on the client port.
-    pub fn input(&mut self, payload: &[u8], now: u64) -> (Option<Outgoing>, Event) {
+    pub fn input(
+        &mut self,
+        payload: &[u8],
+        rx: Rx,
+        now: u64,
+        rng: &mut Rng,
+    ) -> (Option<Outgoing>, Event) {
         let Some(m) = parse(payload) else {
+            self.note(Note::DroppedEarly {
+                at: now,
+                rx,
+                why: "not a DHCP message (short, bad magic or hardware type)",
+            });
             return (None, Event::None);
         };
-        if m.op != 2 || m.xid != self.xid || m.chaddr != self.mac.0 {
+        let why = if m.op != 2 {
+            Some("not a reply (op)")
+        } else if m.xid != self.xid {
+            Some("transaction id is not the current one")
+        } else if m.chaddr != self.mac.0 {
+            Some("for another client (chaddr)")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.note_received(&m, rx, Some(why), now);
             return (None, Event::None);
         }
+        let before = self.state;
+        let r = self.input_msg(&m, rx, now, rng);
+        self.note_state(before, kind_name(m.kind), now);
+        r
+    }
+
+    fn input_msg(&mut self, m: &Msg, rx: Rx, now: u64, rng: &mut Rng) -> (Option<Outgoing>, Event) {
         match (self.state, m.kind) {
             (State::Selecting, OFFER) => {
                 let Some(server) = m.server else {
+                    self.note_received(m, rx, Some("OFFER without a server id"), now);
                     return (None, Event::None);
                 };
                 if !m.yiaddr.is_unicast() {
+                    self.note_received(m, rx, Some("offered address is not unicast"), now);
                     return (None, Event::None);
                 }
+                self.note_received(m, rx, None, now);
                 self.offer = Some((m.yiaddr, server));
                 self.state = State::Requesting;
-                self.tries = 1;
-                self.retry_at = Some(now + S);
-                (Some(self.message(REQUEST, now)), Event::None)
+                self.tries = 0;
+                self.backoff_n = 0;
+                (Some(self.send(REQUEST, now, rng)), Event::None)
             }
             (State::Requesting | State::Renewing | State::Rebinding, ACK) => {
                 if !m.yiaddr.is_unicast() {
+                    self.note_received(m, rx, Some("acknowledged address is not unicast"), now);
                     return (None, Event::None);
                 }
+                self.note_received(m, rx, None, now);
                 let secs = m.lease.unwrap_or(3600).max(10);
                 let at = |s: u64| now.saturating_add(s.saturating_mul(S));
                 let (t1, t2) = if secs == u32::MAX {
@@ -363,18 +809,24 @@ impl Client {
                 };
                 self.lease = Some(lease);
                 self.state = State::Bound;
+                self.reboot = false;
                 self.retry_at = Some(lease.t1_at);
                 (None, Event::Bound(lease))
             }
             (State::Requesting | State::Renewing | State::Rebinding, NAK) => {
+                self.note_received(m, rx, None, now);
                 let had = self.lease.is_some();
                 self.state = State::Init;
                 self.lease = None;
                 self.offer = None;
-                self.retry_at = Some(now);
+                self.reboot = false;
+                self.new_exchange(now, rng);
                 (None, if had { Event::Lost } else { Event::None })
             }
-            _ => (None, Event::None),
+            _ => {
+                self.note_received(m, rx, Some("not expected in this state"), now);
+                (None, Event::None)
+            }
         }
     }
 
@@ -387,6 +839,9 @@ impl Client {
         put32(&mut b, 4, self.xid);
         let secs = ((now.saturating_sub(self.started)) / S).min(0xffff) as u16;
         put16(&mut b, 8, secs);
+        // RFC 2131 table 5: ciaddr while renewing or rebinding (we have the address and
+        // answer at it), else zero with the BROADCAST flag: no address to receive at yet (a
+        // server may still unicast to the offered address and our MAC; both are taken).
         let renewing = matches!(self.state, State::Renewing | State::Rebinding);
         if renewing && let Some(l) = self.lease {
             b[12..16].copy_from_slice(&l.addr.0); // ciaddr
@@ -406,6 +861,13 @@ impl Client {
             b.extend_from_slice(&addr.0);
             b.extend_from_slice(&[OPT_SERVER_ID, 4]);
             b.extend_from_slice(&server.0);
+        } else if kind == REQUEST
+            && self.reboot
+            && let Some(l) = self.lease
+        {
+            // INIT-REBOOT: the address we hold, no server id.
+            b.extend_from_slice(&[OPT_REQUESTED_IP, 4]);
+            b.extend_from_slice(&l.addr.0);
         }
         b.extend_from_slice(&[OPT_MAX_SIZE, 2, 0x05, 0xdc]);
         b.extend_from_slice(&[OPT_HOSTNAME, 6]);
