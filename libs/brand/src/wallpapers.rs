@@ -16,8 +16,15 @@ pub fn builtin_title(id: &str) -> Option<&'static str> {
         "lagoon" => Some("Lagoon"),
         "rustpi" => Some("RustPi"),
         "ember" => Some("Ember"),
+        "banana" => Some("RustPi Banana"),
         _ => None,
     }
+}
+
+/// Whether built-in wallpaper `id` has a light and a dark version (Lagoon, Ember); the RustPi
+/// ones are the same in both themes.
+pub fn follows_theme(id: &str) -> bool {
+    crate::Identity::of_wallpaper(id).is_none()
 }
 
 /// What to call a wallpaper: a built-in one's title, a picture's file name without `.png`.
@@ -30,11 +37,11 @@ pub fn title(name: &str) -> String {
 }
 
 /// Draws the built-in wallpaper `id` (Lagoon for an unknown id) at `size`; Lagoon and Ember have
-/// a light and a dark version, RustPi one for both.
+/// a light and a dark version, RustPi and RustPi Banana one for both.
 pub fn render_builtin(id: &str, size: Size, dark: bool, fonts: &mut Fonts<'_, '_>) -> Surface<'static> {
-    if id == "rustpi" {
+    if let Some(identity) = crate::Identity::of_wallpaper(id) {
         let mut s = Surface::new(size.w, size.h);
-        crate::draw_wallpaper(&mut s.canvas(), &mut Rasterizer::new(), fonts);
+        crate::draw_wallpaper_of(identity, &mut s.canvas(), &mut Rasterizer::new(), fonts);
         return s;
     }
     if id == "ember" {

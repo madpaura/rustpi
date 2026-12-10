@@ -1,18 +1,24 @@
 # RustPi on the Banana Pi BPI-M5 (work in progress)
 
 The Banana Pi BPI-M5 (Amlogic S905X3: four Cortex-A55 cores, 4 GiB) is RustPi's second board.
-The port has just started: this page gets a build onto the board and tells you what to expect.
+The same card runs the **BPI-M2 Pro** (same SoC and wiring, 2 GiB, booted with the BPI-M5's
+bootloader and device tree). The port is young: this page gets a build onto the board and tells
+you what to expect.
 
-**What this stage aims at:** the kernel log and a shell on the serial console and, with HDMI
-plugged in at power-on, the desktop on the screen (drawn into the picture U-Boot set up).
-**Not yet:** USB (so no keyboard or mouse:
-the desktop is there to look at), the SD card and eMMC as storage (no `/data`: nothing is kept
-across reboots), Ethernet, WiFi, sound, video decoding, the real-time clock. Each of these needs
-a driver of its own.
+**What works** (seen on a BPI-M2 Pro): the kernel log and a shell on the serial console, all
+four cores and, with HDMI plugged in at power-on, the desktop on the screen (drawn into the
+picture U-Boot set up) with the Banana Pi's own look (the banana in the cog: wallpaper, logo,
+boot animation). **USB**: the port's power, PHYs and hub come up and see a device; the xHCI
+driver behind them (keyboard, mouse, hubs, USB sticks) is proven on QEMU's controller and has
+not been seen on the board yet. USB 2 speeds only.
+**Not yet:** the SD card and eMMC as storage (no `/data`: nothing is kept across reboots, unless
+a USB stick holds it), Ethernet, WiFi, sound, video decoding, the real-time clock. Each of
+these needs a driver of its own.
 
-Nothing on this page has been checked on the bench yet. Where it says "expected", look and tell
-us what you see. The hardware and boot facts behind it (device-tree nodes, registers, U-Boot's
-behaviour, with their sources) are in [bpi-m5-port.md](bpi-m5-port.md).
+Where this page says "expected", look and tell us what you see. The hardware and boot facts
+behind it (device-tree nodes, registers, U-Boot's behaviour, with their sources, and what the
+board showed) are in [bpi-m5-port.md](bpi-m5-port.md), [bpi-m5-usb.md](bpi-m5-usb.md) and
+[bpi-m5-net-mmc.md](bpi-m5-net-mmc.md).
 
 There are two ways onto the board:
 
@@ -198,13 +204,17 @@ It builds the kernel and the system image and writes:
 The kernel command line (the `append` line of `extlinux.conf`, for both ways) is
 
 ```
-hosttz=MIN deftheme=dark wallpaper=rustpi bootanim data=none
+hosttz=MIN deftheme=dark wallpaper=banana bootanim data=none
 ```
 
 `hosttz=` is this PC's time zone (a default: the board has no clock to keep one), the next three
-are the RustPi look as on the Pi, and `data=none` says there is no data volume: there is no
-storage driver for this board yet, and when there is one it must not go looking for a volume on
-the card your other system lives on. Nothing names Bluetooth, a USB stick or a network device.
+are the RustPi look with the Banana Pi's wallpaper (the desktop also recognises the board by its
+model, so logo, boot animation and texts are the Banana Pi's whatever this word says; a card
+made before this still says `wallpaper=rustpi` and keeps the raspberry wallpaper until that word
+is changed), and `data=none` says there is no data volume: there is no driver for the card slot
+yet, and when there is one it must not go looking for a volume on the card your other system
+lives on. Nothing names Bluetooth, a USB stick or a network device (`--append data=sda` puts the
+data volume on a USB stick: a blank one is formatted).
 The usual options add to it: `--append "debug"` (more kernel log), `--kbd fr`, `--theme light`,
 `--res`, `--scale`, `--tz`. Edit the `append` line on the card afterwards just as well (one line,
 no `$`: U-Boot would expand it).
@@ -303,7 +313,7 @@ Then load and start (load `system.img` last: `${filesize}` is the size of the la
 ```
 => load mmc 0:1 ${kernel_addr_r} /boot/rustpi/Image
 => load mmc 0:1 ${ramdisk_addr_r} /boot/rustpi/system.img
-=> setenv bootargs deftheme=dark wallpaper=rustpi bootanim data=none debug
+=> setenv bootargs deftheme=dark wallpaper=banana bootanim data=none debug
 => booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdtcontroladdr}
 ```
 

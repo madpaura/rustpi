@@ -14,7 +14,7 @@
 //! | `resolution` | screen mode `WIDTHxHEIGHT` (`1920x1200`) | the mode the display booted in |
 //! | `sound_output` | `auto`, `headphones`, `hdmi` | `auto` |
 //! | `volume` | percent, `0`..`100` (an optional `%`) | `100` |
-//! | `wallpaper` | a built-in id (`lagoon`, `rustpi`) or a picture `/data/wallpapers/NAME.png` | `lagoon` (a board's `wallpaper=` boot option) |
+//! | `wallpaper` | a built-in id (`lagoon`, `rustpi`, `ember`, `banana`) or a picture `/data/wallpapers/NAME.png` | the board's (`rustpi` on a Raspberry Pi, `banana` on a Banana Pi), else `lagoon`; a `wallpaper=` boot option instead |
 //! | `wallpaper_minutes` | slideshow interval in minutes, `0` (never) .. `1440` | `0` |
 //! | `window_style` | `lagoon`, `bay` | `lagoon` |
 //! | `dock` | the Bay dock's apps, launcher names separated by commas | `Files,Terminal,Editor,Calculator,System Monitor,Settings` |
@@ -24,7 +24,8 @@
 //! a corrupt file can never stop the desktop. Rewriting ([`Prefs::set`] + [`Prefs::to_text`])
 //! keeps comments, blank lines and unknown keys in place and drops only unreadable lines.
 //!
-//! **Precedence** ([`resolve`]): built-in defaults < `hosttz=` and `deftheme=` on the command
+//! **Precedence** ([`resolve`]): built-in defaults < the board's wallpaper
+//! ([`Overrides::board_wallpaper`], from its model) < `hosttz=` and `deftheme=` on the command
 //! line (the host's zone, a board's default theme, `wallpaper=` a board's default wallpaper: defaults only) < the file < explicit command-line options (`theme=`, `kbd=`, `tz=`,
 //! `reducemotion`, `clock=`, `scale=`, `res=`). Command-line values apply to that boot only: the host persists
 //! only settings the user changes ([`crate::HostAction::SettingChanged`] → [`store`]).
@@ -454,6 +455,10 @@ pub struct Overrides {
     pub resolution: Option<Resolution>,
     /// `wallpaper=rustpi`: the wallpaper when the file names none (a board's default).
     pub default_wallpaper: Option<String>,
+    /// The board's own wallpaper (its `vibe_brand::Identity`'s, `banana` on a Banana Pi):
+    /// not a command-line word, the host sets it from the board's model. Below everything
+    /// else: `wallpaper=` and the file both win.
+    pub board_wallpaper: Option<String>,
 }
 
 impl Overrides {
@@ -540,6 +545,9 @@ pub fn resolve(file: Option<&[u8]>, o: &Overrides) -> Resolved {
     }
     if let Some(d) = o.default_dark {
         s.dark = d;
+    }
+    if let Some(w) = o.board_wallpaper.as_ref().filter(|w| vibe_proto::wallpaper_ok(w)) {
+        s.wallpaper = w.clone();
     }
     if let Some(w) = &o.default_wallpaper {
         s.wallpaper = w.clone();
@@ -839,6 +847,19 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!(resolve(None, &o).settings.wallpaper, "rustpi");
         assert_eq!(resolve(Some(b"wallpaper = lagoon\n"), &o).settings.wallpaper, "lagoon");
+        // The board's own wallpaper (a Banana Pi's, from its model) is the default without
+        // any command line; `wallpaper=` overrides it, the file wins over both.
+        let board = Overrides { board_wallpaper: Some("banana".into()), ..Overrides::default() };
+        assert_eq!(resolve(None, &board).settings.wallpaper, "banana");
+        assert_eq!(resolve(Some(b"wallpaper = ember\n"), &board).settings.wallpaper, "ember");
+        let both = Overrides { board_wallpaper: Some("banana".into()), ..o.clone() };
+        assert_eq!(resolve(None, &both).settings.wallpaper, "rustpi");
+        assert_eq!(resolve(Some(b"wallpaper = banana\n"), &both).settings.wallpaper, "banana");
+        let bad = Overrides { board_wallpaper: Some("nope".into()), ..Overrides::default() };
+        assert_eq!(resolve(None, &bad).settings.wallpaper, "lagoon");
+        let mut p = Prefs::default();
+        store(&mut p, &Setting::Wallpaper("banana".into()));
+        assert_eq!(resolve(Some(p.to_text().as_bytes()), &Overrides::default()).settings.wallpaper, "banana");
         let mut p = Prefs::default();
         store(&mut p, &Setting::Wallpaper("/data/wallpapers/a b.png".into()));
         store(&mut p, &Setting::WallpaperMinutes(60));

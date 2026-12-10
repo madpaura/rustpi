@@ -273,9 +273,11 @@ pub struct Config {
     pub repeat_interval_ms: u16,
     /// Apps offered by the launcher.
     pub apps: Vec<AppEntry>,
-    /// The Raspberry Pi's identity (`vibe_brand`): RustPi is the default wallpaper (shown when
-    /// a picture cannot be read) and the launcher's footer names it.
-    pub rustpi: bool,
+    /// The board's identity (`vibe_brand::Identity`, the host decides it from the board's
+    /// model): its wallpaper (RustPi, RustPi Banana) is the default one (shown when a picture
+    /// cannot be read) and the launcher's footer names the board ("Banana Pi desktop").
+    /// `None`: vibeOS (Lagoon).
+    pub identity: Option<vibe_brand::Identity>,
     /// The wallpaper ([`vibe_proto::Settings::wallpaper`]; an invalid name means the default).
     pub wallpaper: alloc::string::String,
     /// The slideshow interval in minutes (0: never).
@@ -321,7 +323,7 @@ impl Default for Config {
             repeat_delay_ms: 500,
             repeat_interval_ms: 33,
             apps: Vec::new(),
-            rustpi: false,
+            identity: None,
             wallpaper: alloc::string::String::from(vibe_proto::BUILTIN_WALLPAPERS[0]),
             wallpaper_minutes: 0,
             window_style: vibe_proto::WINDOW_LAGOON,

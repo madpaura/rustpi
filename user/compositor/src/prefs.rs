@@ -29,11 +29,13 @@ use vibe_wm::prefs::{self, Overrides, Prefs};
 /// writes once, when it stops).
 pub const DEBOUNCE_MS: u64 = 400;
 
-/// Startup settings: defaults < `hosttz=` < the file < the command line.
-pub fn load<'a>(args: impl Iterator<Item = &'a str>) -> (Settings, Store) {
+/// Startup settings: defaults < the board's wallpaper (`board_wallpaper`: its identity's) <
+/// `hosttz=` < the file < the command line.
+pub fn load<'a>(args: impl Iterator<Item = &'a str>, board_wallpaper: Option<&str>) -> (Settings, Store) {
     let t0 = Instant::now().as_nanos();
     let mut cmd_warnings = Vec::new();
-    let o = Overrides::parse(args, &mut cmd_warnings);
+    let mut o = Overrides::parse(args, &mut cmd_warnings);
+    o.board_wallpaper = board_wallpaper.map(String::from);
     for w in &cmd_warnings {
         println!("compositor: boot option: {}", w);
     }

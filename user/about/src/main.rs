@@ -1,5 +1,5 @@
-//! about: the About window — on a Raspberry Pi "About RustPi" (the RustPi logo, `vibe_brand`),
-//! elsewhere "About vibeOS". Live system figures (uptime, memory, processes; a periodic source
+//! about: the About window — on a Raspberry Pi or a Banana Pi "About RustPi" (the RustPi logo
+//! with the board's fruit, `vibe_brand::Identity`), elsewhere "About vibeOS". Live system figures (uptime, memory, processes; a periodic source
 //! of the event loop) and the machine as the kernel describes it (`SYS_INFO` `HARDWARE`: board,
 //! processor, memory, SoC sensors, firmware, display, storage, network, WiFi, USB, input; the
 //! sensors refreshed every few seconds), the kernel command line; copy it all or close.
@@ -53,6 +53,8 @@ struct About {
     procs: WidgetId,
     status: WidgetId,
     logo: WidgetId,
+    /// The board's identity (its fruit in the logo).
+    identity: Option<vibe_brand::Identity>,
     cmdline: String,
     /// Rows showing sensor values: report key and its label.
     live: Vec<(String, WidgetId)>,
@@ -151,9 +153,8 @@ impl About {
         let si = sysinfo::system().ok();
         let cmdline = sysinfo::cmdline().unwrap_or_default();
         let hw = sysinfo::hardware().unwrap_or_default();
-        let rustpi = hw
-            .iter()
-            .any(|(k, v)| k == "board.model" && v.contains("Raspberry Pi"));
+        let identity = identity(&hw, &cmdline);
+        let rustpi = identity.is_some();
         let cpus = si.map_or(1, |s| s.cpu_count);
         let mut a = About {
             cx: cx.clone(),
@@ -162,6 +163,7 @@ impl About {
             procs: WidgetId::NONE,
             status: WidgetId::NONE,
             logo: WidgetId::NONE,
+            identity,
             cmdline,
             live: Vec::new(),
             seconds: 0,
@@ -185,8 +187,8 @@ impl About {
                             }
                             b.column().spacing(2).fill().children(|b| {
                                 b.title(if rustpi { "RustPi" } else { "vibeOS" });
-                                if rustpi {
-                                    b.caption("An OS for Raspberry Pi, written in Rust");
+                                if let Some(id) = identity {
+                                    b.caption(&format!("An OS for {}, written in Rust", id.board()));
                                 }
                                 b.caption(&format!(
                                     "RustPi {} \u{b7} vibeOS {} \u{b7} arm64",
@@ -237,8 +239,13 @@ impl About {
                     b.card().spacing(4).children(|b| {
                         b.heading("Credits");
                         b.label(&format!(
-                            "RustPi is a port of vibeOS {} (MIT licence) to the Raspberry Pi.",
-                            vibe_rt::version::VIBEOS
+                            "RustPi is a port of vibeOS {} (MIT licence) to the Raspberry Pi{}.",
+                            vibe_rt::version::VIBEOS,
+                            if identity == Some(vibe_brand::Identity::BananaPi) {
+                                " and the Banana Pi"
+                            } else {
+                                ""
+                            }
                         ));
                         b.label(vibe_rt::version::VIBEOS_URL).dim();
                     });
@@ -314,7 +321,8 @@ impl About {
                 }
             };
             let s = size.w.min(size.h) as f32;
-            vibe_brand::draw_logo(
+            vibe_brand::draw_logo_of(
+                self.identity.unwrap_or(vibe_brand::Identity::RaspberryPi),
                 &mut d.canvas,
                 &mut vibe_gfx::Rasterizer::new(),
                 0.0,
@@ -361,11 +369,16 @@ impl App for About {
     }
 }
 
+/// The board's identity: from its model in the hardware report, else the command line's
+/// `wallpaper=` (as the compositor decides it).
+fn identity(hw: &[(String, String)], cmdline: &str) -> Option<vibe_brand::Identity> {
+    let model = hw.iter().find(|(k, _)| k == "board.model").map(|(_, v)| v.as_str());
+    vibe_brand::Identity::detect(model, cmdline.split(' '))
+}
+
 fn main() -> i32 {
-    let rustpi = sysinfo::hardware()
-        .unwrap_or_default()
-        .iter()
-        .any(|(k, v)| k == "board.model" && v.contains("Raspberry Pi"));
+    let hw = sysinfo::hardware().unwrap_or_default();
+    let rustpi = identity(&hw, &sysinfo::cmdline().unwrap_or_default()).is_some();
     let title = if rustpi {
         "About RustPi"
     } else {

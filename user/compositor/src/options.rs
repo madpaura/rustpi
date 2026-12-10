@@ -21,10 +21,11 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 /// | `perfpanel` | (measurement) offset every other CPU sample so each status period repaints the panel's gauges: with `perf`, one panel-tick frame per 2 s window |
 /// | `wmlog` | log the window list (geometry, state) whenever it changes (tests) |
 /// | `debugkeys` | Ctrl+Alt+Shift+F12 crashes the compositor on purpose (restart tests) |
+/// The board's identity (the raspberry or the banana, `vibe_brand::Identity`) is not an option:
+/// it comes from the board's model ([`identity`]); `wallpaper=rustpi|banana` names it only where
+/// the model does not (QEMU).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
-    /// `wallpaper=rustpi`: the RustPi wallpaper (the Raspberry Pi's default command line).
-    pub rustpi: bool,
     /// `bootanim`: play the RustPi boot animation before the desktop.
     pub boot_anim: bool,
     pub sw_cursor: bool,
@@ -40,7 +41,6 @@ impl Options {
         for a in args {
             match a.split_once('=') {
                 Some(("cursor", "sw")) => o.sw_cursor = true,
-                Some(("wallpaper", "rustpi")) => o.rustpi = true,
                 _ => match a {
                     "swcursor" => o.sw_cursor = true,
                     "bootanim" => o.boot_anim = true,
@@ -54,6 +54,15 @@ impl Options {
         }
         o
     }
+}
+
+/// The identity to show: the board's, from its model in the kernel's hardware report (what
+/// `uname -a` prints: "Raspberry Pi 3 Model B Rev 1.2", "Banana Pi BPI-M5"), else the one the
+/// command line's `wallpaper=` names, else none (vibeOS). The report is read once, at startup.
+pub fn identity<'a>(args: impl Iterator<Item = &'a str>) -> Option<vibe_brand::Identity> {
+    let hw = vibe_rt::sysinfo::hardware().unwrap_or_default();
+    let model = hw.iter().find(|(k, _)| k == "board.model").map(|(_, v)| v.as_str());
+    vibe_brand::Identity::detect(model, args)
 }
 
 pub use vibe_wm::apps::{Grant, caps};

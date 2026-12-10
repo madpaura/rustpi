@@ -38,8 +38,8 @@ pub(crate) struct Wall {
 }
 
 impl Wall {
-    pub(crate) fn new(name: &str, minutes: u16, rustpi: bool) -> Wall {
-        let default = if rustpi { "rustpi" } else { vibe_proto::BUILTIN_WALLPAPERS[0] };
+    pub(crate) fn new(name: &str, minutes: u16, identity: Option<vibe_brand::Identity>) -> Wall {
+        let default = identity.map_or(vibe_proto::BUILTIN_WALLPAPERS[0], |i| i.wallpaper());
         let name = if vibe_proto::wallpaper_ok(name) { name } else { default };
         Wall {
             name: String::from(name),
@@ -63,10 +63,13 @@ impl Wall {
 
 /// A plain colour close to the default wallpaper, shown while the first picture loads.
 fn placeholder(size: Size, default: &str, dark: bool) -> Surface<'static> {
-    let c = match (default, dark) {
-        ("rustpi", _) => 0xff16_110f,
-        (_, true) => 0xff0a_1d24,
-        _ => 0xffcd_e6e3,
+    // The RustPi wallpapers' ground (the same in both themes), Lagoon's dark and light.
+    let c = if !vibe_brand::wallpapers::follows_theme(default) {
+        vibe_brand::palette::FORGE.0
+    } else if dark {
+        0xff0a_1d24
+    } else {
+        0xffcd_e6e3
     };
     let mut s = Surface::new(size.w, size.h);
     s.pixels_mut().fill(c);
@@ -254,11 +257,11 @@ impl Engine {
         }
     }
 
-    /// After a theme change: Lagoon has a light and a dark version.
+    /// After a theme change: Lagoon and Ember have a light and a dark version.
     pub(crate) fn wallpaper_theme_changed(&mut self) {
         self.frost_dirty = true;
         let name = self.wall.name.clone();
-        if vibe_proto::wallpaper_picture(&name).is_none() && name != "rustpi" {
+        if vibe_proto::wallpaper_picture(&name).is_none() && vibe_brand::wallpapers::follows_theme(&name) {
             self.wall.fade = None;
             self.wallpaper = self.builtin_wallpaper(&name);
         } else if self.wall.placeholder {

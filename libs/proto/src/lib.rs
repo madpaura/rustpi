@@ -742,8 +742,9 @@ pub const WINDOW_BAY: u8 = 1;
 /// The window styles by id, indexed by [`Settings::window_style`] (the default first).
 pub const WINDOW_STYLES: [&str; 2] = ["lagoon", "bay"];
 
-/// The built-in wallpapers by id (drawn by `vibe_brand::wallpapers`), the default first.
-pub const BUILTIN_WALLPAPERS: [&str; 3] = ["lagoon", "rustpi", "ember"];
+/// The built-in wallpapers by id (drawn by `vibe_brand::wallpapers`), the default first:
+/// Lagoon, RustPi (the Raspberry Pi's), Ember, RustPi Banana (the Banana Pi's).
+pub const BUILTIN_WALLPAPERS: [&str; 4] = ["lagoon", "rustpi", "ember", "banana"];
 /// Where wallpaper pictures live (PNG files); [`Setting::Wallpaper`] names one by its path.
 pub const WALLPAPER_DIR: &str = "/data/wallpapers";
 /// Longest wallpaper name (a picture's path).

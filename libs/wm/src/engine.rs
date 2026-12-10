@@ -257,7 +257,7 @@ impl Engine {
             icons: IconCache::new(),
             shadows: ShadowCache::new(6),
             wallpaper: Surface::new(0, 0),
-            wall: crate::wallpaper::Wall::new(&cfg.wallpaper, cfg.wallpaper_minutes, cfg.rustpi),
+            wall: crate::wallpaper::Wall::new(&cfg.wallpaper, cfg.wallpaper_minutes, cfg.identity),
             frost_top: Surface::new(0, 0),
             frost_bottom: Surface::new(0, 0),
             dock_glass: Surface::new(0, 0),
@@ -295,10 +295,10 @@ impl Engine {
             clock_face: ClockFace::Uptime(0),
             panel: Panel::new(screen, scale, look.is_bay()),
             launcher: Launcher {
-                footer: if cfg.rustpi {
-                    ("RustPi", "Raspberry Pi desktop")
-                } else {
-                    ("vibeOS", "Lagoon desktop")
+                footer: match cfg.identity {
+                    Some(vibe_brand::Identity::RaspberryPi) => ("RustPi", "Raspberry Pi desktop"),
+                    Some(vibe_brand::Identity::BananaPi) => ("RustPi", "Banana Pi desktop"),
+                    None => ("vibeOS", "Lagoon desktop"),
                 },
                 ..Launcher::new()
             },

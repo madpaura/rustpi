@@ -361,8 +361,11 @@ userspace).
   the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty area keeps the
   buffers), since a video plane would cover a dialog drawn in the window.
 - **Wallpaper** (`Settings::wallpaper`/`wallpaper_minutes`, keys `wallpaper`/`wallpaper_minutes` in
-  desktop.conf; the board's `wallpaper=` boot option is the default below the file): a built-in one
-  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember; drawn by `vibe_brand::wallpapers`) or a PNG picture
+  desktop.conf; below the file the `wallpaper=` boot option, below that the board's own: `rustpi` on a
+  Raspberry Pi, `banana` on a Banana Pi, by `vibe_brand::Identity` from the hardware report's `board.model`,
+  which also picks the logo, the boot animation and the texts; without a known model `wallpaper=` names the
+  identity): a built-in one
+  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember, RustPi Banana (`banana`); drawn by `vibe_brand::wallpapers`) or a PNG picture
   in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`; nothing else, so a client
   cannot point the compositor at other files). Pictures are decoded by a compositor thread
   (`user/compositor/src/wallload.rs`, waited on in the loop; seconds for a 4K photo on the Pi) straight into

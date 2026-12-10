@@ -17,11 +17,13 @@
 
 use std::path::Path;
 
-/// The kernel command line of a BPI-M5 card (before the user's options): the RustPi look, and
-/// no data volume (`data=none`): the kernel has no storage driver for this board yet, and when
-/// it has one it must not go looking for a volume on the card the user's system lives on. No
-/// `bt=` or `data=sda`: there is no Bluetooth or USB driver for this board.
-pub const DEFAULT_CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=none";
+/// The kernel command line of a BPI-M5 card (before the user's options): the RustPi look with
+/// the Banana Pi's banana (`wallpaper=banana`; the desktop also finds it from the board's model,
+/// this names it explicitly, as the Pi's line names `rustpi`), and no data volume
+/// (`data=none`): the kernel has no driver for this board's card slot yet, and when it has one
+/// it must not go looking for a volume on the card the user's system lives on. No `bt=`: there
+/// is no Bluetooth driver for this board. (A USB stick can hold the volume: `--append data=sda`.)
+pub const DEFAULT_CMDLINE: &str = "deftheme=dark wallpaper=banana bootanim data=none";
 
 /// The directory holding the kernel and the system image, beside `extlinux/`.
 pub const DIR: &str = "rustpi";
@@ -737,6 +739,9 @@ mod tests {
     fn default_cmdline_names_no_missing_device() {
         let words: Vec<&str> = DEFAULT_CMDLINE.split(' ').collect();
         assert!(words.contains(&"data=none"));
+        // The Banana Pi's own wallpaper, never the Raspberry Pi's.
+        assert!(words.contains(&"wallpaper=banana") && words.contains(&"bootanim"));
+        assert!(!words.iter().any(|w| w.starts_with("wallpaper=") && *w != "wallpaper=banana"));
         for w in &words {
             assert!(!w.starts_with("bt=") && !w.starts_with("netdev="), "{w}");
             assert!(!w.starts_with("data=") || *w == "data=none", "{w}");
