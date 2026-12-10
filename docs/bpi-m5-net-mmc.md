@@ -1113,6 +1113,71 @@ cache lines speculatively during the DMA, so invalidate **after** the transfer a
 8. **eMMC width/timing mismatch**: CFG 8-bit before BUS_WIDTH = 2 was accepted, or DDR bit set
    without DDR mode.
 
+## Measured on a BPI-M2 Pro (2026-12-10, at the prompt of U-Boot 2024.07 from Armbian)
+
+Read with `md.l`, `mii` and `mmc info`. Where these differ from the text above, these are right
+for this board and boot chain.
+
+### Ethernet
+
+| What | Network never started | After `dhcp` (as after a TFTP boot) |
+|---|---|---|
+| PRG_ETH0 / PRG_ETH1 (0xFF63_4540) | 0x0000_1601 / 0 | same |
+| ETH_PHY_CNTL0..2 (0xFF64_C080) | 0, 0, 0 (external bus; the internal PHY's PLL is not running) | same |
+| HHI_MEM_PD_REG0 (0xFF63_C100) | 0xFFFC_00F3 (bits 3:2 clear) | |
+| HHI_GCLK_MPEG0 / MPEG1 (0xFF63_C140) | 0xFFFF_FFFF both (every gate on) | |
+| MAC Configuration (0x0000) | 0 | 0x0020_E800 (100 full, RE/TE off) |
+| Version (0x0020) | 0x0000_1137 (core 3.7, user 0x11) | |
+| MAC address 0 High / Low | bit 31 of the high word set, bytes 5 and 4 of the address in its low 16 bits, bytes 3..0 in the low word (U-Boot's `ethaddr`: a locally administered address made from the SoC's serial number) | same |
+| DMA Bus Mode (0x1000) | 0x0002_0100 (reset value) | 0x0001_C800 |
+| DMA RX / TX list (0x100C / 0x1010) | 0 | 0x7BF4_AD80 / 0x7BF4_A980 (U-Boot's memory) |
+| DMA Status (0x1014) | 0 | 0x0400_0546 (stale bits) |
+| DMA Operation Mode / Interrupt Enable | 0 / 0 | 0x0020_0000 / 0 |
+| Hardware feature (0x1058) | **0x000D_4F37: bit 24 clear, normal descriptors** | |
+| PHY page register (0x1F) | 0 | **0x0A43** |
+
+- The RTL8211F answers at MDIO address **1** and at 0 (its broadcast address). ID 0x001C / 0xC916;
+  register 15 = 0x2000.
+- U-Boot's tree for `ethernet@ff3f0000`: `phy-mode = "rgmii-txid"`, `interrupts = <0 8 4>`,
+  `snps,reset-gpio` GPIOZ_15 with `snps,reset-delays-us = <0 10000 1000000>` and
+  `snps,reset-active-low`, FIFO depths 4096 / 2048, no `max-speed`.
+- On this bench the link is **100 Mb/s full duplex**: BMSR 0x79AD, register 4 = 0x01E1, partner
+  (5) = 0xC1E1, register 10 = 0x0800 (the partner offers 1000 full), status register 0x1A (page
+  0xA43) = 0x301E, and register 9 reads 0. With 0x0200 written to register 9 and autonegotiation
+  restarted, the link stayed down for more than 6 s and then came back at 100 Mb/s with register
+  9 reading 0 again, nobody having written it: the PHY withdraws its gigabit advertisement by
+  itself when gigabit cannot be established (a cable with two pairs, probably). A driver must
+  wait that out and use the speed the status register reports.
+
+### SD and eMMC
+
+| What | After U-Boot's probe | After U-Boot initialised the card |
+|---|---|---|
+| SD CLOCK (0xFFE0_5000) | 0x0000_033F | **0x0000_0354** (1 GHz / 20 = 50 MHz, core phase field 3) |
+| SD CFG (0x44) | 0x0080_4791 | 0x0080_4891 (4-bit, block length 9, bit 23 set) |
+| SD STATUS / IRQ_EN | 0x01FF_0000 / 0 | 0x01FF_0000 / 0 |
+| eMMC CLOCK (0xFFE0_7000) | 0x0000_033F | 0x0000_0354 |
+| eMMC CFG | 0x0080_4791 | 0x0080_4892 (8-bit) |
+| HHI_SD_EMMC_CLK_CNTL (0xFF63_C264) | 0x0080_0000 (gate only) | |
+| HHI_NAND_CLK_CNTL (0xFF63_C25C) | 0x0000_0080 (gate only) | |
+| Card detect (0xFF63_4454), card in | 0x0000_002F (bit 6 clear) | |
+| Reset register 0xFFD0_1008 | 0 | |
+
+- U-Boot runs the SD slot at 50 MHz ("SD High Speed (50MHz)", 4-bit), not the 40 MHz computed in
+  B.7. The card on the bench: manufacturer 0x02, OEM 0x544D, "SA16G", SD 3.0, 14.4 GiB.
+- The M2 Pro's eMMC: manufacturer 0x15, "AJTD4R", MMC 5.1, 14.6 GiB, 8-bit high speed at 52 MHz
+  in U-Boot, two 4 MiB boot areas (not write protected) and a 4 MiB RPMB.
+
+### Loading a test kernel without touching the card
+
+`reboot` in RustPi's serial shell resets the board (PSCI); a key during U-Boot's two-second
+countdown stops it; then `setenv stdin serial` (the USB keyboard is an input too), `setenv
+autoload no; dhcp; setenv serverip PC`, `tftpboot ${kernel_addr_r} Image`, `tftpboot
+${ramdisk_addr_r} system.img`, `setenv bootargs ...`, `booti ${kernel_addr_r}
+${ramdisk_addr_r}:${filesize} ${fdtcontroladdr}` (0x0808_0000, 0x1300_0000; the tree is at
+0x7BF1_C540). This U-Boot has `tftpboot`, `pxe`, `loadb`/`loadx`/`loady` and `ums`, but no
+`wget`, `tftpsrv` or `fastboot`: the PC must accept the TFTP request (inbound UDP 69).
+
 ## Sources
 
 Linux (raw.githubusercontent.com/torvalds/linux/master/...):
