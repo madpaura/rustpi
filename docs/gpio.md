@@ -14,6 +14,8 @@ Pi, and how it all works underneath.
 - [PWM](#pwm)
 - [I2C](#i2c)
 - [SPI](#spi)
+- [UART](#uart)
+- [A real-time clock](#a-real-time-clock)
 - [Building and running your program](#building-and-running-your-program)
 - [Errors](#errors)
 - [How it works](#how-it-works)
@@ -419,6 +421,60 @@ the FIFO is refilled; SPI devices do not mind.
 runs at up to 400 MHz. RustPi asks the firmware for the measured rate before each transfer, so
 the speed you set is the speed on the wire.
 
+## UART
+
+A serial port on the header: **TXD on GPIO 14** (header pin 8), **RXD on GPIO 15** (pin 10),
+8 data bits, no parity, 1 stop bit, 300 to 1 000 000 baud, 3.3 V levels. Cross the wires: the
+Pi's TXD to the device's RX, RXD to its TX, plus GND. A 5 V device needs a level shifter, an
+RS-232 port a converter (MAX3232).
+
+```sh
+uart -b 9600 listen          # print what a GPS module sends, until Ctrl-C
+uart send hello              # "hello" and a newline at 115200
+uart test                    # the baud rate checked by timing; with TXD wired to RXD, the data
+```
+
+```rust
+use vibe_rt::uart::Uart;
+use vibe_rt::time::{Duration, Instant};
+
+let mut port = Uart::open(115_200)?;
+port.write_all(b"AT\r\n")?;
+let mut buf = [0u8; 64];
+let n = port.read(&mut buf, Some(Instant::after(Duration::from_secs(1))))?;  // TIMED_OUT if silent
+port.set_baud(9600)?;
+port.flush()?;                // wait until everything queued has gone out
+```
+
+| | |
+|---|---|
+| `Uart::open(baud)` | The port at `baud`, 8N1. |
+| `read(buf, deadline)`, `try_read(buf)` | Received bytes (a 4 KiB queue fills while you are busy). |
+| `write_all(data)`, `flush()` | Sending (a 4 KiB queue; `flush` waits until it is on the wire). |
+| `set_baud(baud)`, `baud()` | The rate the divider gives, within a few percent. |
+
+The port is the Pi's **mini UART**. Its baud rate is divided from the core clock, which the Pi 3
+changes with the CPU's speed, so **while a port is open the CPU stays at full speed** (1.2 GHz)
+and the rate holds. The full UART belongs to Bluetooth, which is on by default; with Bluetooth
+off (`bt=off`) GPIO 14/15 carry the serial console instead and the port refuses to open
+(`ACCESS`).
+
+## A real-time clock
+
+The Pi has no clock that runs without power: at boot the time comes from the network (`ntp`).
+A **DS3231** (or DS1307) module on the I2C pins keeps it instead: VCC to 3V3 (pin 1), GND, SDA
+to pin 3, SCL to pin 5.
+
+```sh
+rtc          # the chip's time and the system's
+rtc set      # writes the system's time into the chip
+```
+
+At boot `init` runs `rtc --boot` before the network comes up: if a chip at address 0x68 holds a
+valid time, the system clock is set from it at once. `ntp` then keeps correcting it from the
+network and writes each correction back into the chip. The I2C bus is free for your programs
+again as soon as `rtc` has read the time. `rtc=off` on the kernel command line skips it.
+
 ## Building and running your program
 
 A RustPi program is a `no_std` Rust binary on `vibe-rt`, built for `aarch64-unknown-none`.
@@ -533,8 +589,8 @@ your program ── vibe_rt::gpio::Pin ── syscalls GPIO_* ── kernel Gpio
 ## Limits
 
 - One I2C bus (bus 1, 7-bit addresses, no repeated start), one SPI bus (SPI0, up to 4096 bytes a
-  transfer, no DMA), two PWM channels on fixed pins (18 and 19). No 1-Wire or UART for programs
-  yet.
+  transfer, no DMA), two PWM channels on fixed pins (18 and 19), one UART (the mini UART: no
+  parity or hardware flow control). No 1-Wire yet.
 - PWM and the headphone jack's sound exclude each other (they share the hardware).
 - Edges are counted, not queued: `events` tells how many happened and when the last one was,
   not each one's time.
@@ -550,6 +606,8 @@ gpio test        # on the Pi: pulls, output read-back, ownership, edges and waki
 gpio test 5      # on another free pin
 pwm test         # 25/50/75/0/100 % duty, measured by sampling GPIO 18 (nothing connected)
 i2c scan         # with nothing connected: no device answers (exit 1)
+uart test        # the baud rate from the time 1000 bytes take; with TXD wired to RXD, the data
+rtc              # with no chip connected: "no clock chip at 0x68" (exit 1)
 spi test         # a 4 KiB transfer's time against the clock; with MOSI wired to MISO, the data
 ```
 

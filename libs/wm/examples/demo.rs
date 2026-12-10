@@ -204,6 +204,12 @@ fn script(dark: bool, check: bool, window_style: u8) {
             s.settle();
         }
     }
+    // A weak supply: the bolt in the meters (since boot, then now).
+    for (power, shot) in [(1u8, "power-since-boot"), (2, "power-now")] {
+        s.eng.set_status(vibe_wm::Status { cpu: 12, mem_used: 310, mem_total: 1024, power });
+        s.settle();
+        s.shot(shot);
+    }
     let _ = (fil, set);
     if check {
         println!("{}: {} frames verified against full repaints", s.prefix, s.checks);

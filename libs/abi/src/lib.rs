@@ -609,8 +609,34 @@ pub mod sys {
     /// of `bus::PWM_TICK_NS`; `period_ns == 0` stops it (the pin low).
     pub const PWM_SET: u64 = 180;
 
+    // ---- UART (`obj::UART`; see [`super::uart`]) ---------------------------------------------
+    /// `uart_open(port, 0) -> handle`. Port 0: the mini UART on GPIO 14 (TXD, header pin 8) and
+    /// 15 (RXD, pin 10), 115200 8N1. Free while Bluetooth has the full UART (the default); with
+    /// Bluetooth off those pins are the serial console (`ACCESS`). While a port is open the CPU
+    /// clock stays at its maximum (the mini UART's baud rate is divided from the core clock,
+    /// which follows it). `READABLE` while received bytes wait, `WRITABLE` while the send queue
+    /// has room. Errors as `I2C_OPEN`.
+    pub const UART_OPEN: u64 = 181;
+    /// `uart_config(h, baud) -> actual baud`. Needs `WRITE`. `uart::MIN_BAUD..=MAX_BAUD`.
+    pub const UART_CONFIG: u64 = 182;
+    /// `uart_read(h, buf, cap) -> n`. Needs `READ`. Received bytes (`SHOULD_WAIT`: none yet).
+    pub const UART_READ: u64 = 183;
+    /// `uart_write(h, buf, len) -> n`. Needs `WRITE`. Queues up to `len` bytes to send
+    /// (`SHOULD_WAIT`: the queue is full).
+    pub const UART_WRITE: u64 = 184;
+    /// `uart_pending(h) -> n`. Bytes queued or in the transmitter, not yet on the wire.
+    pub const UART_PENDING: u64 = 185;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 181;
+    pub const COUNT: u64 = 186;
+}
+
+/// UART (`sys::UART_*`).
+pub mod uart {
+    pub const MIN_BAUD: u64 = 300;
+    pub const MAX_BAUD: u64 = 1_000_000;
+    /// Receive and send queues, each.
+    pub const QUEUE: usize = 4096;
 }
 
 /// I2C, SPI and PWM (`sys::I2C_*`, `SPI_*`, `PWM_*`) on the Raspberry Pi 3's header.
@@ -808,6 +834,8 @@ pub mod obj {
     pub const SPI_BUS: u32 = 16;
     /// A PWM channel (`PWM_OPEN`).
     pub const PWM: u32 = 17;
+    /// A serial port (`UART_OPEN`).
+    pub const UART: u32 = 18;
 }
 
 /// Handle rights.
@@ -1728,6 +1756,8 @@ pub mod info {
     /// storage, network, USB, input), UTF-8 text, one `section.key=value` per line. Copies up
     /// to `len` bytes and returns the full length.
     pub const HARDWARE: u32 = 22;
+    /// `SYS_INFO`: `PowerInfo` (the Raspberry Pi's supply and clock state; zeros elsewhere).
+    pub const POWER: u32 = 23;
 }
 
 /// Exit codes the kernel assigns.
@@ -1935,6 +1965,34 @@ pub struct SysInfo {
     /// Interrupts taken, and reschedule IPIs among them, since boot (all CPUs).
     pub irqs: u64,
     pub ipis: u64,
+}
+
+/// `info::POWER`: the Raspberry Pi firmware's view of the supply and the clock.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerInfo {
+    /// The firmware's throttled flags (`power::*`): what is happening now (low bits) and what
+    /// happened since boot (the same bits 16 higher).
+    pub throttled: u32,
+    /// The ARM clock now, in MHz (0: unknown).
+    pub arm_mhz: u32,
+    /// The ARM clock's range, in MHz, and the governor's clock changes since boot.
+    pub arm_min_mhz: u32,
+    pub arm_max_mhz: u32,
+    pub clock_changes: u64,
+    /// The SoC temperature in milli-degrees Celsius (0: unknown).
+    pub temp_mc: i32,
+    pub _pad: u32,
+}
+
+/// `PowerInfo::throttled` bits (now; `<< 16`: since boot).
+pub mod power {
+    pub const UNDER_VOLTAGE: u32 = 1 << 0;
+    pub const FREQ_CAPPED: u32 = 1 << 1;
+    pub const THROTTLED: u32 = 1 << 2;
+    pub const TEMP_LIMIT: u32 = 1 << 3;
+    /// The same events since boot.
+    pub const SINCE_BOOT: u32 = 16;
 }
 
 /// `info::MEMORY`: physical memory and the kernel's own use of it.

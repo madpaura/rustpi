@@ -286,6 +286,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtc"
+version = "0.8.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "sed"
 version = "0.8.0"
 dependencies = [
@@ -411,6 +418,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "uart"
+version = "0.8.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "uniq"
 version = "0.8.0"
 dependencies = [
@@ -425,6 +439,14 @@ dependencies = [
  "gzip",
  "vibe-archive",
  "vibe-flate",
+ "vibe-rt",
+]
+
+[[package]]
+name = "vcenc"
+version = "0.8.0"
+dependencies = [
+ "vibe-mmal",
  "vibe-rt",
 ]
 

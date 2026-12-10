@@ -848,7 +848,7 @@ impl Engine {
         let old = self.status;
         self.status = s;
         let pct = |u: u64, t: u64| u.min(t).saturating_mul(100).checked_div(t).unwrap_or(0);
-        if old.cpu != s.cpu || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
+        if old.cpu != s.cpu || old.power != s.power || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
             self.dirty_panel_item(crate::shell::PanelHit::Status);
         }
     }

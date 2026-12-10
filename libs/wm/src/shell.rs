@@ -592,6 +592,7 @@ pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &
         c.fill_rounded_rect(sr, pxf(10.0), bg);
     }
     let mem = (st.status.mem_used.min(st.status.mem_total).saturating_mul(100)).checked_div(st.status.mem_total).unwrap_or(0) as i32;
+    power_bolt(&mut c, sr, st.status.power, look);
     for (k, (icon, v)) in [(Icon::Cpu, st.status.cpu.min(100) as i32), (Icon::Memory, mem)].iter().enumerate() {
         let x = sr.x + px(6) + k as i32 * px(30);
         icons.draw_centered(&mut c, *icon, Rect::new(x, sr.y, px(16), sr.h), px(16), colors.text_dim);
@@ -708,6 +709,7 @@ fn render_top(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCach
     // Meters: CPU and memory as two small horizontal bars.
     pill(&mut c, PanelHit::Status, sr, false);
     let mem = (st.status.mem_used.min(st.status.mem_total).saturating_mul(100)).checked_div(st.status.mem_total).unwrap_or(0) as i32;
+    power_bolt(&mut c, sr, st.status.power, look);
     for (k, (icon, v)) in [(Icon::Cpu, st.status.cpu.min(100) as i32), (Icon::Memory, mem)].iter().enumerate() {
         let x = sr.x + px(4) + k as i32 * px(28);
         icons.draw_centered(&mut c, *icon, Rect::new(x, sr.y, px(13), sr.h), px(13), text);
@@ -794,6 +796,25 @@ pub(crate) fn render_label(look: &Look, g: &mut GlyphCache, name: &str) -> Surfa
         text_centered(&mut c, g, &st, r, name);
     }
     s
+}
+
+/// A lightning bolt in the meters' top-right corner when the supply is weak: yellow when an
+/// under-voltage happened since boot, red while it happens (or the CPU is throttled) now.
+fn power_bolt(c: &mut Canvas<'_>, r: Rect, power: u8, look: &Look) {
+    if power == 0 {
+        return;
+    }
+    let col = if power >= 2 { look.ui.colors.danger } else { look.ui.colors.warning };
+    let (s, x, y) = (look.pxf(9.0), (r.right() - look.px(9)) as f32, (r.y + look.px(3)) as f32);
+    let mut p = vibe_gfx::Path::new();
+    p.move_to(x + s * 0.55, y)
+        .line_to(x, y + s * 0.6)
+        .line_to(x + s * 0.42, y + s * 0.6)
+        .line_to(x + s * 0.3, y + s * 1.1)
+        .line_to(x + s * 0.9, y + s * 0.45)
+        .line_to(x + s * 0.48, y + s * 0.45)
+        .close();
+    c.fill_path(&p, col);
 }
 
 /// The running dot under a dock tile (brighter for the focused window).

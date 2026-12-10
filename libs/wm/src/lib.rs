@@ -226,6 +226,9 @@ pub struct Status {
     pub mem_used: u64,
     /// Total memory.
     pub mem_total: u64,
+    /// The supply (a Raspberry Pi's firmware flags): 0 fine, 1 under-voltage since boot,
+    /// 2 under-voltage now (or the CPU throttled now). Shown as a lightning bolt.
+    pub power: u8,
 }
 
 /// Engine configuration.

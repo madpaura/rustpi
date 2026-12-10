@@ -862,6 +862,7 @@ pub fn idle_loop() -> ! {
         let work = cpu.sched.need_resched.load(Ordering::Relaxed)
             || !cpu.sched.rq.lock_irqs_off().is_empty();
         if work {
+            crate::drivers::bcm2835_clk::work_started();
             schedule_irqs_off(false);
             may_steal = true;
         } else if may_steal {

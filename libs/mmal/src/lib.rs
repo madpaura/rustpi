@@ -85,6 +85,7 @@ pub mod encoding {
     use super::fourcc;
     pub const H264: u32 = fourcc(*b"H264");
     pub const I420: u32 = fourcc(*b"I420");
+    pub const JPEG: u32 = fourcc(*b"JPEG");
     pub const RGBA: u32 = fourcc(*b"RGBA");
     pub const BGRA: u32 = fourcc(*b"BGRA");
     pub const OPAQUE: u32 = fourcc(*b"OPQV");

@@ -82,6 +82,10 @@ struct Sampler {
     at_ns: u64,
     /// `perfpanel`: this sample is offset.
     flip: bool,
+    /// The supply state ([`Status::power`]), read every few samples (a handful of firmware
+    /// mailbox calls), and the samples until the next read.
+    power: u8,
+    power_in: u8,
 }
 
 impl Sampler {
@@ -97,10 +101,26 @@ impl Sampler {
         self.at_ns = s.uptime_ns;
         let total = dt.saturating_mul(n as u64).max(1);
         let cpu = 100u64.saturating_sub(di.min(total) * 100 / total) as u8;
+        if self.power_in == 0 {
+            self.power_in = 5;
+            if let Ok(p) = sysinfo::power() {
+                use vibe_rt::abi::power as pw;
+                let now = pw::UNDER_VOLTAGE | pw::THROTTLED;
+                self.power = if p.throttled & now != 0 {
+                    2
+                } else if p.throttled & (pw::UNDER_VOLTAGE << pw::SINCE_BOOT) != 0 {
+                    1
+                } else {
+                    0
+                };
+            }
+        }
+        self.power_in -= 1;
         Some(Status {
             cpu,
             mem_used: s.total_ram.saturating_sub(s.free_ram) / 1024,
             mem_total: s.total_ram / 1024,
+            power: self.power,
         })
     }
 }

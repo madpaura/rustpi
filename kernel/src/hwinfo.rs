@@ -43,6 +43,29 @@ fn line(out: &mut String, key: &str, value: impl core::fmt::Display) {
 }
 
 /// One firmware property: `tag` with `req` as its request words, `n` answer words.
+/// `info::POWER`: the firmware's throttled flags, the ARM clock and its range, the governor's
+/// changes, the SoC temperature (zeros without a VideoCore).
+pub fn power() -> vibe_abi::PowerInfo {
+    let mut p = vibe_abi::PowerInfo::default();
+    if !mbox::available() {
+        return p;
+    }
+    if let Some(v) = mbox_query(0x0003_0046, &[0], 1) {
+        p.throttled = v[0];
+    }
+    let clock = |tag: u32| mbox_query(tag, &[3], 2).map_or(0, |v| v[1] / 1_000_000);
+    p.arm_mhz = clock(0x0003_0002);
+    p.arm_min_mhz = clock(0x0003_0007);
+    p.arm_max_mhz = clock(0x0003_0004);
+    if let Some((_, n)) = crate::drivers::bcm2835_clk::governor_state() {
+        p.clock_changes = n;
+    }
+    if let Some(v) = mbox_query(0x0003_0006, &[0], 2) {
+        p.temp_mc = v[1] as i32;
+    }
+    p
+}
+
 fn mbox_query(tag: u32, req: &[u32], n: usize) -> Option<Vec<u32>> {
     if !mbox::available() {
         return None;
@@ -212,6 +235,9 @@ pub fn report() -> String {
                 "cpu.clock_max",
                 format_args!("{} MHz", v[1] / 1_000_000),
             );
+        }
+        if let Some((_, n)) = crate::drivers::bcm2835_clk::governor_state() {
+            line(&mut out, "cpu.clock_policy", format_args!("on demand ({} changes since boot)", n));
         }
         if let Some(v) = mbox_query(0x0003_0002, &[4], 2) {
             line(

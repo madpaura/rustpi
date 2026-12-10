@@ -87,7 +87,10 @@ fn thread() {
     let flow_control = fdt
         .root()
         .is_some_and(|r| r.is_compatible("raspberrypi,3-model-b-plus"));
-    bcm2835_gpio::set_function(14..=15, Function::Input);
+    // Inputs, not reserved: with the PL011 on the chip, GPIO 14/15 are free (the mini UART for
+    // programs, `UART_OPEN`, or plain GPIO).
+    bcm2835_gpio::set_output(14, false);
+    bcm2835_gpio::set_output(15, false);
     bcm2835_gpio::set_function(32..=33, Function::Alt3);
     bcm2835_gpio::set_pull(32..=32, Pull::None);
     bcm2835_gpio::set_pull(33..=33, Pull::Up);

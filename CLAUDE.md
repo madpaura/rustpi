@@ -103,6 +103,10 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
                              gpio (the Pi's header pins: info, get, set, toggle, blink, wait, watch, test),
                              pwm, i2c, spi (the header's PWM channels and buses: set, scan, get, xfer, test),
+                             uart, rtc (the header's serial port; an I2C clock chip, set at boot), vcenc (the
+                             VideoCore's H.264 and JPEG encoders through MMAL: `user/vcenc/src/codec.rs` is the
+                             Video app's decoder plumbing with an encoder's setup; launcher "Hardware encoder",
+                             capability `media`, which `/bin/terminal` hands to the one program it runs),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
@@ -212,7 +216,14 @@ userspace).
   GPIO owners; `GPIO_OPEN` takes, then checks). I2C/SPI transfers are interrupt-driven with a timeout,
   their dividers from the firmware's *measured* core clock (up to 400 MHz with `disable-bt`). PWM and
   the firmware's audio service (`AUDS`) exclude each other (`object::vc_service::audio_open`).
-  Userspace: `vibe_rt::{i2c,spi,pwm}`, `/bin/i2c`, `/bin/spi`, `/bin/pwm`.
+  Userspace: `vibe_rt::{i2c,spi,pwm}`, `/bin/i2c`, `/bin/spi`, `/bin/pwm`. `UartPort` (`UART_OPEN`..`UART_PENDING`,
+  181..=185, `drivers/bcm2835_uart1.rs`): the mini UART on GPIO 14/15 (free while Bluetooth has the PL011),
+  interrupt-driven 4 KiB queues, `READABLE`/`WRITABLE`; an open port holds the ARM clock at its maximum
+  (`bcm2835_clk::hold_max`: the core clock, which divides the baud rate, follows ARM turbo). The ARM clock is
+  on demand by default (`bcm2835_clk` governor: 600 MHz after a quiet second, back up when an idle CPU finds
+  work, no wake-ups while idle; `armclk=max|keep`). `SYS_INFO` `info::POWER` (`PowerInfo`): the firmware's
+  throttled/under-voltage bits, which the panel shows as a lightning bolt. `/bin/rtc` (an I2C DS3231/DS1307:
+  init runs `rtc --boot` before ntp, which then writes each sync back, `--rtc`). `vibe_rt::uart`, `/bin/uart`.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied

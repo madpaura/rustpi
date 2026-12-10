@@ -96,3 +96,16 @@ impl AsHandle for Service {
         &self.0
     }
 }
+
+/// The rights the launcher's `media` capability grants.
+pub const MEDIA_RIGHTS: u32 = vibe_abi::rights::BASIC | vibe_abi::rights::MEDIA;
+
+/// For a launcher that starts one program (the terminal): takes the startup resource carrying
+/// exactly [`MEDIA_RIGHTS`] to move it into that program. Any other resource is left alone.
+pub fn take_media_for_launch() -> Option<Handle> {
+    use crate::start;
+    let i = (0..start::startup_handle_count().min(32)).find(|&i| {
+        start::startup_handle_type(i) == Some(vibe_abi::obj::RESOURCE) && start::startup_handle_rights(i) == Some(MEDIA_RIGHTS)
+    })?;
+    start::take_startup_handle(i)
+}

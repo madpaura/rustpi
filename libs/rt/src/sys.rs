@@ -930,3 +930,25 @@ pub fn pwm_open(ch: u32) -> Result<u64> {
 pub fn pwm_set(h: u32, period_ns: u64, duty_ns: u64) -> Result<u64> {
     ret(raw(sys::PWM_SET, h as u64, period_ns, duty_ns, 0, 0, 0))
 }
+
+// ---- UART -----------------------------------------------------------------------------------------
+
+pub fn uart_open(port: u32) -> Result<u64> {
+    ret(raw(sys::UART_OPEN, port as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn uart_config(h: u32, baud: u32) -> Result<u64> {
+    ret(raw(sys::UART_CONFIG, h as u64, baud as u64, 0, 0, 0, 0))
+}
+
+pub fn uart_read(h: u32, buf: &mut [u8]) -> Result<u64> {
+    ret(raw(sys::UART_READ, h as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0))
+}
+
+pub fn uart_write(h: u32, buf: &[u8]) -> Result<u64> {
+    ret(raw(sys::UART_WRITE, h as u64, buf.as_ptr() as u64, buf.len() as u64, 0, 0, 0))
+}
+
+pub fn uart_pending(h: u32) -> Result<u64> {
+    ret(raw(sys::UART_PENDING, h as u64, 0, 0, 0, 0, 0))
+}

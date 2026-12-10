@@ -8,9 +8,9 @@ use vibe_abi::{bus as babi, rights, sys};
 
 use super::{Error, SysResult};
 use crate::drivers::bcm2835_gpio::{self as gpio, Function, PinError};
-use crate::drivers::{bcm2835_i2c as i2c, bcm2835_pwm as pwm, bcm2835_spi as spi};
+use crate::drivers::{bcm2835_i2c as i2c, bcm2835_pwm as pwm, bcm2835_spi as spi, bcm2835_uart1 as uart};
 use crate::object::KernelObject;
-use crate::object::bus::{I2C_PINS, I2cBus, PWM_PINS, PwmChannel, SPI_PINS, SpiBus};
+use crate::object::bus::{I2C_PINS, I2cBus, PWM_PINS, PwmChannel, SPI_PINS, SpiBus, UART_PINS, UartPort};
 use crate::proc::{self, usercopy};
 
 const RIGHTS: u32 = rights::BASIC | rights::READ | rights::WRITE;
@@ -25,6 +25,11 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::SPI_TRANSFER => spi_transfer(hv(a[0])?, a[1], a[2], a[3], a[4]),
         sys::PWM_OPEN => pwm_open(a[0]),
         sys::PWM_SET => pwm_set(hv(a[0])?, a[1], a[2]),
+        sys::UART_OPEN => uart_open(a[0]),
+        sys::UART_CONFIG => uart_config(hv(a[0])?, a[1]),
+        sys::UART_READ => uart_read(hv(a[0])?, a[1], a[2]),
+        sys::UART_WRITE => uart_write(hv(a[0])?, a[1], a[2]),
+        sys::UART_PENDING => uart_pending(hv(a[0])?),
         _ => Err(Error::NOSYS),
     }
 }
@@ -176,4 +181,61 @@ fn pwm_set(h: u32, period_ns: u64, duty_ns: u64) -> SysResult {
     }
     dev.set(c.ch, pwm::ticks(period_ns) as u32, pwm::ticks(duty_ns) as u32);
     Ok(0)
+}
+
+// ---- UART -----------------------------------------------------------------------------------------
+
+fn uart_open(port: u64) -> SysResult {
+    let dev = uart::get().ok_or(Error::UNSUPPORTED)?;
+    if port != 0 {
+        return Err(Error::INVALID);
+    }
+    room()?;
+    if !uart::take() {
+        return Err(Error::BUSY);
+    }
+    if let Err(e) = gpio::take_for_bus(&UART_PINS, Function::Alt5) {
+        // Not started: just give the port back.
+        dev.release_unstarted();
+        return Err(pin_error(e));
+    }
+    let o = UartPort::new();
+    dev.start(115_200, &o.signals);
+    proc::current().add_handle(o, RIGHTS).map(u64::from)
+}
+
+fn uart_config(h: u32, baud: u64) -> SysResult {
+    get::<UartPort>(h, rights::WRITE)?;
+    if !(vibe_abi::uart::MIN_BAUD..=vibe_abi::uart::MAX_BAUD).contains(&baud) {
+        return Err(Error::INVALID);
+    }
+    Ok(u64::from(uart::get().ok_or(Error::UNSUPPORTED)?.set_baud(baud as u32)))
+}
+
+fn uart_read(h: u32, buf: u64, cap: u64) -> SysResult {
+    get::<UartPort>(h, rights::READ)?;
+    let cap = (cap as usize).min(vibe_abi::uart::QUEUE);
+    let mut tmp = alloc::vec![0u8; cap];
+    let n = uart::get().ok_or(Error::UNSUPPORTED)?.read(&mut tmp);
+    if n == 0 && cap > 0 {
+        return Err(Error::SHOULD_WAIT);
+    }
+    usercopy::copy_to_user(buf as usize, &tmp[..n])?;
+    Ok(n as u64)
+}
+
+fn uart_write(h: u32, buf: u64, len: u64) -> SysResult {
+    get::<UartPort>(h, rights::WRITE)?;
+    let len = (len as usize).min(vibe_abi::uart::QUEUE);
+    let data = usercopy::copy_vec_from_user(buf as usize, len, vibe_abi::uart::QUEUE)?;
+    let n = uart::get().ok_or(Error::UNSUPPORTED)?.write(&data);
+    if n == 0 && len > 0 {
+        return Err(Error::SHOULD_WAIT);
+    }
+    Ok(n as u64)
+}
+
+fn uart_pending(h: u32) -> SysResult {
+    get::<UartPort>(h, rights::READ)?;
+    Ok(uart::get().ok_or(Error::UNSUPPORTED)?.pending() as u64)
 }
