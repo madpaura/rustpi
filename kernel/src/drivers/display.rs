@@ -120,6 +120,8 @@ pub enum DisplayError {
     Device,
     /// The device cannot do this (no hardware cursor, fixed mode).
     Unsupported,
+    /// A video picture in memory of a kind the display's plane cannot read.
+    WrongMemory,
 }
 
 /// Cursor images are `CURSOR_SIZE x CURSOR_SIZE` `0xAARRGGBB` premultiplied pixels.
@@ -401,13 +403,75 @@ impl Framebuffer {
     }
 }
 
+/// Physically contiguous memory holding a picture: `size` bytes at `base`, kept alive by
+/// `owner` (a VMO, or the driver's own pages) for as long as the picture is held.
+#[derive(Clone)]
+pub struct ContiguousMemory {
+    pub base: PhysAddr,
+    pub size: usize,
+    pub owner: Arc<dyn core::any::Any + Send + Sync>,
+}
+
+/// The memory behind a video picture: what each display's video plane can read.
+#[derive(Clone)]
+pub enum PictureMemory {
+    /// Memory given to the Raspberry Pi's firmware (`VC_BUFFER`): the HVS reads it by bus
+    /// address.
+    Vc(Arc<crate::drivers::vcsm::VcBuffer>),
+    /// Physically contiguous RAM (the Amlogic VPU reads it through canvas entries).
+    Contiguous(ContiguousMemory),
+}
+
+/// Which [`PictureMemory`] a display takes (`DisplayInfo::video_caps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryKind {
+    Vc,
+    Contiguous,
+}
+
+impl PictureMemory {
+    pub fn kind(&self) -> MemoryKind {
+        match self {
+            PictureMemory::Vc(_) => MemoryKind::Vc,
+            PictureMemory::Contiguous(_) => MemoryKind::Contiguous,
+        }
+    }
+
+    /// Bytes the picture's planes may span.
+    pub fn size(&self) -> usize {
+        match self {
+            PictureMemory::Vc(b) => b.size(),
+            PictureMemory::Contiguous(c) => c.size,
+        }
+    }
+
+    /// The firmware buffer, if that is the kind.
+    pub fn vc(&self) -> Option<&crate::drivers::vcsm::VcBuffer> {
+        match self {
+            PictureMemory::Vc(b) => Some(b),
+            PictureMemory::Contiguous(_) => None,
+        }
+    }
+
+    /// The contiguous memory, if that is the kind.
+    pub fn contiguous(&self) -> Option<&ContiguousMemory> {
+        match self {
+            PictureMemory::Contiguous(c) => Some(c),
+            PictureMemory::Vc(_) => None,
+        }
+    }
+}
+
 /// A YUV picture for the video plane, checked against its buffer and the screen.
 #[derive(Clone)]
 pub struct VideoPicture {
     /// The memory (kept alive while shown).
-    pub buffer: Arc<crate::drivers::vcsm::VcBuffer>,
+    pub buffer: PictureMemory,
+    /// `vibe_abi::display::VIDEO_I420` or `VIDEO_NV12`.
+    pub format: u32,
     pub bt709: bool,
-    /// Picture size; Y, U, V byte offsets in the buffer and their pitches.
+    /// Picture size; the planes' byte offsets in the buffer and their pitches (Y, U, V for
+    /// I420; Y, CbCr and a zero entry for NV12).
     pub width: u32,
     pub height: u32,
     pub offsets: [u32; 3],
@@ -499,9 +563,23 @@ pub trait DisplayDevice: Send + Sync {
         false
     }
 
+    /// The formats [`set_video`](Self::set_video) takes: bit `f` for
+    /// `vibe_abi::display::VIDEO_*` format `f` (`video_format_bit`).
+    fn video_formats(&self) -> u32 {
+        0
+    }
+
+    /// The picture memory [`set_video`](Self::set_video) takes (meaningful with
+    /// [`has_video_plane`](Self::has_video_plane)).
+    fn video_memory(&self) -> MemoryKind {
+        MemoryKind::Vc
+    }
+
     /// Shows `pics` (bottom to top) on video planes under the framebuffer (which then blends
     /// with per-pixel alpha); empty removes them. Takes effect at the next frame. Returns how
-    /// many are shown (the topmost ones the hardware has room for).
+    /// many are shown (the topmost ones the hardware has room for). Pictures in another
+    /// memory kind than [`video_memory`](Self::video_memory) or another format than
+    /// [`video_formats`](Self::video_formats) are refused (`WrongMemory`, `InvalidArgument`).
     fn set_video(&self, pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
         let _ = pics;
         Err(DisplayError::Unsupported)

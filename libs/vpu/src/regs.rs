@@ -76,6 +76,73 @@ pub const VPP_WRAP_OSD1_MATRIX_COEF20_21: Reg = vpu(0x3D63, "VPP_WRAP_OSD1_MATRI
 pub const VPP_WRAP_OSD1_MATRIX_COEF22: Reg = vpu(0x3D64, "VPP_WRAP_OSD1_MATRIX_COEF22");
 pub const VPP_WRAP_OSD1_MATRIX_EN_CTRL: Reg = vpu(0x3D6D, "VPP_WRAP_OSD1_MATRIX_EN_CTRL");
 
+// The video plane VD1 (A.11). Its interface registers moved on G12A/SM1: the GXBB numbers of
+// Linux's `meson_registers.h` plus 0x17B0 (`MESON_G12A_VIU_OFFSET` = 0x5EC0 bytes).
+pub const VD1_AFBCD0_MISC_CTRL: Reg = vpu(0x1A0A, "VD1_AFBCD0_MISC_CTRL");
+pub const AFBC_ENABLE: Reg = vpu(0x1AE0, "AFBC_ENABLE");
+pub const VD1_IF0_GEN_REG: Reg = vpu(0x3200, "VD1_IF0_GEN_REG");
+pub const VD1_IF0_CANVAS0: Reg = vpu(0x3201, "VD1_IF0_CANVAS0");
+pub const VD1_IF0_CANVAS1: Reg = vpu(0x3202, "VD1_IF0_CANVAS1");
+pub const VD1_IF0_LUMA_X0: Reg = vpu(0x3203, "VD1_IF0_LUMA_X0");
+pub const VD1_IF0_LUMA_Y0: Reg = vpu(0x3204, "VD1_IF0_LUMA_Y0");
+pub const VD1_IF0_CHROMA_X0: Reg = vpu(0x3205, "VD1_IF0_CHROMA_X0");
+pub const VD1_IF0_CHROMA_Y0: Reg = vpu(0x3206, "VD1_IF0_CHROMA_Y0");
+pub const VD1_IF0_LUMA_X1: Reg = vpu(0x3207, "VD1_IF0_LUMA_X1");
+pub const VD1_IF0_LUMA_Y1: Reg = vpu(0x3208, "VD1_IF0_LUMA_Y1");
+pub const VD1_IF0_CHROMA_X1: Reg = vpu(0x3209, "VD1_IF0_CHROMA_X1");
+pub const VD1_IF0_CHROMA_Y1: Reg = vpu(0x320A, "VD1_IF0_CHROMA_Y1");
+pub const VD1_IF0_RPT_LOOP: Reg = vpu(0x320B, "VD1_IF0_RPT_LOOP");
+pub const VD1_IF0_LUMA0_RPT_PAT: Reg = vpu(0x320C, "VD1_IF0_LUMA0_RPT_PAT");
+pub const VD1_IF0_CHROMA0_RPT_PAT: Reg = vpu(0x320D, "VD1_IF0_CHROMA0_RPT_PAT");
+pub const VD1_IF0_LUMA1_RPT_PAT: Reg = vpu(0x320E, "VD1_IF0_LUMA1_RPT_PAT");
+pub const VD1_IF0_CHROMA1_RPT_PAT: Reg = vpu(0x320F, "VD1_IF0_CHROMA1_RPT_PAT");
+pub const VD1_IF0_LUMA_PSEL: Reg = vpu(0x3210, "VD1_IF0_LUMA_PSEL");
+pub const VD1_IF0_CHROMA_PSEL: Reg = vpu(0x3211, "VD1_IF0_CHROMA_PSEL");
+pub const VIU_VD1_FMT_CTRL: Reg = vpu(0x3218, "VIU_VD1_FMT_CTRL");
+pub const VIU_VD1_FMT_W: Reg = vpu(0x3219, "VIU_VD1_FMT_W");
+pub const VD1_IF0_RANGE_MAP_Y: Reg = vpu(0x321A, "VD1_IF0_RANGE_MAP_Y");
+pub const VD1_IF0_RANGE_MAP_CB: Reg = vpu(0x321B, "VD1_IF0_RANGE_MAP_CB");
+pub const VD1_IF0_RANGE_MAP_CR: Reg = vpu(0x321C, "VD1_IF0_RANGE_MAP_CR");
+pub const VD1_IF0_GEN_REG2: Reg = vpu(0x321D, "VD1_IF0_GEN_REG2");
+
+// The VPP's video scaler and the VD1 postblend window (A.11).
+pub const VPP_LINE_IN_LENGTH: Reg = vpu(0x1D01, "VPP_LINE_IN_LENGTH");
+pub const VPP_PIC_IN_HEIGHT: Reg = vpu(0x1D02, "VPP_PIC_IN_HEIGHT");
+pub const VPP_SCALE_COEF_IDX: Reg = vpu(0x1D03, "VPP_SCALE_COEF_IDX");
+pub const VPP_VSC_REGION12_STARTP: Reg = vpu(0x1D05, "VPP_VSC_REGION12_STARTP");
+pub const VPP_VSC_REGION34_STARTP: Reg = vpu(0x1D06, "VPP_VSC_REGION34_STARTP");
+pub const VPP_VSC_REGION4_ENDP: Reg = vpu(0x1D07, "VPP_VSC_REGION4_ENDP");
+pub const VPP_VSC_START_PHASE_STEP: Reg = vpu(0x1D08, "VPP_VSC_START_PHASE_STEP");
+pub const VPP_VSC_PHASE_CTRL: Reg = vpu(0x1D0D, "VPP_VSC_PHASE_CTRL");
+pub const VPP_VSC_INI_PHASE: Reg = vpu(0x1D0E, "VPP_VSC_INI_PHASE");
+pub const VPP_HSC_REGION12_STARTP: Reg = vpu(0x1D10, "VPP_HSC_REGION12_STARTP");
+pub const VPP_HSC_REGION34_STARTP: Reg = vpu(0x1D11, "VPP_HSC_REGION34_STARTP");
+pub const VPP_HSC_REGION4_ENDP: Reg = vpu(0x1D12, "VPP_HSC_REGION4_ENDP");
+pub const VPP_HSC_START_PHASE_STEP: Reg = vpu(0x1D13, "VPP_HSC_START_PHASE_STEP");
+pub const VPP_HSC_REGION1_PHASE_SLOPE: Reg = vpu(0x1D15, "VPP_HSC_REGION1_PHASE_SLOPE");
+pub const VPP_HSC_REGION3_PHASE_SLOPE: Reg = vpu(0x1D16, "VPP_HSC_REGION3_PHASE_SLOPE");
+pub const VPP_HSC_PHASE_CTRL: Reg = vpu(0x1D18, "VPP_HSC_PHASE_CTRL");
+pub const VPP_SC_MISC: Reg = vpu(0x1D19, "VPP_SC_MISC");
+pub const VPP_POSTBLEND_VD1_H_START_END: Reg = vpu(0x1D1C, "VPP_POSTBLEND_VD1_H_START_END");
+pub const VPP_POSTBLEND_VD1_V_START_END: Reg = vpu(0x1D1D, "VPP_POSTBLEND_VD1_V_START_END");
+pub const VPP_BLEND_VD2_H_START_END: Reg = vpu(0x1D1E, "VPP_BLEND_VD2_H_START_END");
+pub const VPP_BLEND_VD2_V_START_END: Reg = vpu(0x1D1F, "VPP_BLEND_VD2_V_START_END");
+pub const VPP_PREBLEND_H_SIZE: Reg = vpu(0x1D20, "VPP_PREBLEND_H_SIZE");
+
+// VD1's own colour matrix on G12A/SM1 (YUV in, YUV out), laid out as the OSD's wrap matrix
+// below: pre-offsets, 3x3 coefficients, offsets, enable. Vendor register map only (no mainline
+// user; the fact sheet's "Not verified"): touched only for BT.601 pictures.
+pub const VPP_VD1_MATRIX_COEF00_01: Reg = vpu(0x3290, "VPP_VD1_MATRIX_COEF00_01");
+pub const VPP_VD1_MATRIX_COEF02_10: Reg = vpu(0x3291, "VPP_VD1_MATRIX_COEF02_10");
+pub const VPP_VD1_MATRIX_COEF11_12: Reg = vpu(0x3292, "VPP_VD1_MATRIX_COEF11_12");
+pub const VPP_VD1_MATRIX_COEF20_21: Reg = vpu(0x3293, "VPP_VD1_MATRIX_COEF20_21");
+pub const VPP_VD1_MATRIX_COEF22: Reg = vpu(0x3294, "VPP_VD1_MATRIX_COEF22");
+pub const VPP_VD1_MATRIX_OFFSET0_1: Reg = vpu(0x3299, "VPP_VD1_MATRIX_OFFSET0_1");
+pub const VPP_VD1_MATRIX_OFFSET2: Reg = vpu(0x329A, "VPP_VD1_MATRIX_OFFSET2");
+pub const VPP_VD1_MATRIX_PRE_OFFSET0_1: Reg = vpu(0x329B, "VPP_VD1_MATRIX_PRE_OFFSET0_1");
+pub const VPP_VD1_MATRIX_PRE_OFFSET2: Reg = vpu(0x329C, "VPP_VD1_MATRIX_PRE_OFFSET2");
+pub const VPP_VD1_MATRIX_EN_CTRL: Reg = vpu(0x329D, "VPP_VD1_MATRIX_EN_CTRL");
+
 /// The five coefficient registers, in order.
 pub const MATRIX_COEFS: [Reg; 5] = [
     VPP_WRAP_OSD1_MATRIX_COEF00_01,

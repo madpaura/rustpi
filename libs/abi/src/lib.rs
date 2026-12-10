@@ -340,9 +340,13 @@ pub mod sys {
     /// Each picture is a buffer from `VC_BUFFER` (needs `READ`); the display keeps it alive
     /// while shown. The list replaces the previous one at the next frame. The hardware's line
     /// memory may not hold them all: the topmost that fit are shown, their count returned.
+    /// The memory a display takes and its formats are in `DisplayInfo::video_caps`: a
+    /// `VC_BUFFER` VMO (`display::VIDEO_MEM_VC`, the Raspberry Pi) or a physically contiguous
+    /// VMO (`display::VIDEO_MEM_CONTIGUOUS`, the Amlogic boards: one plane, the topmost
+    /// picture shown). A replaced picture may still be read until the frame after the call.
     /// Errors: `UNSUPPORTED` (no video plane: `display::FLAG_VIDEO_PLANE` unset), `INVALID`
-    /// (format, sizes, offsets outside the buffer, `dst` outside the screen, `n` too large),
-    /// `WRONG_TYPE` (not a `VC_BUFFER` VMO).
+    /// (a format the display does not take, sizes, offsets outside the buffer, `dst` outside
+    /// the screen, `n` too large), `WRONG_TYPE` (not the kind of VMO the display takes).
     pub const DISPLAY_VIDEO: u64 = 109;
 
     // ---- input (`obj::INPUT_QUEUE`) --------------------------------------------------------
@@ -992,6 +996,20 @@ pub mod display {
     pub const VIDEO_PLANES_MAX: usize = 4;
     /// `VideoPlane::format`: 8-bit Y, then U and V at half resolution both ways (I420).
     pub const VIDEO_I420: u32 = 1;
+    /// `VideoPlane::format`: 8-bit Y, then one plane of interleaved Cb, Cr pairs at half
+    /// resolution both ways (NV12; `offsets`/`pitches` entries 0 and 1, entry 2 zero).
+    pub const VIDEO_NV12: u32 = 2;
+    /// `DisplayInfo::video_caps`: format `f` is taken when bit `f` is set
+    /// (`1 << VIDEO_I420`, `1 << VIDEO_NV12`).
+    pub const fn video_format_bit(f: u32) -> u32 {
+        if f < 16 { 1 << f } else { 0 }
+    }
+    /// `DisplayInfo::video_caps`: pictures are `VC_BUFFER` VMOs (the Pi's firmware memory).
+    pub const VIDEO_MEM_VC: u32 = 1 << 16;
+    /// `DisplayInfo::video_caps`: pictures are physically contiguous VMOs (below 4 GiB on the
+    /// Amlogic boards; the display does no cache maintenance: a picture written by the CPU
+    /// must be cleaned to memory by its writer).
+    pub const VIDEO_MEM_CONTIGUOUS: u32 = 1 << 17;
     /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601.
     pub const VIDEO_BT709: u32 = 1;
     /// `DISPLAY_FRAMEBUFFER` cache modes. Default: normal write-back cacheable memory — what
@@ -1009,19 +1027,21 @@ pub mod display {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VideoPlane {
-    /// The `VC_BUFFER` VMO holding the picture.
+    /// The VMO holding the picture: a `VC_BUFFER` or a physically contiguous one, as
+    /// `DisplayInfo::video_caps` says.
     pub vmo: u32,
     /// `display::VIDEO_*` format.
     pub format: u32,
     /// `display::VIDEO_BT709`: the colour matrix (else BT.601); limited range either way.
     pub flags: u32,
-    /// The picture's size in pixels (both even for I420).
+    /// The picture's size in pixels (both even).
     pub width: u32,
     pub height: u32,
-    /// Byte offsets of the Y, U and V planes in the buffer, and their row pitches.
+    /// Byte offsets of the planes in the buffer, and their row pitches: Y, U, V (I420) or Y,
+    /// CbCr, unused and zero (NV12).
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
-    /// The part of the picture shown (even position and size for I420).
+    /// The part of the picture shown (even position and size).
     pub src: DisplayRect,
     /// Where on the screen it goes, scaled.
     pub dst: DisplayRect,
@@ -1080,7 +1100,9 @@ pub struct DisplayInfo {
     /// Cursor hotspot position as last set or tracked.
     pub cursor_x: i32,
     pub cursor_y: i32,
-    pub _reserved: u32,
+    /// With `display::FLAG_VIDEO_PLANE`: the formats (`display::video_format_bit`) and the
+    /// picture memory (`display::VIDEO_MEM_*`) `DISPLAY_VIDEO` takes; 0 without a video plane.
+    pub video_caps: u32,
     /// Sequence number of the last present submitted / completed.
     pub submitted_seq: u64,
     pub presented_seq: u64,

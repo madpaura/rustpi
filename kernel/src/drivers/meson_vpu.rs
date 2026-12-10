@@ -33,6 +33,10 @@
 //! * Watchdog (timer interrupt) or a present that waited 100 ms: no interrupt came, so the flip
 //!   is written and completed at once, logged once, and every later present is shown at once
 //!   with the interrupt left off (tearing possible, never a frozen screen).
+//! * Video (`set_video`, module [`video`]): one NV12 picture in physically contiguous memory on
+//!   the video plane VD1 under OSD1, queued in thread context and written in the same
+//!   vertical-sync interrupt (which stays on while a change waits); see that module for what a
+//!   picture must be. `FLAG_VIDEO_PLANE`, formats NV12 only, memory `Contiguous`.
 //!
 //! U-Boot's framebuffer is copied into the shadow at start (so nothing changes on screen) and
 //! shown until the first flip; it is then left alone (it lies outside `/memory`: never freed or
@@ -49,11 +53,19 @@
 //! * Per flip: `VENC_INTCTRL` = 2 when armed and = 0 when nothing is left in flight; in the
 //!   interrupt, the OSD's canvas entry (DMC_CAV_LUT_DATAL, DATAH, ADDR = 0x200 | index, then
 //!   DATAH read back), or with `vpu=w0` `VIU_OSD1_BLK0_CFG_W0` with only bits 23:16 changed.
+//! * While video is shown (`set_video`, in the interrupt): the registers of
+//!   `vibe_vpu::video::SAVED` (VD1's interface, the VPP's video scaler and VD1 postblend
+//!   window, `VD1_BLEND_SRC_CTRL`; OSD1's global alpha, alpha-replace bit and postblend
+//!   premultiplied bit), VD1's matrix for BT.601 pictures, and canvas entries 0x50 (luma) and
+//!   0x51 (chroma); all of them read once before the first picture and written back as found
+//!   when the pictures are removed. Canvas indices 0x80..=0xFF (the video decoder's) are never
+//!   written.
 //!
 //! Nothing else: not the encoder's timing, the HDMI transmitter or PHY, the PLLs, the blend
-//! block, the OSD's window, control or format words, power domains or resets. Reads stay in
-//! the VPU, HHI and canvas registers of the snapshot plus `VENC_INTFLAG` and `ENCP_INFO_READ`
-//! in the interrupt; never the video decoder's or the GPU's (powered off: a read may hang).
+//! block, the OSD's window or format words, power domains or resets. Reads stay in the VPU,
+//! HHI and canvas registers of the snapshot and of the video plane plus `VENC_INTFLAG` and
+//! `ENCP_INFO_READ` in the interrupt; never the video decoder's or the GPU's (powered off: a
+//! read may hang).
 //!
 //! # Logs
 //!
@@ -62,7 +74,11 @@
 //! vertical-sync rate and the scan lines seen at the interrupt and after the write, against
 //! the blanking. With `debug`: one line per late interrupt (entered outside the blanking),
 //! deferred write, or flip held over two frames. `vpu=test`: five seconds of a flip every frame
-//! before the desktop ([`vibe_vpu::bench`]), with a summary line.
+//! before the desktop ([`vibe_vpu::bench`]), with a summary line. `vpu=video`: the video
+//! plane's stages before the desktop ([`vibe_vpu::video::bench`]): what should be seen, every
+//! register written with its read-back, the vertical-sync statistics, the restore check.
+
+mod video;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -70,7 +86,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use vibe_fdt::{Fdt, Node};
@@ -80,7 +96,10 @@ use vibe_vpu::regs::{self, Bases};
 use vibe_vpu::snapshot::{self, Adopted, FbNode, Format, Refusal, Snapshot};
 use vibe_vpu::{canvas, matrix, options, osd, timing};
 
-use super::display::{self, DisplayDevice, DisplayError, Framebuffer, ModeInfo, PixelFormat, Rect};
+use super::display::{
+    self, DisplayDevice, DisplayError, Framebuffer, MemoryKind, ModeInfo, PixelFormat, Rect,
+    VideoPicture,
+};
 use super::lfb;
 use super::meson_clk::{self, Gate};
 use super::meson_usb::{Io, Windows};
@@ -271,6 +290,8 @@ struct State {
     lost_logged: bool,
     /// The frame period as the interrupts measure it (`DisplayInfo::refresh_mhz`).
     period: timing::Period,
+    /// The video plane ([`video`]).
+    video: Box<video::VideoState>,
 }
 
 pub struct Vpu {
@@ -294,6 +315,8 @@ pub struct Vpu {
     observer: ObserverSlot,
     /// The real hardware: copy U-Boot's picture at start, arm watchdog timers.
     hw: bool,
+    /// OSD1 marked premultiplied while video shows (`vpu=premult`; the video test sets it).
+    video_premult: AtomicBool,
 }
 
 /// Registers the VPU as the display if the hand-over checks out. Silent without a VPU node.
@@ -310,7 +333,8 @@ pub fn probe() {
     let (opts, unknown) = options::parse(bootargs::value("vpu").unwrap_or(""));
     if let Some(u) = unknown {
         warn!(
-            "vpu: unknown word \"{}\" in vpu= ignored (off, test, w0, keepmatrix, late)",
+            "vpu: unknown word \"{}\" in vpu= ignored (off, test, video, w0, keepmatrix, late, \
+             premult)",
             u
         );
     }
@@ -367,6 +391,9 @@ pub fn probe() {
     crate::hwinfo::set("display.engine", "Amlogic VPU (vsync page flips)");
     if opts.test {
         v.bench_test();
+    }
+    if opts.video {
+        v.video_test();
     }
     display::register(v);
 }
@@ -556,6 +583,7 @@ impl Vpu {
                 watchdog: None,
                 lost_logged: false,
                 period: timing::Period::new(frame_ns),
+                video: video::VideoState::new(),
             }),
             presenting: Mutex::new(()),
             flipped: WaitQueue::new(),
@@ -563,6 +591,7 @@ impl Vpu {
             presented: AtomicU64::new(0),
             observer: ObserverSlot::new(),
             hw,
+            video_premult: AtomicBool::new(opts.premult),
         })
     }
 
@@ -691,7 +720,10 @@ impl Vpu {
                     after = Some(line);
                     t.in_vblank(line)
                 });
-                st.stats.vsync(now, entry, in_blank, after, v.irq_on);
+                // The video plane's change, in the same interrupt (after the flip's write).
+                let (video_on, video_changed) = self.video_vsync(st, now, entry, in_blank);
+                st.stats
+                    .vsync(now, entry, in_blank, after, v.irq_on || video_on);
                 if v.skipped {
                     st.stats.skipped += 1;
                 }
@@ -703,7 +735,8 @@ impl Vpu {
                     st.stats.flip(now);
                     done = true;
                 }
-                if !v.irq_on {
+                done |= video_changed;
+                if !v.irq_on && !video_on {
                     self.set_irq(st, false);
                 }
                 if !in_blank || v.held || v.skipped {
@@ -1044,12 +1077,29 @@ impl DisplayDevice for Vpu {
     fn set_observer(&self, obs: Option<Observer>) {
         self.observer.set(obs);
     }
+
+    fn has_video_plane(&self) -> bool {
+        true
+    }
+
+    fn video_formats(&self) -> u32 {
+        vibe_abi::display::video_format_bit(vibe_abi::display::VIDEO_NV12)
+    }
+
+    fn video_memory(&self) -> MemoryKind {
+        MemoryKind::Contiguous
+    }
+
+    fn set_video(&self, pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
+        self.video_set(pics)
+    }
 }
 
 #[cfg(feature = "selftest")]
 mod tests {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use vibe_fdt::Fdt;
@@ -1460,6 +1510,170 @@ mod tests {
                 [Op::W(0xFF90_686C, 0x0041_8504), Op::W(0xFF90_6DB8, 0)]
             );
             assert_eq!(v.presented_seq(), 2);
+        }
+    );
+
+    /// An NV12 picture of 32x16 in (pretended) contiguous memory at `base`.
+    fn nv12_picture(base: usize, dst: Rect) -> VideoPicture {
+        use crate::drivers::display::{ContiguousMemory, PictureMemory};
+        VideoPicture {
+            buffer: PictureMemory::Contiguous(ContiguousMemory {
+                base: crate::mm::PhysAddr::new(base),
+                size: 0x1000,
+                owner: Arc::new(()),
+            }),
+            format: vibe_abi::display::VIDEO_NV12,
+            bt709: true,
+            width: 32,
+            height: 16,
+            offsets: [0, 512, 0],
+            pitches: [32, 32, 0],
+            src: Rect::new(0, 0, 32, 16),
+            dst,
+        }
+    }
+
+    /// The recorder operations `w` makes (the library's list, independently turned into
+    /// accesses).
+    fn expected_ops(w: &[vibe_vpu::video::Write]) -> Vec<Op> {
+        use vibe_vpu::video::Write;
+        let mut out = Vec::new();
+        for x in w {
+            match *x {
+                Write::Set(r, v) => out.push(Op::W(M5.pa(r), v)),
+                Write::Canvas {
+                    index,
+                    datal,
+                    datah,
+                } => {
+                    out.push(Op::W(0xFF63_8048, datal));
+                    out.push(Op::W(0xFF63_804C, datah));
+                    out.push(Op::W(0xFF63_8050, 0x200 | index as u32));
+                }
+            }
+        }
+        out
+    }
+
+    crate::ktest!(
+        fn meson_vpu_video_plane_sequence() {
+            use vibe_vpu::video;
+            let (v, rec) = small_device("");
+            assert!(v.has_video_plane());
+            assert_eq!(v.video_memory(), MemoryKind::Contiguous);
+            assert_eq!(v.video_formats(), 1 << vibe_abi::display::VIDEO_NV12);
+            let full = Rect::new(0, 0, 64, 16);
+            let found: Vec<(u64, u32)> = video::SAVED
+                .iter()
+                .chain(video::SAVED_MATRIX.iter())
+                .map(|r| (M5.pa(*r), rec.lock().value(M5.pa(*r))))
+                .collect();
+
+            // Refused: another format, a destination off the screen, too large a scale.
+            let mut i420 = nv12_picture(0x1000_0000, full);
+            i420.format = vibe_abi::display::VIDEO_I420;
+            assert_eq!(v.set_video(vec![i420]), Err(DisplayError::InvalidArgument));
+            let off = nv12_picture(0x1000_0000, Rect::new(8, 0, 64, 16));
+            assert_eq!(v.set_video(vec![off]), Err(DisplayError::InvalidArgument));
+            let tiny = nv12_picture(0x1000_0000, Rect::new(0, 0, 4, 2));
+            assert_eq!(v.set_video(vec![tiny]), Err(DisplayError::InvalidArgument));
+            assert!(take_ops(&rec).is_empty(), "a refusal writes nothing");
+
+            // Shown: the interrupt goes on; everything else waits for the vertical sync.
+            assert_eq!(v.set_video(vec![nv12_picture(0x1000_0000, full)]), Ok(1));
+            assert_eq!(take_ops(&rec), [Op::W(0xFF90_6DB8, 2)]);
+            let saved = video::Saved::read(|r| rec.lock().value(M5.pa(r)));
+            let screen = (64, 16);
+            let pic = |base: u64| video::Picture {
+                luma: base,
+                luma_pitch: 32,
+                chroma: base + 512,
+                chroma_pitch: 32,
+                width: 32,
+                height: 16,
+                crop: flip::Rect::new(0, 0, 32, 16),
+                dst: flip::Rect::new(0, 0, 64, 16),
+                colour: video::Colour::Bt709,
+            };
+            let p1 = video::plan(&pic(0x1000_0000), screen, false).unwrap();
+            let mut list = Vec::new();
+            video::emit_setup(&p1, None, &saved, &mut |x| list.push(x));
+            let mut want = expected_ops(&list);
+            // In the blanking (line 746): done at once, the interrupt off again.
+            want.push(Op::W(0xFF90_6DB8, 0));
+            v.on_vsync(1_000);
+            let ops = take_ops(&rec);
+            assert_eq!(ops, want);
+            assert_eq!(
+                ops[ops.len() - 2],
+                Op::W(M5.pa(regs::VD1_BLEND_SRC_CTRL), video::BLEND_SRC_VD1)
+            );
+            // OSD1 now takes its pixels' alpha (bit 14 of CTRL_STAT2 clear), stays on (bit 21
+            // of CTRL_STAT, written from the value found: never read in the interrupt).
+            assert_eq!(
+                rec.lock().value(M5.pa(regs::VIU_OSD1_CTRL_STAT2)) & 1 << 14,
+                0
+            );
+            assert_eq!(
+                rec.lock().value(M5.pa(regs::VIU_OSD1_CTRL_STAT)),
+                0x0530_0001
+            );
+
+            // A new picture with the same layout: the two canvas entries only.
+            assert_eq!(v.set_video(vec![nv12_picture(0x2000_0000, full)]), Ok(1));
+            assert_eq!(take_ops(&rec), [Op::W(0xFF90_6DB8, 2)]);
+            v.on_vsync(17_000_000);
+            let p2 = video::plan(&pic(0x2000_0000), screen, false).unwrap();
+            let mut want = expected_ops(&video::canvases(&p2));
+            want.push(Op::W(0xFF90_6DB8, 0));
+            assert_eq!(take_ops(&rec), want);
+
+            // Several pictures: the topmost is shown, one is reported.
+            let two = vec![
+                nv12_picture(0x3000_0000, full),
+                nv12_picture(0x4000_0000, full),
+            ];
+            assert_eq!(v.set_video(two), Ok(1));
+            take_ops(&rec);
+            v.on_vsync(34_000_000);
+            let ops = take_ops(&rec);
+            assert!(ops.contains(&Op::W(0xFF63_8048, (0x4000_0000u32 >> 3) | 4 << 29)));
+
+            // Off: every register as found, the interrupt off afterwards.
+            assert_eq!(v.set_video(Vec::new()), Ok(0));
+            assert_eq!(take_ops(&rec), [Op::W(0xFF90_6DB8, 2)]);
+            v.on_vsync(51_000_000);
+            let ops = take_ops(&rec);
+            assert_eq!(ops[0], Op::W(M5.pa(regs::VD1_BLEND_SRC_CTRL), 0));
+            assert_eq!(*ops.last().unwrap(), Op::W(0xFF90_6DB8, 0));
+            for (pa, value) in &found {
+                assert_eq!(rec.lock().value(*pa), *value, "{:#x} not restored", pa);
+            }
+            // Off again: nothing at all.
+            assert_eq!(v.set_video(Vec::new()), Ok(0));
+            v.on_vsync(68_000_000);
+            assert!(take_ops(&rec).is_empty());
+        }
+    );
+
+    crate::ktest!(
+        fn meson_vpu_video_without_the_interrupt() {
+            let (v, rec) = small_device("");
+            let full = Rect::new(0, 0, 64, 16);
+            // The interrupt was given up on: a picture is written at once.
+            v.present(&[full]).unwrap();
+            v.give_up();
+            take_ops(&rec);
+            assert_eq!(v.set_video(vec![nv12_picture(0x1000_0000, full)]), Ok(1));
+            let ops = take_ops(&rec);
+            assert!(ops.contains(&Op::W(
+                M5.pa(regs::VD1_BLEND_SRC_CTRL),
+                vibe_vpu::video::BLEND_SRC_VD1
+            )));
+            assert!(!ops.contains(&Op::W(0xFF90_6DB8, 2)));
+            assert_eq!(v.set_video(Vec::new()), Ok(0));
+            let ops = take_ops(&rec);
+            assert_eq!(ops[0], Op::W(M5.pa(regs::VD1_BLEND_SRC_CTRL), 0));
         }
     );
 }

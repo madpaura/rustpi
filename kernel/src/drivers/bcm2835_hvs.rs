@@ -822,7 +822,8 @@ mod video {
         }
         w.push(POS2_ALPHA_FIXED | p.src.h << 16 | p.src.w);
         w.push(CONTEXT);
-        let bus = p.buffer.bus;
+        // `set_video` takes firmware buffers only (checked there).
+        let bus = p.buffer.vc().map_or(0, |b| b.bus);
         for i in 0..3 {
             let (x, y) = if i == 0 {
                 (p.src.x, p.src.y)
@@ -1209,8 +1210,26 @@ impl DisplayDevice for Hvs {
         true
     }
 
+    fn video_formats(&self) -> u32 {
+        vibe_abi::display::video_format_bit(vibe_abi::display::VIDEO_I420)
+    }
+
+    fn video_memory(&self) -> super::display::MemoryKind {
+        super::display::MemoryKind::Vc
+    }
+
     fn set_video(&self, pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
         if pics.len() > vibe_abi::display::VIDEO_PLANES_MAX {
+            return Err(DisplayError::InvalidArgument);
+        }
+        // The HVS reads I420 from firmware memory only (the syscall layer checks this too).
+        if pics.iter().any(|p| p.buffer.vc().is_none()) {
+            return Err(DisplayError::WrongMemory);
+        }
+        if pics
+            .iter()
+            .any(|p| p.format != vibe_abi::display::VIDEO_I420)
+        {
             return Err(DisplayError::InvalidArgument);
         }
         // From the top down, each plane takes line memory and a share of what the HVS and the

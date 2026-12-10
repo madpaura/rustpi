@@ -64,19 +64,43 @@ pub(crate) struct Inner<M> {
     pub(crate) outbox: Vec<Request>,
     /// Requests carrying a handle (`VideoBuffer`), sent with it.
     pub(crate) outbox_handles: Vec<(Request, vibe_rt::Handle)>,
-    pub(crate) on_video: Option<Box<dyn FnMut(bool) -> M>>,
+    /// The answer to [`Context::video_query`] / [`Context::video_formats`]: the display's
+    /// video formats (`vibe_proto::video_format_bit`, 0: no video plane).
+    pub(crate) on_video: Option<Box<dyn FnMut(u32) -> M>>,
 }
 
-/// An I420 picture's layout in its buffer ([`Context::video_buffer`]).
+/// A picture's layout in its buffer ([`Context::video_buffer`]): I420 (the default) or NV12
+/// ([`VideoLayout::nv12`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoLayout {
     pub width: u32,
     pub height: u32,
-    /// Byte offsets of the Y, U and V planes, and their row pitches.
+    /// Byte offsets of the planes, and their row pitches: Y, U, V (I420) or Y, CbCr, 0 (NV12).
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
     /// BT.709 colours (HD video), else BT.601.
     pub bt709: bool,
+}
+
+impl VideoLayout {
+    /// The layout of an NV12 picture: Y at `luma` with rows `luma_pitch` apart, the
+    /// interleaved CbCr plane at `chroma` with rows `chroma_pitch` apart. Give it to
+    /// [`Context::video_buffer_format`] with `vibe_proto::VIDEO_NV12`.
+    pub const fn nv12(
+        width: u32,
+        height: u32,
+        (luma, luma_pitch): (u32, u32),
+        (chroma, chroma_pitch): (u32, u32),
+        bt709: bool,
+    ) -> VideoLayout {
+        VideoLayout {
+            width,
+            height,
+            offsets: [luma, chroma, 0],
+            pitches: [luma_pitch, chroma_pitch, 0],
+            bt709,
+        }
+    }
 }
 
 /// The app's handle on its event loop, given to the `build` closure of [`crate::run`].
@@ -283,9 +307,19 @@ impl<M: Clone + 'static> Context<M> {
         self.inner.borrow_mut().on_visibility = Some(Box::new(f));
     }
 
-    /// Asks whether the display has a video plane (the hardware scales and converts YUV
-    /// pictures under the desktop); `f(answer)` goes to `update` when the compositor answers.
-    pub fn video_query(&self, f: impl FnMut(bool) -> M + 'static) {
+    /// Asks whether the display has a video plane that takes I420 pictures (the hardware
+    /// scales and converts them under the desktop); `f(answer)` goes to `update` when the
+    /// compositor answers. A display that takes other formats only answers `false` here: see
+    /// [`Context::video_formats`].
+    pub fn video_query(&self, mut f: impl FnMut(bool) -> M + 'static) {
+        let i420 = vibe_proto::video_format_bit(vibe_proto::VIDEO_I420);
+        self.video_formats(move |formats| f(formats & i420 != 0));
+    }
+
+    /// Asks which picture formats the display's video plane takes; `f(formats)` goes to
+    /// `update` when the compositor answers (bit `vibe_proto::video_format_bit(format)` for
+    /// each of `vibe_proto::VIDEO_I420`, `VIDEO_NV12`; 0: no video plane).
+    pub fn video_formats(&self, f: impl FnMut(u32) -> M + 'static) {
         let mut i = self.inner.borrow_mut();
         i.on_video = Some(Box::new(f));
         i.outbox.push(Request::VideoQuery);
@@ -295,6 +329,13 @@ impl<M: Clone + 'static> Context<M> {
     /// `vibe_rt::vc::buffer` VMO (moved; keep a duplicate to go on using it) holding an I420
     /// picture laid out as `layout`.
     pub fn video_buffer(&self, index: u8, vmo: vibe_rt::Handle, layout: VideoLayout) {
+        self.video_buffer_format(index, vmo, layout, vibe_proto::VIDEO_I420);
+    }
+
+    /// [`Context::video_buffer`] for a picture in `format` (`vibe_proto::VIDEO_I420` or
+    /// `VIDEO_NV12`) in a VMO of the kind the display takes (a `VC_BUFFER` on the Raspberry
+    /// Pi, physically contiguous memory on the Amlogic boards).
+    pub fn video_buffer_format(&self, index: u8, vmo: vibe_rt::Handle, layout: VideoLayout, format: u8) {
         let mut i = self.inner.borrow_mut();
         let window = i.window;
         let r = Request::VideoBuffer {
@@ -306,6 +347,7 @@ impl<M: Clone + 'static> Context<M> {
             offsets: layout.offsets,
             pitches: layout.pitches,
             bt709: layout.bt709,
+            format,
         };
         i.outbox_handles.push((r, vmo));
     }

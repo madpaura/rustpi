@@ -188,7 +188,7 @@ the decoder's output) use **swap 64 (7)**, which is what makes the memory layout
 
 | Register | Number | Address | Fields |
 |---|---|---|---|
-| VIU_OSD1_CTRL_STAT | 0x1A10 | 0xFF90_6840 | 0 block 0 enable; 2 linear address mode (AFBC only in Linux); 21 OSD enable; 20:12 global alpha, **9 bits: 0x100 = opaque** (Linux writes 0x100, U-Boot 0xFF); 31 "config sync enable" (Linux sets it only with AFBC) |
+| VIU_OSD1_CTRL_STAT | 0x1A10 | 0xFF90_6840 | 0 block 0 enable; 2 linear address mode (AFBC only in Linux); 21 OSD enable; 20:12 global alpha, **9 bits: 0x100 = opaque** (Linux writes 0x100, U-Boot 0xFF); 31 "config sync enable" (Linux sets it only with AFBC). **Measured: bit 21 does not read back what was written**: it reads 0 during the vertical blanking (in the vertical-sync interrupt, and in a thread right after it) and 1 during the active picture, after writes of 0 and of 1 alike (bits 23:16 of CTRL_STAT2 behave the same way). Never read-modify-write this word in the interrupt (it switches OSD1 off); write it whole from a value read in thread context ("The video plane on the board") |
 | VIU_OSD1_CTRL_STAT2 | 0x1A2D | 0xFF90_68B4 | 14 alpha replace enable (pixel alpha replaced by the value in 13:6); 13:6 replace value (0xFF); 15 Mali AFBC path (GXM); 1 pending status clean (AFBC) |
 | VIU_OSD1_BLK0_CFG_W0 | 0x1A1B | 0xFF90_686C | 23:16 canvas index; 15 little endian (1 for normal buffers); 11:8 block mode (3 = 4:2:2, 4 = 16 bpp, 5 = 32 bpp, 7 = 24 bpp); 7 RGB output (GXBB only, leave 0); 5:2 colour matrix (32 bpp: 0 RGBA, 1 ARGB, 2 ABGR, 3 BGRA; 16 bpp: 4 RGB565); 1 interlace enable, 0 odd field; 30 Mali AFBC source |
 | VIU_OSD1_BLK0_CFG_W1 | 0x1A1C | 0xFF90_6870 | source x: (x_end_inclusive << 16) \| x_start |
@@ -431,6 +431,9 @@ VIU_OSD_BLEND_CTRL1 bits 0/12), set or not depending on whether the OSD went thr
 core **(vendor)**. Opaque and fully transparent pixels look the same either way; translucent
 controls over video come out darker if the hardware treats premultiplied pixels as straight. Bench
 test: a 50 % premultiplied white (0x8080_8080) over black video must give mid-grey, not quarter-grey.
+**Measured** (see "The video plane on the board"): with U-Boot's blend settings OSD1 is blended as straight
+alpha (the test gave the darker grey); setting OSD1_BLEND_SRC_CTRL bit 16 adds OSD1's YUV to the video
+(magenta): leave it clear.
 
 ## A.12 Mode setting: scope assessment
 
@@ -529,6 +532,9 @@ All safe to read while U-Boot shows its picture (the VPU domain is on). Values m
   of them leaves that coefficient 0, which would tint the OSD; the prompt read settles which. A
   driver that does not reprogram the matrix inherits U-Boot's.
 - Assuming the OSD blends premultiplied pixels correctly over video (A.11).
+- **Read-modify-writing VIU_OSD1_CTRL_STAT in the vertical-sync interrupt** (measured on the
+  bench): bit 21 reads 0 there, so the write switches OSD1 off (the desktop disappears behind the
+  VPP background). Compute the word from a value read in thread context.
 
 # Part B: hardware video decoding (Amlogic VDEC, Linux staging `meson/vdec`)
 
@@ -929,6 +935,85 @@ vertical-sync interrupt fires and that its register writes land in blanking (lin
 - VIU_OSD1_CTRL_STAT2 reads differently from boot to boot in its upper bits (0x00EE_7FC0,
   0x00F9_7FC0): status, not configuration.
 
+## The video plane on the board (`kernel/src/drivers/meson_vpu/video.rs`, `vibe_vpu::video`, same day)
+
+What runs: `DisplayDevice::set_video` takes one NV12 picture in physically contiguous memory
+(the topmost of a list), computes its canvas entries and scaler with A.11's formulas (crop added
+to the source windows, not swapped) and the next vertical-sync interrupt writes the set in A.11's
+order with `VD1_BLEND_SRC_CTRL` last; a new picture with the same layout is two canvas entries
+(0x51 chroma, 0x50 luma, 64-bit swap); removing the pictures writes every register back as it
+was read before the first one, `VD1_BLEND_SRC_CTRL` first. While video shows, OSD1 uses its
+pixels' alpha (CTRL_STAT2 bit 14 clear) with global alpha 0x100. BT.601 pictures go through VD1's
+matrix (vendor register map, 0x3290..0x329D) programmed from BT.601 to BT.709 limited range.
+`vpu=video` runs a 21 s self-test before the desktop (three runs, BPI-M2 Pro, HDMI 1280x720;
+logs `target/bpi-m5/runs/vplane-*.log`).
+
+Measured:
+
+- **Registers as found** (after U-Boot, before any picture): VD1_IF0_GEN_REG 0x0024_0000, every
+  other VD1_IF0 register, AFBC_ENABLE, VD1_AFBCD0_MISC_CTRL and VD1_BLEND_SRC_CTRL 0;
+  VPP_SC_MISC 0x8404; VPP_PIC_IN_HEIGHT 0x1FFF; VPP_POSTBLEND_VD1_H/V_START_END 0x77F / 0x437,
+  VPP_LINE_IN_LENGTH 0x780, VPP_PREBLEND_H_SIZE 0x0438_0780, HSC_REGION34 0x0780_0780,
+  HSC_REGION4 0x77F, VSC_REGION34 0x0438_0438, VSC_REGION4 0x437, both phase steps 0x0100_0000,
+  VSC_PHASE_CTRL 0x2424, HSC_PHASE_CTRL 0x0024_0000 (1920x1080 leftovers, the scaler off);
+  VPP_SCALE_COEF_IDX 0x144 or 0x142 (differs by boot: an index register); the VD1 matrix
+  block 0x3290..0x329D all 0 (enable off).
+- **Every register reads back as written** (59 per full set, 49..50 when only the geometry
+  changes), read right after the write in the interrupt and again from a thread, except: VD1_IF0_GEN_REG reads bit
+  17 set (0x184A_0043 for 0x1848_0043: status), and OSD1's CTRL_STAT bit 21 / CTRL_STAT2 bits 23:16
+  (status, A.5). The VD1 interface registers really are at the GXBB numbers + 0x17B0 (A.11): they
+  hold what is written there. The VD1 matrix block holds what is written too (its effect on
+  the picture is for the supervised run).
+- **OSD1's control word**: a read-modify-write in the interrupt switched OSD1 off (bit 21 read
+  0), in the first run also at the restore, so the desktop afterwards was most likely black.
+  The driver now writes OSD1's words whole, from the values read in thread context, and never
+  reads a register in the interrupt except VENC_INTFLAG and ENCP_INFO_READ (A.5, A.15).
+- **Timing**: the interrupt is entered on line 0; the whole set (about 60 writes and two canvas
+  entries) is over by line 1, the two canvas entries alone on line 0, against an active picture
+  starting at line 25: everything lands in the blanking, in every change of every run.
+- **A new picture every frame**: 121 pictures queued over 2 s by a thread that waits for each to
+  be written, 122 changes, one every 17.39 ms on average (16.70 ms is one frame: about one frame
+  in 25 the thread queued after the sync had passed, and the previous picture stayed one more
+  frame; none waited more than 100 ms). Each costs six writes and two read-backs.
+- **The interrupt**: on only while a change waits; VENC_INTCTRL read 0 after the test.
+- **Restore**: all 62 registers read back as found (OSD1's words compared on the bits the plane
+  changes and the enable bit).
+
+What a person should see during `vpu=video` (times from the line `vpu: video test: three NV12
+pictures`, about 1.1 s after the kernel starts; each stage's own log line gives its start):
+
+| From | Stage | On screen |
+|---|---|---|
+| +0 s | boot picture | U-Boot's picture, unchanged, 2 s |
+| +2.1 s | 1 window (4 s) | the boot picture with the test picture scaled down into its middle quarter (640x360 at 320,180): eight vertical bars white, yellow, cyan, green, magenta, red, blue, black over the top two thirds; below them a grey ramp from black (left) to white (right); black at the bottom; a one-pixel white frame round the picture, a black line inside it; in the black part a band whose right half is opaque mid-grey (0x80) and whose left half is 50 % premultiplied white over black: the same grey if OSD1 is blended as premultiplied, darker (quarter grey) if as straight alpha |
+| +6.5 s | 2 window, OSD premultiplied (3 s) | the same rectangle with OSD1_BLEND_SRC_CTRL bit 16 set: **magenta/pink video** (captured), the band's opaque right half grey as in stage 1. Intended: it shows what the bit does |
+| +9.6 s | 3 full screen (3 s) | the test picture alone over the whole screen, the white frame on all four screen edges, the band near the bottom (no boot picture) |
+| +12.7 s | 4 crop (3 s) | the picture's bottom-right quarter (480x270 from 480,270) scaled 2.67x over the whole screen: four bars magenta, red, blue, black 320 px wide over y 0..240; the right (bright) half of the ramp over y 240..480; black below; white frame on the right and bottom edges only; the band where it is in stage 3 (it belongs to OSD1, not to the picture) |
+| +15.8 s | 5 a new picture every frame (2 s) | as stage 3 with the ramp flickering (pictures 0 and 1, ramps black-to-white and white-to-black, alternate each frame); a single captured frame shows either ramp; bars steady |
+| +17.9 s | 6 BT.601 (3 s) | a BT.601-encoded picture of the same colours through VD1's matrix: identical to stage 3 if the matrix works; bars of slightly different hue if not |
+| +21.0 s | 7 OSD1 off (3 s) | the test picture full screen with OSD1 switched off (no band): the plane alone |
+| +24.1 s | end | the boot picture again; the desktop follows about a second later |
+
+**Seen in captured HDMI frames** (four frames of the runs, taken by the user): stage 1 exactly
+as described (bars 80 px, ramp black to white, white one-pixel frame, the band's translucent left
+half *darker* than its opaque right half: with bit 16 clear OSD1 is blended as **straight
+alpha**); stage 2 magenta/pink video with the opaque grey unchanged: bit 16 makes the postblend
+*add* OSD1's YUV to the video (a transparent pixel is YUV 16/128/128, so chroma rises by about
+128): **bit 16 must stay clear** (the default; `vpu=premult` is for experiments). Stage 4 and a
+stage-5 frame geometrically right. So VD1, its canvases, scaler and crop work. Remarks from the
+frames: in the full-screen 0.75 scale (stage 5) the picture's right and bottom one-pixel white
+lines were not visible (the scaler's last output column/row is not the last source sample, or
+the filter dims a one-pixel line); the ramp's quantisation bands looked slightly slanted at both
+scales (unexplained); thin colour fringes at bar edges (chroma interpolation, expected).
+Consequence for the desktop: fully transparent and opaque pixels are right; translucent
+premultiplied pixels over video come out darker (colour multiplied by alpha twice). The vendor's
+"alpha divide" (VIU_OSD_BLEND_CTRL1 bit 0, A.6) is the next thing to try for that.
+
+Not seen yet: the BT.601 stage (6) and the OSD1-off stage (7). If nothing shows
+in stages 1..6 but stage 7 shows the picture, VD1 works and OSD1's per-pixel alpha does not;
+if stage 7 is black too, VD1 does not reach the screen (next suspects: VD2_IF0_GEN_REG, which
+Linux writes with VD1's value, and VPP_MISC).
+
 # Scope summary
 
 | Goal | Known precisely | Guesswork | Main risk without an emulator |
@@ -1041,7 +1126,12 @@ Mesa:
   outside AFBC.
 - DMC protection ranges that might block VPU or decoder DMA to some addresses.
 - The meaning of VPP_SCALE_COEF_IDX = 0x42 and of IMEM_DMA_CTRL bits 18:16 = 7.
-- Colorimetry of VD1 for BT.601 or full-range content; use of VPP_MATRIX_* on SM1.
+- Colorimetry of VD1 for BT.601 or full-range content; use of VPP_MATRIX_* on SM1. The VD1 matrix
+  block at 0x3290..0x329D (vendor map) exists and holds its writes; what it does to the picture is
+  not yet seen.
+- Everything visible about VD1 on the board (see "The video plane on the board"): position,
+  scaling, crop, colours, and whether OSD1 bit 16 in OSD1_BLEND_SRC_CTRL is the right
+  premultiplied setting.
 - The minimum workable VIFIFO size (Linux uses 16 MiB); whether the workspace must sit above
   16 MiB; whether the firmware needs zeroed workspace.
 - H.264 profile/level limits of `g12a_h264.bin`; 10-bit; interlaced handling; that pictures are

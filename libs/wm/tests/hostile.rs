@@ -299,3 +299,44 @@ fn fuzz_requests_and_input() {
     r.wait(1000);
     assert!(r.eng.windows().len() <= 3 * MAX_WINDOWS_PER_CLIENT);
 }
+
+#[test]
+fn video_formats_are_answered_and_checked() {
+    let mut r = Raw::new();
+    let c = r.client();
+    r.window(c, 1, 200, 100);
+    r.take(c);
+    let video = |evs: &[Event]| {
+        evs.iter().find_map(|e| if let Event::VideoSupport { ok, formats } = e { Some((*ok, *formats)) } else { None })
+    };
+    // No video plane.
+    r.req(c, Request::VideoQuery);
+    assert_eq!(video(&r.take(c)), Some((false, 0)));
+    // An NV12-only plane (the Amlogic boards): I420 buffers are refused.
+    r.eng.set_video_formats(vibe_proto::video_format_bit(vibe_proto::VIDEO_NV12));
+    r.req(c, Request::VideoQuery);
+    assert_eq!(video(&r.take(c)), Some((true, 1 << vibe_proto::VIDEO_NV12)));
+    let buf = |format| Request::VideoBuffer {
+        window: 1,
+        index: 0,
+        buffer: 9,
+        width: 64,
+        height: 32,
+        offsets: [0, 2048, 0],
+        pitches: [64, 64, 0],
+        bt709: true,
+        format,
+    };
+    r.req(c, buf(vibe_proto::VIDEO_NV12));
+    assert!(errors(&r.take(c)).is_empty());
+    r.req(c, buf(vibe_proto::VIDEO_I420));
+    assert_eq!(errors(&r.take(c)), [ErrorCode::BadValue]);
+    r.req(c, buf(77));
+    assert_eq!(errors(&r.take(c)), [ErrorCode::BadValue]);
+    // The Raspberry Pi's call: an I420 plane.
+    r.eng.set_video_plane(true);
+    r.req(c, Request::VideoQuery);
+    assert_eq!(video(&r.take(c)), Some((true, 1 << vibe_proto::VIDEO_I420)));
+    r.req(c, buf(vibe_proto::VIDEO_I420));
+    assert!(errors(&r.take(c)).is_empty());
+}

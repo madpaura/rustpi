@@ -58,7 +58,10 @@ libs/gmac/     vibe-gmac     Synopsys DesignWare GMAC 3.70a with Amlogic's glue 
 libs/vpu/      vibe-vpu      Amlogic G12A/SM1 video output unit (pure library): register map, canvas entries, OSD
                              and encoder decoding, the hand-over check (adopt U-Boot's picture or refuse, naming
                              the register and value), the OSD colour matrix, the page-flip state machine and
-                             vertical-sync statistics; host-tested against the BPI-M2 Pro's measured registers.
+                             vertical-sync statistics, the video plane VD1 (`video`: NV12 canvases, the scaler,
+                             the register lists in Linux's order, the registers saved and restored, the plane's
+                             state machine, the `vpu=video` test pictures and stages); host-tested against the
+                             BPI-M2 Pro's measured registers.
                              The kernel's `drivers/meson_vpu.rs` is the Banana Pi's display with it
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
@@ -225,9 +228,14 @@ only on context switch between user threads.
   the registers it left are checked; clients draw into a cacheable shadow, presents are copied to one of
   two scan-out buffers and shown by rewriting the plane's canvas entry in the vertical-sync interrupt,
   which is on only while a flip is in flight; no hardware cursor, fixed mode; on any mismatch it declines
-  and the next kind shows the picture; `vpu=off|test|w0|keepmatrix|late`; it alone sets
-  `display::FLAG_VSYNC` with the measured rate, and the compositor then starts frames just before the
-  sync instead of right after a completion: `vibe_wm::pacing`), else a firmware
+  and the next kind shows the picture; one video plane, VD1 (`meson_vpu/video.rs`: an NV12 picture in
+  physically contiguous memory, cropped and scaled into a rectangle under the desktop, BT.709 or BT.601
+  limited range; changes made in the same interrupt, a new picture at the same geometry is two canvas
+  entries; the registers it touches read once before and written back as found when it is removed;
+  canvas entries 0x50/0x51, never 0x80..=0xFF, the decoder's; nothing read-modified-written in the
+  interrupt, where OSD1's enable bit reads 0); `vpu=off|test|video|w0|keepmatrix|late|premult`; it alone
+  sets `display::FLAG_VSYNC` with the measured rate, and the compositor then starts frames just before
+  the sync instead of right after a completion: `vibe_wm::pacing`), else a firmware
   `simple-framebuffer` node, else QEMU `ramfb` (through `fw_cfg`), else headless;
   `display=virtio|meson|simplefb|ramfb|none` forces one (`meson` still falls back to `simplefb`). The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
@@ -270,7 +278,11 @@ userspace).
   `VC_BUFFER` (165) gives the firmware RAM of ours (its `SMEM` service, `kernel/src/drivers/vcsm.rs`): a VMO
   plus the firmware's handle, for MMAL zero-copy buffers; freed only once the firmware let go of it.
   `DISPLAY_VIDEO` (109) shows such buffers as scaled YUV pictures on the display's video planes (the Pi's
-  HVS, up to 4, under the framebuffer, which then blends with per-pixel alpha); `display::FLAG_VIDEO_PLANE`.
+  HVS, up to 4, I420, under the framebuffer, which then blends with per-pixel alpha); `display::FLAG_VIDEO_PLANE`.
+  On the Amlogic boards it takes physically contiguous VMOs instead (NV12, one plane: the topmost);
+  `DisplayInfo::video_caps` gives the formats (`display::video_format_bit`, `VIDEO_I420`, `VIDEO_NV12`)
+  and the memory (`VIDEO_MEM_VC`, `VIDEO_MEM_CONTIGUOUS`); the kernel's `display::PictureMemory` is the
+  one or the other, and a display refuses the kind it does not read (`WRONG_TYPE`).
   `GpioPin` (`GPIO_OPEN`, syscalls 166..=172, `kernel/src/object/gpio.rs` on `drivers/bcm2835_gpio.rs`): one
   of the Pi's header pins (BCM 2..=27), no right needed (open access, chosen deliberately), one owner per pin;
   pins a driver routed with `set_function` or the firmware set to an alternate function (a JTAG card's
@@ -368,7 +380,9 @@ userspace).
 - The **compositor is a userspace process**. Clients render into shared `Vmo` surfaces and talk to the
   compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
 - **Video** (`vibe_proto` `VideoQuery`/`VideoBuffer`/`VideoShow`/`VideoStop`, `vibe_app::Context::video_*`):
-  a client registers `VC_BUFFER` pictures and shows one per frame in an area of its window; the compositor
+  a client registers pictures (`VC_BUFFER`s in I420 on the Pi; contiguous VMOs in NV12 on the Amlogic
+  boards: `VideoBuffer`'s format byte, `VideoSupport`'s `formats`, `Context::video_formats`/
+  `video_buffer_format`) and shows one per frame in an area of its window; the compositor
   leaves that area transparent while the window is whole and still, and puts the topmost videos on the
   display's video planes. The Video app decodes into them (zero copy, no CPU per picture) and falls back to
   converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default, 128 on

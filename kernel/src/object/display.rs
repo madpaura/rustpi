@@ -125,6 +125,7 @@ fn dev_err(e: DisplayError) -> Error {
         DisplayError::NoMemory => Error::NO_MEMORY,
         DisplayError::Device => Error::IO,
         DisplayError::Unsupported => Error::UNSUPPORTED,
+        DisplayError::WrongMemory => Error::WRONG_TYPE,
     }
 }
 
@@ -263,7 +264,7 @@ impl Display {
             preferred_height: preferred.1,
             cursor_x: cx,
             cursor_y: cy,
-            _reserved: 0,
+            video_caps: self.video_caps(),
             submitted_seq: *self.pace.lock(),
             presented_seq: self.dev.presented_seq(),
         }
@@ -454,8 +455,27 @@ impl Display {
         self.dev.modes()
     }
 
-    /// `DISPLAY_VIDEO`: `pics` (bottom to top) checked against the mode; returns how many
-    /// are shown.
+    /// `DisplayInfo::video_caps`: the formats and picture memory of the video plane.
+    pub fn video_caps(&self) -> u32 {
+        if !self.dev.has_video_plane() {
+            return 0;
+        }
+        let mem = match self.dev.video_memory() {
+            crate::drivers::display::MemoryKind::Vc => dabi::VIDEO_MEM_VC,
+            crate::drivers::display::MemoryKind::Contiguous => dabi::VIDEO_MEM_CONTIGUOUS,
+        };
+        (self.dev.video_formats() & 0xFFFF) | mem
+    }
+
+    /// The picture memory the video plane takes (`DISPLAY_VIDEO` looks the VMOs up as that).
+    pub fn video_memory(&self) -> Option<crate::drivers::display::MemoryKind> {
+        self.dev
+            .has_video_plane()
+            .then(|| self.dev.video_memory())
+    }
+
+    /// `DISPLAY_VIDEO`: `pics` (bottom to top) checked against the mode, the display's
+    /// formats and memory kind; returns how many are shown.
     pub fn set_video(
         &self,
         pics: alloc::vec::Vec<crate::drivers::display::VideoPicture>,
@@ -469,6 +489,17 @@ impl Display {
             .any(|p| p.dst.is_empty() || p.dst.right() > m.width || p.dst.bottom() > m.height)
         {
             return Err(Error::INVALID);
+        }
+        let formats = self.dev.video_formats();
+        if pics
+            .iter()
+            .any(|p| formats & dabi::video_format_bit(p.format) == 0)
+        {
+            return Err(Error::INVALID);
+        }
+        let kind = self.dev.video_memory();
+        if pics.iter().any(|p| p.buffer.kind() != kind) {
+            return Err(Error::WRONG_TYPE);
         }
         self.dev.set_video(pics).map_err(dev_err)
     }

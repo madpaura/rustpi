@@ -82,6 +82,8 @@ pub struct Engine {
     pub(crate) sw_cursor: bool,
     /// The display has a video plane (set by the host).
     pub(crate) video_plane: bool,
+    /// The picture formats it takes (`vibe_proto::video_format_bit`).
+    pub(crate) video_formats: u32,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -246,6 +248,7 @@ impl Engine {
             reduce_motion: cfg.reduce_motion,
             sw_cursor: cfg.software_cursor,
             video_plane: false,
+            video_formats: 0,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -1103,10 +1106,20 @@ impl Engine {
             .collect()
     }
 
-    /// Tells the engine whether the display has a video plane (answers to
-    /// [`vibe_proto::Request::VideoQuery`]; `VideoShow` is refused without one).
+    /// Tells the engine whether the display has a video plane taking I420 pictures (answers
+    /// to [`vibe_proto::Request::VideoQuery`]; `VideoShow` is refused without one). See
+    /// [`Engine::set_video_formats`] for a display that says which formats it takes.
     pub fn set_video_plane(&mut self, on: bool) {
-        self.video_plane = on;
+        let i420 = vibe_proto::video_format_bit(vibe_proto::VIDEO_I420);
+        self.set_video_formats(if on { i420 } else { 0 });
+    }
+
+    /// Tells the engine which picture formats the display's video plane takes
+    /// (`vibe_proto::video_format_bit`; 0: no video plane). `VideoQuery` is answered with
+    /// them, a `VideoBuffer` in another format is refused (`BadValue`).
+    pub fn set_video_formats(&mut self, formats: u32) {
+        self.video_formats = formats;
+        self.video_plane = formats != 0;
     }
 
     /// The videos to show on the display's video planes now, bottom to top (at most `max`,

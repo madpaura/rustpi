@@ -236,6 +236,8 @@ struct Compositor {
     /// What the display's video planes show (as last set), and how many fit.
     video: Vec<vibe_wm::VideoOut>,
     video_shown: usize,
+    /// The picture formats the display's video plane takes (`vibe_proto::video_format_bit`).
+    video_formats: u32,
     /// Last logged window list and launcher / switcher state (`wmlog`).
     wm_seen: (Vec<vibe_wm::WindowInfo>, bool, bool),
     /// Debug builds with `--screencast`: the capture server ([`screencast`]).
@@ -423,7 +425,7 @@ fn main() -> i32 {
         (t_setup - start_ns) / 1000,
         (t_engine - t_setup) / 1000,
     );
-    eng.set_video_plane(info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE != 0);
+    eng.set_video_formats(video_formats(&info));
     let pacer = (info.flags & vibe_rt::abi::display::FLAG_VSYNC != 0).then(|| {
         println!(
             "compositor: presents complete at vertical sync, {}.{:03} Hz: frames start {}",
@@ -480,6 +482,7 @@ fn main() -> i32 {
         resyncs: 0,
         video: Vec::new(),
         video_shown: 0,
+        video_formats: video_formats(&info),
         start_ns,
         wm_seen: (Vec::new(), false, false),
         #[cfg(feature = "screencast")]
@@ -822,7 +825,8 @@ impl Compositor {
         }
     }
 
-    /// Puts what the engine wants on the display's video planes, when that changed.
+    /// Puts what the engine wants on the display's video planes, when that changed. The
+    /// kernel shows the topmost it has room for (one on the Amlogic boards).
     fn sync_video(&mut self) {
         let want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
         if want == self.video {
@@ -843,7 +847,7 @@ impl Compositor {
                         .intersect(&vibe_gfx::Rect::new(0, 0, b.width as i32, b.height as i32));
                 Some(vibe_rt::abi::VideoPlane {
                     vmo: vibe_rt::handle::AsHandle::as_handle(&b.vmo).raw(),
-                    format: vibe_rt::abi::display::VIDEO_I420,
+                    format: b.format as u32,
                     flags: if b.bt709 {
                         vibe_rt::abi::display::VIDEO_BT709
                     } else {
@@ -1259,21 +1263,27 @@ impl Compositor {
                     offsets,
                     pitches,
                     bt709,
+                    format,
                 }) => {
                     let vmo = vibe_rt::vmo::Vmo::from_handle(self.hs.remove(0));
                     let c = &mut self.clients[k];
                     c.videos
                         .retain(|v| !(v.window == window && v.index == index));
-                    c.videos.push(clients::VideoBuffer {
-                        window,
-                        index,
-                        vmo,
-                        width,
-                        height,
-                        offsets,
-                        pitches,
-                        bt709,
-                    });
+                    // A format the display does not take is not kept (the engine answers
+                    // `BadValue`).
+                    if self.video_formats & vibe_proto::video_format_bit(format) != 0 {
+                        c.videos.push(clients::VideoBuffer {
+                            window,
+                            index,
+                            vmo,
+                            width,
+                            height,
+                            offsets,
+                            pitches,
+                            bt709,
+                            format,
+                        });
+                    }
                     let req = Request::VideoBuffer {
                         window,
                         index,
@@ -1283,6 +1293,7 @@ impl Compositor {
                         offsets,
                         pitches,
                         bt709,
+                        format,
                     };
                     let mem = Memory(&self.clients);
                     self.eng.client_request(now, id, req, &mem);
@@ -1710,5 +1721,18 @@ fn launch(command: &str, caps: Vec<Handle>) -> Option<u64> {
             println!("compositor: cannot launch {}: {:?}", command, e);
             None
         }
+    }
+}
+
+/// The picture formats of the display's video plane (`vibe_proto::video_format_bit`; the
+/// kernel's `display::video_format_bit` numbers are the same). A kernel that reports a plane
+/// without formats predates them: its plane takes I420.
+fn video_formats(info: &vibe_rt::abi::DisplayInfo) -> u32 {
+    if info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE == 0 {
+        return 0;
+    }
+    match info.video_caps & 0xFFFF {
+        0 => vibe_proto::video_format_bit(vibe_proto::VIDEO_I420),
+        f => f,
     }
 }

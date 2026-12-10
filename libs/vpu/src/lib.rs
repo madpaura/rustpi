@@ -18,6 +18,9 @@
 //! * [`flip`]: the page-flip state machine (shadow, two scanout buffers, damage a buffer missed,
 //!   armed / latching / done, a lost interrupt) and the vertical-sync statistics.
 //! * [`bench`]: the picture sequence of the bench self-test (two colours and a moving bar).
+//! * [`video`]: the video plane VD1 (A.11): one NV12 picture scaled under OSD1 (canvases,
+//!   scaler, register lists in Linux's order, the registers saved and restored), and the
+//!   pictures and stages of its bench self-test ([`video::bench`]).
 //! * [`options`]: the `vpu=` boot option.
 //!
 //! Everything is total: any register value decodes to something, nothing panics on hardware
@@ -34,6 +37,9 @@ pub mod osd;
 pub mod regs;
 pub mod snapshot;
 pub mod timing;
+pub mod video;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod video_tests;

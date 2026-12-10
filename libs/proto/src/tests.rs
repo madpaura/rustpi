@@ -59,6 +59,18 @@ fn requests() -> Vec<Request> {
             offsets: [0, 1920 * 1088, 1920 * 1088 * 5 / 4],
             pitches: [1920, 960, 960],
             bt709: true,
+            format: VIDEO_I420,
+        },
+        Request::VideoBuffer {
+            window: 3,
+            index: 0,
+            buffer: 78,
+            width: 1920,
+            height: 1080,
+            offsets: [0, 1920 * 1088, 0],
+            pitches: [1920, 1920, 0],
+            bt709: false,
+            format: VIDEO_NV12,
         },
         Request::VideoShow { window: 3, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
         Request::VideoStop { window: 3 },
@@ -90,7 +102,9 @@ fn events() -> Vec<Event> {
             settings: Settings { dark: true, layout: "fr".to_string(), tz_minutes: 330, reduce_motion: true, clock_24h: false, ..Settings::default() },
         },
         Event::FullSettings { settings: Settings::default() },
-        Event::VideoSupport { ok: true },
+        Event::VideoSupport { ok: true, formats: video_format_bit(VIDEO_I420) },
+        Event::VideoSupport { ok: true, formats: video_format_bit(VIDEO_NV12) },
+        Event::VideoSupport { ok: false, formats: 0 },
         Event::FullSettings {
             settings: Settings {
                 dark: true,
@@ -121,9 +135,15 @@ fn requests_round_trip() {
         m.encode(&mut b, &mut h).unwrap();
         assert!(b.len() <= MAX_BYTES && h.len() <= MAX_HANDLES, "{m:?}");
         assert_eq!(Request::decode(&b, &h), Ok(m.clone()));
-        // Every strict prefix is truncated, never a panic or a different message.
+        // Every strict prefix is truncated, never a panic or a different message, except the
+        // first encoding of `VideoBuffer` (without its format byte: I420).
         for n in 0..b.len() {
-            assert!(Request::decode(&b[..n], &h).is_err(), "{m:?} prefix {n}");
+            match Request::decode(&b[..n], &h) {
+                Err(_) => {}
+                Ok(Request::VideoBuffer { format: VIDEO_I420, .. })
+                    if matches!(m, Request::VideoBuffer { .. }) && n == b.len() - 1 => {}
+                Ok(d) => panic!("{m:?} prefix {n} decodes as {d:?}"),
+            }
         }
         // A trailing byte is rejected.
         b.push(0);
@@ -138,8 +158,13 @@ fn events_round_trip() {
         m.encode(&mut b, &mut h).unwrap();
         assert!(b.len() <= MAX_BYTES && h.is_empty());
         assert_eq!(Event::decode(&b, &h), Ok(m.clone()));
+        // The same, but for the first encoding of `VideoSupport` (without its formats).
         for n in 0..b.len() {
-            assert!(Event::decode(&b[..n], &h).is_err());
+            match Event::decode(&b[..n], &h) {
+                Err(_) => {}
+                Ok(Event::VideoSupport { .. }) if matches!(m, Event::VideoSupport { .. }) && n == b.len() - 4 => {}
+                Ok(d) => panic!("{m:?} prefix {n} decodes as {d:?}"),
+            }
         }
     }
 }
@@ -477,15 +502,38 @@ fn video_buffer_index_and_handles_are_checked() {
         offsets: [0; 3],
         pitches: [2, 1, 1],
         bt709: false,
+        format: VIDEO_I420,
     };
     req.encode(&mut b, &mut h).unwrap();
     assert_eq!(h, [5]);
     assert_eq!(Request::decode(&b, &[]), Err(DecodeError::HandleCount));
+    // The first encoding (no format byte) is still I420; more than one byte after it is not.
+    let first = &b[..b.len() - 1];
+    assert_eq!(Request::decode(first, &h), Ok(req.clone()));
+    let mut nv12 = b.clone();
+    *nv12.last_mut().unwrap() = VIDEO_NV12;
+    assert!(matches!(Request::decode(&nv12, &h), Ok(Request::VideoBuffer { format: VIDEO_NV12, .. })));
+    let mut long = b.clone();
+    long.push(0);
+    assert_eq!(Request::decode(&long, &h), Err(DecodeError::TrailingBytes));
     b[5] = MAX_VIDEO_BUFFERS;
     assert_eq!(Request::decode(&b, &h), Err(DecodeError::BadValue));
     let mut b = Vec::new();
     Request::VideoQuery.encode(&mut b, &mut h).unwrap();
     assert!(Request::decode(&b, &[1]).is_err());
+}
+
+#[test]
+fn video_support_first_encoding() {
+    // `VideoSupport` as first encoded (opcode, ok): I420 when ok, nothing otherwise.
+    assert_eq!(
+        Event::decode(&[18, 1], &[]),
+        Ok(Event::VideoSupport { ok: true, formats: video_format_bit(VIDEO_I420) })
+    );
+    assert_eq!(Event::decode(&[18, 0], &[]), Ok(Event::VideoSupport { ok: false, formats: 0 }));
+    assert_eq!(Event::decode(&[18, 1, 4, 0, 0], &[]), Err(DecodeError::Truncated));
+    assert_eq!(video_format_bit(VIDEO_NV12), 4);
+    assert_eq!(video_format_bit(200), 0);
 }
 
 #[test]

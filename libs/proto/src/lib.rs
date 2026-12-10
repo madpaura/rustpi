@@ -98,7 +98,9 @@
 //! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
 //! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
 //! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle), `VideoShow` (22), `VideoStop`
-//! (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
+//! (23); then the picture format: a format byte at the end of `VideoBuffer` and the display's
+//! formats (`u32`) at the end of `VideoSupport`, both optional when decoding (absent: I420, the
+//! first encoding). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
 //! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), last.
@@ -1039,11 +1041,14 @@ pub enum Request {
         height: u32,
     },
     /// Asks whether the display has a video plane (hardware scaling and colour conversion of
-    /// YUV pictures under the desktop): answered by [`Event::VideoSupport`].
+    /// YUV pictures under the desktop) and which formats it takes: answered by
+    /// [`Event::VideoSupport`].
     VideoQuery,
-    /// Registers a picture buffer for a window's video (one handle: a `VC_BUFFER` VMO) as
-    /// number `index` (replacing a buffer of that number): an I420 picture of `width × height`
-    /// with its planes at `offsets` and rows `pitches` bytes apart.
+    /// Registers a picture buffer for a window's video (one handle: a VMO of the kind the
+    /// display takes, a `VC_BUFFER` on the Raspberry Pi, a physically contiguous one on the
+    /// Amlogic boards) as number `index` (replacing a buffer of that number): a picture of
+    /// `width × height` in `format` with its planes at `offsets` and rows `pitches` bytes
+    /// apart. A format the display does not take is refused with [`ErrorCode::BadValue`].
     VideoBuffer {
         /// Window id.
         window: u32,
@@ -1055,12 +1060,16 @@ pub enum Request {
         width: u32,
         /// Picture height.
         height: u32,
-        /// Byte offsets of the Y, U and V planes.
+        /// Byte offsets of the planes: Y, U, V ([`VIDEO_I420`]) or Y, CbCr and 0
+        /// ([`VIDEO_NV12`]).
         offsets: [u32; 3],
-        /// Row pitches of the Y, U and V planes.
+        /// Row pitches of the planes, as `offsets`.
         pitches: [u32; 3],
         /// BT.709 colours (else BT.601).
         bt709: bool,
+        /// [`VIDEO_I420`] or [`VIDEO_NV12`] (the kernel's `display::VIDEO_*` numbers). Encoded
+        /// after `bt709`; a message without it (the first encoding) is I420.
+        format: u8,
     },
     /// Shows buffer `index` scaled into `area` (content coordinates): `crop` is the part of
     /// the picture shown. The compositor makes that area of the window transparent while the
@@ -1086,6 +1095,14 @@ pub enum Request {
 
 /// Buffers a window's video may register ([`Request::VideoBuffer`]).
 pub const MAX_VIDEO_BUFFERS: u8 = 16;
+/// [`Request::VideoBuffer`] format: Y, then U and V at half resolution both ways.
+pub const VIDEO_I420: u8 = 1;
+/// [`Request::VideoBuffer`] format: Y, then interleaved Cb, Cr at half resolution both ways.
+pub const VIDEO_NV12: u8 = 2;
+/// The bit of `format` in [`Event::VideoSupport`]'s `formats`.
+pub const fn video_format_bit(format: u8) -> u32 {
+    if format < 16 { 1 << format } else { 0 }
+}
 
 /// Compositor → client messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1235,6 +1252,9 @@ pub enum Event {
         /// The display has a video plane: [`Request::VideoBuffer`] and
         /// [`Request::VideoShow`] work.
         ok: bool,
+        /// The formats it takes ([`video_format_bit`]). Encoded after `ok`; a message without
+        /// it (the first encoding) means I420 when `ok`.
+        formats: u32,
     },
 }
 
@@ -1670,7 +1690,7 @@ impl Request {
                 w.u32(*height);
             }
             Request::VideoQuery => w.u8(20),
-            Request::VideoBuffer { window, index, buffer, width, height, offsets, pitches, bt709 } => {
+            Request::VideoBuffer { window, index, buffer, width, height, offsets, pitches, bt709, format } => {
                 w.u8(21);
                 w.u32(*window);
                 w.u8(*index);
@@ -1680,6 +1700,7 @@ impl Request {
                     w.u32(*v);
                 }
                 w.bool(*bt709);
+                w.u8(*format);
                 handles.push(*buffer);
             }
             Request::VideoShow { window, index, area, crop } => {
@@ -1800,7 +1821,10 @@ impl Request {
                 let (width, height) = (r.u32()?, r.u32()?);
                 let offsets = [r.u32()?, r.u32()?, r.u32()?];
                 let pitches = [r.u32()?, r.u32()?, r.u32()?];
-                Request::VideoBuffer { window, index, buffer: handles[0], width, height, offsets, pitches, bt709: r.bool()? }
+                let bt709 = r.bool()?;
+                // The format byte came later: its absence is the first encoding's I420.
+                let format = if r.pos < r.b.len() { r.u8()? } else { VIDEO_I420 };
+                Request::VideoBuffer { window, index, buffer: handles[0], width, height, offsets, pitches, bt709, format }
             }
             22 => {
                 let window = r.u32()?;
@@ -1967,9 +1991,10 @@ impl Event {
                 w.u8(settings.window_style);
                 w.str(&settings.dock_pins, MAX_DOCK_PINS)?;
             }
-            Event::VideoSupport { ok } => {
+            Event::VideoSupport { ok, formats } => {
                 w.u8(18);
                 w.bool(*ok);
+                w.u32(*formats);
             }
         }
         Ok(())
@@ -2059,7 +2084,18 @@ impl Event {
                     dock_pins: r.str(MAX_DOCK_PINS)?,
                 },
             },
-            18 => Event::VideoSupport { ok: r.bool()? },
+            18 => {
+                let ok = r.bool()?;
+                // The formats came later: their absence is the first encoding's I420.
+                let formats = if r.pos < r.b.len() {
+                    r.u32()?
+                } else if ok {
+                    video_format_bit(VIDEO_I420)
+                } else {
+                    0
+                };
+                Event::VideoSupport { ok, formats }
+            }
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;

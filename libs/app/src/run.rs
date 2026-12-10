@@ -309,9 +309,9 @@ impl<M: Clone + 'static> Looper<M> {
                     }
                     i.settings = Some(settings);
                 }
-                PEvent::VideoSupport { ok } => {
+                PEvent::VideoSupport { ok, formats } => {
                     if let Some(f) = self.cx.inner.borrow_mut().on_video.as_mut() {
-                        self.msgs.push(f(ok));
+                        self.msgs.push(f(if ok { formats } else { 0 }));
                     }
                 }
                 PEvent::Error { code, window } => println!(

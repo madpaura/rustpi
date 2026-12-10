@@ -64,8 +64,8 @@ impl Buffer {
     }
 }
 
-/// A picture buffer a client registered for a window's video (`VideoBuffer`): a `VC_BUFFER`
-/// VMO and its I420 layout (checked by the kernel when shown).
+/// A picture buffer a client registered for a window's video (`VideoBuffer`): a VMO of the
+/// kind the display takes and its layout in `format` (checked by the kernel when shown).
 pub struct VideoBuffer {
     pub window: u32,
     pub index: u8,
@@ -75,6 +75,8 @@ pub struct VideoBuffer {
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
     pub bt709: bool,
+    /// `vibe_proto::VIDEO_I420` or `VIDEO_NV12` (the kernel's numbers).
+    pub format: u8,
 }
 
 pub struct Client {

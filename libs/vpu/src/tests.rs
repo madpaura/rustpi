@@ -734,9 +734,14 @@ fn boot_option_words() {
             test: true,
             w0: true,
             keep_matrix: true,
-            late: false
+            late: false,
+            video: false,
+            premult: false,
         }
     );
+    assert_eq!(u, None);
+    let (o, u) = options::parse("video,premult");
+    assert!(o.video && o.premult && !o.test);
     assert_eq!(u, None);
     // `early` is the default now; `late` asks for the conservative completion.
     assert!(!options::parse("").0.late && options::parse("w0,late").0.late);
