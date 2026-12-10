@@ -427,4 +427,6 @@ This is a demonstration, not a product.
 The code is under the [MIT licence](LICENSE). The fonts baked into the image, Lato and Source
 Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`). The Raspberry Pi 3's
 firmware files in `firmware/rpi3` (boot, WiFi, Bluetooth) are Broadcom's, Cypress's and Raspberry
-Pi's, under their own licences (see [firmware/rpi3/README.md](firmware/rpi3/README.md)).
+Pi's, under their own licences (see [firmware/rpi3/README.md](firmware/rpi3/README.md)). The video
+decoder microcode in `firmware/amlogic` is Amlogic's, under its own licence (see
+[firmware/amlogic/README.md](firmware/amlogic/README.md)).

@@ -10,10 +10,11 @@ fix one of them in the same change.
 ## Hard rules
 
 1. **Zero third-party crates.** Kernel, libraries, userland and `xtask` depend only on `core`, `alloc`
-   (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code. The one
-   exception is data, not code: the Raspberry Pi 3's closed firmware files (GPU boot, WiFi,
-   Bluetooth) committed unmodified under `firmware/rpi3/`, pinned, with their licences
-   (`firmware/rpi3/README.md`); nothing links against them.
+   (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code. The
+   exceptions are data, not code: closed firmware files the hardware cannot work without,
+   committed unmodified, pinned, with their licences, each set explained in its `README.md`:
+   the Raspberry Pi 3's (GPU boot, WiFi, Bluetooth) under `firmware/rpi3/`, and the Amlogic
+   video decoder's H.264 microcode under `firmware/amlogic/`. Nothing links against them.
 2. **Stable Rust only.** No nightly features, no `build-std`. Toolchain is pinned in `rust-toolchain.toml`.
 3. **Light and fast.** Prefer simple data structures and few allocations. No busy-waiting: idle CPUs sleep
    in `wfi`. No polling loops for I/O: everything is interrupt/event driven. Boot to desktop target: < 1 s.
@@ -130,6 +131,8 @@ xtask/                       host build tool: build, image packing, run/test/e2e
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
                              image's /lib/firmware/brcm
+firmware/amlogic/            the Amlogic video decoder's H.264 microcode (see rule 1), for the S905X3 boards;
+                             nothing loads it yet (the decoder driver is not written)
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
