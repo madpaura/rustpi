@@ -92,9 +92,16 @@ pub fn list() -> Vec<&'static dyn NetDevice> {
 pub fn allowed(d: &dyn NetDevice) -> bool {
     match prefer() {
         nabi::PREFER_WIRED => !d.wireless(),
-        nabi::PREFER_WIFI => d.wireless(),
+        // With the radio switched off the cable may carry the network: switching WiFi off
+        // must not leave a plugged-in machine offline.
+        nabi::PREFER_WIFI => d.wireless() || wifi_off(),
         _ => true,
     }
+}
+
+/// The WiFi radio exists and is switched off.
+fn wifi_off() -> bool {
+    crate::drivers::wifi::get().is_some_and(|w| w.is_off())
 }
 
 /// The first network device allowed, if any.
@@ -112,6 +119,27 @@ pub fn preferred() -> Option<&'static dyn NetDevice> {
             .find(|d| d.wireless() == wireless && allowed(*d) && d.link_up())
     };
     up(false).or_else(|| up(true))
+}
+
+/// `nabi::FLAG_WIRED_*` / `FLAG_WIFI_*`: every device's presence and link, and whether the
+/// WiFi radio is switched off.
+pub fn summary() -> u32 {
+    let mut f = 0;
+    for d in DEVICES.lock().iter() {
+        let (present, link) = if d.wireless() {
+            (nabi::FLAG_WIFI_PRESENT, nabi::FLAG_WIFI_LINK)
+        } else {
+            (nabi::FLAG_WIRED_PRESENT, nabi::FLAG_WIRED_LINK)
+        };
+        f |= present;
+        if d.link_up() {
+            f |= link;
+        }
+    }
+    if wifi_off() {
+        f |= nabi::FLAG_WIFI_PRESENT | nabi::FLAG_WIFI_OFF;
+    }
+    f
 }
 
 /// The machine has wired and wireless devices (the preference means something).

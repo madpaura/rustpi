@@ -1326,6 +1326,13 @@ pub mod net {
     pub const FLAG_WIRELESS: u32 = 1 << 5;
     /// The machine has both wired and wireless devices: `PREFER_*` chooses between them.
     pub const FLAG_CHOICE: u32 = 1 << 6;
+    /// Each device kind on its own, whichever carries the network (for status icons): a wired
+    /// device exists / has a link; a WiFi radio exists / is connected / is switched off.
+    pub const FLAG_WIRED_PRESENT: u32 = 1 << 10;
+    pub const FLAG_WIRED_LINK: u32 = 1 << 11;
+    pub const FLAG_WIFI_PRESENT: u32 = 1 << 12;
+    pub const FLAG_WIFI_LINK: u32 = 1 << 13;
+    pub const FLAG_WIFI_OFF: u32 = 1 << 14;
     /// `NetInfo::flags & PREFER_MASK`, `>> PREFER_SHIFT`: which device carries the network
     /// (`CONFIG_PREFER`).
     pub const PREFER_SHIFT: u32 = 8;
@@ -1612,6 +1619,11 @@ pub mod wifi {
     pub const OP_LEAVE: u32 = 3;
     pub const OP_STATUS: u32 = 4;
     pub const OP_FORGET: u32 = 5;
+    /// Radio on (`len` 1) or off (`len` 0; `buf` unused). Off disconnects, powers the radio
+    /// down and is remembered across restarts (no joining at start); on powers it up and
+    /// joins the saved network in the background. Returns at once. Needs `NET_ADMIN`.
+    /// While off, `OP_SCAN` and `OP_JOIN` fail with `BAD_STATE`.
+    pub const OP_POWER: u32 = 6;
     /// `OP_JOIN` result: the network was saved.
     pub const JOINED_SAVED: u64 = 1;
     /// `WifiStatus::flags`: a network is saved (`WifiStatus::saved_ssid`).
@@ -1624,6 +1636,8 @@ pub mod wifi {
     pub const STATE_CONNECTED: u32 = 3;
     /// The last join failed or the connection was lost (`WifiStatus::reason`).
     pub const STATE_FAILED: u32 = 4;
+    /// The radio is off (`OP_POWER`).
+    pub const STATE_OFF: u32 = 5;
 
     pub const REASON_NONE: u32 = 0;
     pub const REASON_NOT_FOUND: u32 = 1;

@@ -95,6 +95,11 @@ pub struct Wlan {
     /// The interrupt handler is installed ([`Wlan::irq_installed`]); else the thread polls.
     irq_live: AtomicBool,
     irqs: AtomicU64,
+    /// The radio is switched off ([`Wlan::set_power`]); read by the network status with the
+    /// stack's lock held, hence an atomic.
+    off: AtomicBool,
+    /// Held while the radio is brought to the switch's position ([`Wlan::apply_power`]).
+    power: Mutex<()>,
 }
 
 // SAFETY: `tx_buf` is only touched between `tx_slot` and `tx_commit`, which the network stack
@@ -147,6 +152,8 @@ impl Wlan {
             missed: AtomicU64::new(0),
             irq_live: AtomicBool::new(false),
             irqs: AtomicU64::new(0),
+            off: AtomicBool::new(false),
+            power: Mutex::new(()),
         }
     }
 
@@ -451,6 +458,9 @@ impl Wlan {
     // ---- the WIFI syscall's operations ----------------------------------------------------
 
     pub fn scan(&self) -> Result<Vec<WifiNetwork>, Error> {
+        if self.is_off() {
+            return Err(Error::BAD_STATE);
+        }
         {
             let mut s = self.state.lock();
             if s.scanning {
@@ -476,6 +486,9 @@ impl Wlan {
     }
 
     pub fn join(&self, ssid: &[u8], psk: &[u8]) -> Result<(), Error> {
+        if self.is_off() {
+            return Err(Error::BAD_STATE);
+        }
         if ssid.is_empty() || ssid.len() > w::SSID_MAX {
             return Err(Error::INVALID);
         }
@@ -579,6 +592,20 @@ impl Wlan {
             sched::sleep(Duration::from_millis(500));
         }
         let Some(vol) = vol else { return };
+        if crate::fs::secrets::read(&*vol, OFF_RECORD).is_ok() {
+            info!("wifi: switched off (as left): not joining");
+            self.power_down();
+            return;
+        }
+        self.join_saved();
+    }
+
+    /// Joins the saved network, if there is one (a few tries: the access point may still be
+    /// starting too).
+    fn join_saved(&self) {
+        let Some(vol) = crate::fs::secret_volume() else {
+            return;
+        };
         let Ok(rec) = crate::fs::secrets::read(&*vol, RECORD) else {
             return;
         };
@@ -588,8 +615,9 @@ impl Wlan {
         };
         self.state.lock().saved = Some(ssid.to_vec());
         for attempt in 0..3 {
-            if matches!(self.state.lock().phase, Phase::Joining | Phase::Connected) {
-                return; // someone joined meanwhile
+            if self.is_off() || matches!(self.state.lock().phase, Phase::Joining | Phase::Connected)
+            {
+                return; // switched off, or someone joined meanwhile
             }
             info!("wifi: joining the saved network {}", Ssid(ssid));
             match self.join(ssid, psk) {
@@ -626,10 +654,87 @@ impl Wlan {
         info!("wifi: disconnected");
     }
 
+    pub fn is_off(&self) -> bool {
+        self.off.load(Ordering::Acquire)
+    }
+
+    /// Switches off at boot (as left): disconnected, radio down.
+    fn power_down(&self) {
+        self.off.store(true, Ordering::Release);
+        self.apply_power();
+    }
+
+    /// Brings the radio to the switch's position (`off`): off disconnects and takes the
+    /// firmware down (Linux's `BRCMF_C_DOWN`; it may not answer: then the 2 s command timeout
+    /// passes, harmlessly), on brings it up. Firmware commands take a while, so this runs in a
+    /// kernel thread, never in the caller of `OP_POWER`; one at a time, each applying the
+    /// latest position.
+    fn apply_power(&self) {
+        let _g = self.power.lock();
+        self.apply_power_locked();
+    }
+
+    fn apply_power_locked(&self) {
+        if self.is_off() {
+            self.leave();
+            if let Err(e) = self.bus.lock().set_u32(sdpcm::WLC_DOWN, 1) {
+                warn!("wifi: the firmware did not go down: {:?}", e);
+            }
+        } else if let Err(e) = self.bus.lock().set_u32(sdpcm::WLC_UP, 1) {
+            warn!("wifi: the firmware did not come up: {:?}", e);
+        }
+        // What may carry the network changed (a WiFi preference falls back to the cable while
+        // the radio is off): choose again, and tell the watches.
+        crate::net::preference_changed();
+        self.changed.wake_all();
+    }
+
+    /// `OP_POWER`: the switch moves now (status, joins and scans refused while off, the
+    /// network status); bringing the radio there, remembering it (a record in the kernel's
+    /// part of the secret store, written to disk) and joining the saved network take a while,
+    /// so a kernel thread does them and the caller (the desktop) is not held up.
+    pub fn set_power(&'static self, on: bool) {
+        if on != self.is_off() {
+            return; // already so
+        }
+        self.off.store(!on, Ordering::Release);
+        info!("wifi: switched {}", if on { "on" } else { "off" });
+        crate::net::preference_changed();
+        self.changed.wake_all();
+        let r = sched::spawn("wifi-power", move || {
+            // One switch at a time, each bringing the radio and the saved choice to the
+            // switch's position as it is now (a quick off-on-off ends off, both places).
+            let g = self.power.lock();
+            let on = !self.is_off();
+            self.apply_power_locked();
+            if let Some(vol) = crate::fs::secret_volume() {
+                let r = if on {
+                    match crate::fs::secrets::remove(&*vol, OFF_RECORD) {
+                        Err(Error::NOT_FOUND) => Ok(()),
+                        r => r,
+                    }
+                } else {
+                    crate::fs::secrets::write(&*vol, OFF_RECORD, &[1])
+                };
+                if let Err(e) = r {
+                    warn!("wifi: cannot remember the switch: {:?}", e);
+                }
+            }
+            drop(g);
+            if on && !self.is_off() {
+                self.join_saved();
+            }
+        });
+        if r.is_err() {
+            warn!("wifi: cannot start the power thread");
+        }
+    }
+
     pub fn status(&self) -> WifiStatus {
         let s = self.state.lock();
         let mut st = WifiStatus {
             state: match s.phase {
+                _ if self.is_off() => w::STATE_OFF,
                 Phase::Idle => w::STATE_IDLE,
                 Phase::Joining => w::STATE_JOINING,
                 Phase::Connected => w::STATE_CONNECTED,
@@ -834,6 +939,8 @@ fn security(b: &[u8], cap: u16) -> (u8, bool) {
 
 /// The saved network's record (kernel-only: the `SECRET_*` syscalls refuse `sys-` names).
 const RECORD: &str = "sys-wifi";
+/// Present while the radio is switched off ([`Wlan::set_power`]).
+const OFF_RECORD: &str = "sys-wifi-off";
 const RECORD_VERSION: u8 = 1;
 
 /// Record: version, name length, name, key length, key, flags (bit 0: WPA1-only).

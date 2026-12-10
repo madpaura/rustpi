@@ -927,12 +927,32 @@ impl Compositor {
     fn net_changed(&mut self) {
         let Some(w) = &self.net else { return };
         match w.interface() {
-            Ok(i) => self.eng.set_network(vibe_wm::NetStatus {
-                present: i.present && !i.disabled,
-                up: i.link_up && i.addr.is_some(),
-                wireless: i.wireless,
-                addr: i.addr.map(|(a, _)| a.0),
-            }),
+            Ok(i) => {
+                use vibe_rt::abi::net as nabi;
+                let f = i.raw.flags;
+                let wired = (f & nabi::FLAG_WIRED_PRESENT != 0).then_some(f & nabi::FLAG_WIRED_LINK != 0);
+                // The radio's own state (name, signal), when there is one: a cheap call.
+                let wifi = (f & nabi::FLAG_WIFI_PRESENT != 0).then(|| {
+                    use vibe_rt::abi::wifi as w;
+                    let st = vibe_rt::wifi::status().unwrap_or_default();
+                    let n = (st.ssid_len as usize).min(st.ssid.len());
+                    vibe_wm::WifiState {
+                        on: st.state != w::STATE_OFF && f & nabi::FLAG_WIFI_OFF == 0,
+                        connected: st.state == w::STATE_CONNECTED,
+                        joining: st.state == w::STATE_JOINING,
+                        ssid: alloc::string::String::from_utf8_lossy(&st.ssid[..n]).into_owned(),
+                        rssi: st.rssi,
+                    }
+                });
+                self.eng.set_network(vibe_wm::NetStatus {
+                    present: i.present && !i.disabled,
+                    up: i.link_up && i.addr.is_some(),
+                    wireless: i.wireless,
+                    addr: i.addr.map(|(a, _)| a.0),
+                    wired,
+                    wifi,
+                })
+            }
             // A watch that cannot be read would fire forever: stop following the network.
             Err(_) => self.net = None,
         }
@@ -1146,8 +1166,15 @@ impl Compositor {
                 }
                 HostAction::Launch { command } => {
                     let hs = self.grant(&command);
-                    if let Some(pid) = launch(&command, hs) {
+                    if let Some(pid) = launch(&command, &[], hs) {
                         // Its windows then belong to that launcher entry (`single` apps).
+                        self.eng.app_launched(now, pid, &command);
+                    }
+                }
+                HostAction::LaunchWith { command, args } => {
+                    // The entry's grants and identity; the engine's own arguments after it.
+                    let hs = self.grant(&command);
+                    if let Some(pid) = launch(&command, &args, hs) {
                         self.eng.app_launched(now, pid, &command);
                     }
                 }
@@ -1169,6 +1196,22 @@ impl Compositor {
                 }
                 HostAction::SetResolution { width, height } => {
                     self.switch_mode(width, height, now);
+                }
+                HostAction::WifiPower { on } => {
+                    // The root resource reduced to network administration; the kernel returns
+                    // at once (saving the choice and rejoining run in its own thread).
+                    let r = self
+                        .root
+                        .as_ref()
+                        .and_then(|root| root.duplicate(vibe_rt::wifi::ADMIN_RIGHTS).ok())
+                        .map(|res| vibe_rt::wifi::set_power(&res, on));
+                    match r {
+                        Some(Ok(())) => println!("compositor: WiFi switched {}", if on { "on" } else { "off" }),
+                        Some(Err(e)) => println!("compositor: warning: WiFi switch: {:?}", e),
+                        None => println!("compositor: warning: WiFi switch: no network right"),
+                    }
+                    // The watch reports the outcome; read it now in case nothing changes.
+                    self.net_changed();
                 }
                 HostAction::PowerOff | HostAction::Reboot => {
                     let reboot = matches!(a, HostAction::Reboot);
@@ -1431,11 +1474,11 @@ impl Compositor {
 /// Starts an app: `command` is a path followed by whitespace-separated arguments; `caps` are
 /// passed as startup handles.
 /// Starts `command`; returns its process id.
-fn launch(command: &str, caps: Vec<Handle>) -> Option<u64> {
+fn launch(command: &str, extra: &[alloc::string::String], caps: Vec<Handle>) -> Option<u64> {
     let mut it = command.split_whitespace();
     let path = it.next()?;
     let t = Instant::now().as_nanos();
-    let mut cmd = Command::new(path).args(it);
+    let mut cmd = Command::new(path).args(it).args(extra.iter().map(|s| s.as_str()));
     for h in caps {
         cmd = cmd.handle(h);
     }

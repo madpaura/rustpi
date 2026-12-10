@@ -48,6 +48,7 @@ const BDC_HEADER: usize = 4;
 const BDC_VERSION: u8 = 2 << 4;
 
 pub const WLC_UP: u32 = 2;
+pub const WLC_DOWN: u32 = 3;
 pub const WLC_SET_INFRA: u32 = 20;
 pub const WLC_SET_AUTH: u32 = 22;
 pub const WLC_SET_SSID: u32 = 26;

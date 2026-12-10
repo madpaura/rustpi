@@ -75,7 +75,7 @@ pub struct NetIds {
 const PREFER_HINTS: [&str; 3] = [
     "The wired connection whenever its cable is plugged in, WiFi otherwise.",
     "Only the wired connection, even when WiFi is connected.",
-    "Only WiFi, even when a cable is plugged in.",
+    "WiFi, even when a cable is plugged in (the cable while WiFi is off).",
 ];
 
 const DETAIL_ROWS: [&str; 4] = ["IP address", "Gateway", "DNS servers", "MAC address"];

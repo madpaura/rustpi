@@ -258,7 +258,12 @@ userspace).
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
   Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
   the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`. Name
-  resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. Whoever shows
+  resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. The WiFi
+  radio has a switch (`wifi::OP_POWER`, `NET_ADMIN`; returns at once, a kernel thread brings the firmware
+  down/up, remembers the choice in the kernel record `sys-wifi-off` and rejoins the saved network): while off,
+  scans and joins fail with `BAD_STATE`, nothing is joined at boot, and a WiFi preference falls back to the
+  cable (`drivers::net::allowed`). `NetInfo::flags` also carries every device's presence and link and the
+  switch (`FLAG_WIRED_*`, `FLAG_WIFI_*`), and the watch fires on them. Whoever shows
   the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes, never for traffic)
   instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in `vibe_http::netconf`;
   written by Settings, applied by init): defaults (DHCP) < the file < the command line. Memory: no network
@@ -341,8 +346,13 @@ userspace).
   client was launched as, else the entry named like the client (optionally followed by a detail); click
   starts / brings forward / cycles / minimizes, middle click starts another, right click opens its menu.
   Popups (`popup.rs`, one at a time): the top bar's app and Window menus, the Control Centre (switches,
-  volume, output, network from the compositor's net watch: `Engine::set_network`) and the speaker's Sound
-  menu.
+  volume, output, network from the compositor's net watch: `Engine::set_network`), the speaker's Sound
+  menu, and one icon and menu per network device, each shown only when it exists (`NetStatus::wifi`/`wired`,
+  from `NetInfo`'s `FLAG_WIRED_*`/`FLAG_WIFI_*` and `wifi::status`): solid when connected, faded and struck
+  through when not (WiFi off: fainter). The WiFi menu has the radio's switch (`HostAction::WifiPower`; the
+  compositor calls `wifi::set_power` with its root resource reduced to `NET_ADMIN`), the network, signal
+  and address; the wired one the cable's state; both open Settings at its Network page
+  (`HostAction::LaunchWith`: the entry's command and grants, the engine's own fixed arguments).
 - **Video app**: a click plays/pauses (after the double-click interval), a double click or F toggles
   fullscreen (`Context::set_fullscreen`; the controls hide), Escape leaves it; while the open dialog is up
   the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty area keeps the

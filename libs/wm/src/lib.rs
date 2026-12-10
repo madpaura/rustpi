@@ -290,16 +290,35 @@ pub struct Config {
 }
 
 /// The network as the Bay top bar shows it ([`Engine::set_network`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetStatus {
     /// A network device exists.
     pub present: bool,
     /// The link is up and an address is configured.
     pub up: bool,
-    /// The interface is WiFi.
+    /// The interface (the device carrying the network) is WiFi.
     pub wireless: bool,
     /// The IPv4 address, when configured.
     pub addr: Option<[u8; 4]>,
+    /// A wired device: whether its cable has a link. `None`: no wired device.
+    pub wired: Option<bool>,
+    /// The WiFi radio. `None`: no WiFi hardware.
+    pub wifi: Option<WifiState>,
+}
+
+/// The WiFi radio as the top bar's WiFi menu shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiState {
+    /// Switched on.
+    pub on: bool,
+    /// Connected to `ssid`.
+    pub connected: bool,
+    /// Joining `ssid`.
+    pub joining: bool,
+    /// The network's name (lossy UTF-8).
+    pub ssid: String,
+    /// Signal, dBm (0: unknown).
+    pub rssi: i32,
 }
 
 impl Default for Config {
@@ -356,6 +375,15 @@ pub enum HostAction {
         /// The command.
         command: String,
     },
+    /// Start an app with extra arguments (the top bar's "Network Settings…": Settings at its
+    /// Network page). The app is still the launcher's entry `command` (its capabilities, one
+    /// window of a `single` app); `args` are fixed strings of the engine's, never a client's.
+    LaunchWith {
+        /// The entry's command.
+        command: String,
+        /// Appended to its arguments.
+        args: Vec<String>,
+    },
     /// Power the machine off.
     PowerOff,
     /// Reboot.
@@ -393,6 +421,13 @@ pub enum HostAction {
     NextWallpaper {
         /// The wallpaper shown now.
         current: alloc::string::String,
+    },
+    /// The user switched the WiFi radio on or off (the top bar's WiFi menu): ask the kernel
+    /// (`vibe_rt::wifi::set_power`); the network watch then reports the new state through
+    /// [`Engine::set_network`].
+    WifiPower {
+        /// On (true) or off.
+        on: bool,
     },
     /// The user asked for another screen mode (validated): switch the display to it, then
     /// call [`Engine::resolution_changed`] with the mode the display is in afterwards
