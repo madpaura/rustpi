@@ -6,6 +6,8 @@
 //!   made by the driver, shown scaled in a window, full screen, cropped, with a new picture
 //!   every frame, as BT.601 and with OSD1 off, then the desktop restored) before the desktop
 //!   starts.
+//! * `blend`: the blend bench test ([`crate::video::bench::blend`]: premultiplied patches over
+//!   a video, one blend mode per stage, then two geometry stages) before the desktop starts.
 //! * `w0`: flip by switching the OSD's canvas index between two canvases (A.8 method 2)
 //!   instead of rewriting its canvas entry (method 1, the default, as Linux does).
 //! * `keepmatrix`: leave the OSD colour matrix as found.
@@ -16,22 +18,39 @@
 //!   picture starting at line 25: the write always lands in the blanking. The same rule
 //!   releases a video picture that was replaced.
 //! * `early`: the default, accepted for the time it was not.
-//! * `premult`: while video is shown, mark OSD1 as premultiplied for the postblend
-//!   (`OSD1_BLEND_SRC_CTRL` bit 16, the vendor kernel's bit; Linux sets none). **Wrong on the
-//!   bench, kept for experiments only**: the postblend then adds OSD1's YUV to the video, and a
-//!   transparent pixel is YUV (16, 128, 128), so the video turns magenta (captured HDMI output of
-//!   `vpu=video` stage 2). Without it OSD1 is blended as straight alpha: opaque and transparent
-//!   pixels are right, translucent premultiplied ones come out darker over video.
+//! * How OSD1 is blended over video ([`crate::video::Blend`]; **experiments only**, the default
+//!   is [`Blend::DEFAULT`]): `straight` (U-Boot's settings: premultiplied translucent pixels
+//!   too dark), `postpremult` or its old name `premult` (`OSD1_BLEND_SRC_CTRL` bit 16: the
+//!   video turns magenta, measured), `divide`, `core`, `coredin`, `coreplain`. The last word
+//!   given wins.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+use crate::video::Blend;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub off: bool,
     pub test: bool,
     pub video: bool,
+    pub blend_test: bool,
     pub w0: bool,
     pub keep_matrix: bool,
     pub late: bool,
-    pub premult: bool,
+    pub blend: Blend,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            off: false,
+            test: false,
+            video: false,
+            blend_test: false,
+            w0: false,
+            keep_matrix: false,
+            late: false,
+            blend: Blend::DEFAULT,
+        }
+    }
 }
 
 /// Parses `value`; the first unknown word, if any, is returned for a warning (the rest still
@@ -44,14 +63,18 @@ pub fn parse(value: &str) -> (Options, Option<&str>) {
             "off" => o.off = true,
             "test" => o.test = true,
             "video" => o.video = true,
+            "blend" => o.blend_test = true,
             "w0" => o.w0 = true,
             "keepmatrix" => o.keep_matrix = true,
             "late" => o.late = true,
-            "premult" => o.premult = true,
+            "premult" => o.blend = Blend::Postblend,
             "early" => {}
-            _ => {
-                unknown.get_or_insert(w);
-            }
+            _ => match Blend::from_word(w) {
+                Some(b) => o.blend = b,
+                None => {
+                    unknown.get_or_insert(w);
+                }
+            },
         }
     }
     (o, unknown)

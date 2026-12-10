@@ -736,12 +736,21 @@ fn boot_option_words() {
             keep_matrix: true,
             late: false,
             video: false,
-            premult: false,
+            blend_test: false,
+            blend: crate::video::Blend::DEFAULT,
         }
     );
     assert_eq!(u, None);
     let (o, u) = options::parse("video,premult");
-    assert!(o.video && o.premult && !o.test);
+    assert!(o.video && o.blend == crate::video::Blend::Postblend && !o.test);
+    assert_eq!(u, None);
+    // Every blend mode has its word; the last one given wins.
+    for b in crate::video::Blend::ALL {
+        assert_eq!(options::parse(b.word()).0.blend, b);
+        assert_eq!(crate::video::Blend::from_u8(b.to_u8()), b);
+    }
+    let (o, u) = options::parse("blend,divide,core");
+    assert!(o.blend_test && o.blend == crate::video::Blend::Core);
     assert_eq!(u, None);
     // `early` is the default now; `late` asks for the conservative completion.
     assert!(!options::parse("").0.late && options::parse("w0,late").0.late);

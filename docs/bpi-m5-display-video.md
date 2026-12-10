@@ -213,10 +213,12 @@ matches the mode.
 | Register | Number / address | Linux / U-Boot value and meaning |
 |---|---|---|
 | VIU_OSD_BLEND_CTRL | 0x39B0 / 0xFF90_E6C0 | 0x8F10_0001: bits 15:0 input reorder (nibble n = which OSD feeds blend input n, 1 = OSD1, 2 = OSD2, 3 = OSD3, 0 none); 23:20 input enable (1 = input 0 only); routing bits 24 (Linux: blend1 input 3 bypassed to output 1), 25 (blend1 output bypassed to blend2), 26 (input 0 bypassed to output 0; vendor names for 24/25: input 3 / input 2 OSD select); 28:27 blend2 premultiplied enable (1); 31:29 hold lines (4). Vendor names for 19:16: per-input premultiplied enable **(vendor)** |
-| VIU_OSD_BLEND_CTRL1 | 0x39C0 / 0xFF90_E700 | Not written by Linux. Vendor: bit 0 OSD1 "alpha divide" (set when the OSD1 output is premultiplied), bits 5:4 = 3, bit 12 OSD2 alpha divide, bits 17:16 = 3 **(vendor)** |
+| VIU_OSD_BLEND_CTRL1 | 0x39C0 / 0xFF90_E700 | Not written by Linux. Vendor (`set_blend_reg`): `(osd1_alpha_div) \| 3 << 4 \| (osd2_alpha_div) << 12 \| 3 << 16`, with `osd1_alpha_div = 1` exactly when `postbld_osd1_premult` would be 1, i.e. when OSD1 reaches the VPP through the blend core (not bypassed); the same function then writes OSD1_BLEND_SRC_CTRL with bit 16 **0**. So the vendor never gives the postblend premultiplied OSD pixels: the blend core's premultiplied output is divided by its alpha first **(vendor)**. Measured 0 after U-Boot |
+| VIU_OSD1_MALI_UNPACK_CTRL | 0x1A2F / 0xFF90_68BC | Vendor `osd_setting_order`: bit 28 = 1 for a layer whose blend mode is premultiplied, unless the blend core is bypassed (`osd_set_blend_bypass` clears it and sets VIU_OSD_BLEND_CTRL bit 26). The vendor's input flag for the blend core **(vendor)** |
 | VIU_OSD_BLEND_DINn_SCOPE_H/V | 0x39B1 + 2n / 0x39B2 + 2n (0xFF90_E6C4 + 8n, 0xFF90_E6C8 + 8n) | where input n sits on screen: (end << 16) \| start |
 | VIU_OSD_BLEND_BLEND0_SIZE, BLEND1_SIZE | 0x39BB / 0xFF90_E6EC, 0x39BC / 0xFF90_E6F0 | blend output size; Linux and vendor: height << 16 \| width |
-| VIU_OSD_BLEND_DUMMY_DATA0 / DUMMY_ALPHA | 0x39B9 / 0x39BA | background of the OSD blender (0) |
+| VIU_OSD_BLEND_DUMMY_DATA0 / DUMMY_ALPHA | 0x39B9 / 0x39BA | background of the OSD blender (0; the vendor's single-layer default writes data 0x80_8080 with alpha 0) |
+| VIU_OSD_BLEND_RO_CURRENT_XY | 0x39BF / 0xFF90_E6FC | the blend core's position (read only); measured still (0x0004_0000) while OSD1 bypasses the core |
 | VPP_OSD1_BLD_H_SCOPE / V_SCOPE | 0x1DF5 / 0xFF90_77D4, 0x1DF6 / 0xFF90_77D8 | where the OSD blend output sits in the postblend: (start << 16) \| end |
 | VPP_OSD2_BLD_H_SCOPE / V_SCOPE | 0x1DF7 / 0xFF90_77DC, 0x1DF8 / 0xFF90_77E0 | same for the second OSD slot |
 | OSD1_BLEND_SRC_CTRL | 0x1DFD / 0xFF90_77F4 | 11:8 postblend source (1 VD1, 2 VD2, 3 OSD1, 4 OSD2); 20 path select enable; vendor: 16 postblend premultiplied, 3:0 / 4 preblend source / premultiplied |
@@ -226,6 +228,27 @@ matches the mode.
 | VPP_POSTBLEND_H_SIZE | 0x1D21 / 0xFF90_7484 | width \| height << 16 |
 | VPP_OUT_H_V_SIZE | 0x1DA5 / 0xFF90_7694 | width << 16 \| height |
 | VPP_MISC | 0x1D26 / 0xFF90_7498 | the pre-G12A blend enables (bits 6..17); on G12A neither U-Boot nor Linux writes it |
+
+**Premultiplied OSD pixels over video (the arithmetic).** The OSD's RGB reaches the postblend
+through the RGB to YUV matrix, which adds the limited-range offsets (16, 128, 128) to every
+pixel, transparent ones included. Write P = a x C for a premultiplied pixel, M the matrix, o
+its offsets, V the video's YUV. The right result is `M P + a o + (1 - a) V`. The postblend
+offers two blends of what the matrix gives it:
+
+- straight: `a (M X + o) + (1 - a) V`. With X = P (premultiplied pixels as they are) the
+  colour is weighted by alpha twice (too dark: measured). With X = C, i.e. the pixel divided
+  by its alpha before the matrix, it is exactly right: the offsets get their alpha weight.
+- premultiplied (OSD1_BLEND_SRC_CTRL bit 16): `M X + o + (1 - a) V`: the offsets are added
+  whatever the alpha, so a transparent pixel adds (16, 128, 128) to the video (the measured
+  magenta). No setting of this bit is right while the matrix sits before the postblend.
+
+So the division belongs before the matrix, which is what the vendor's "alpha divide" is
+(`VIU_OSD_BLEND_CTRL1` bit 0, at the OSD blend's output), paired by the vendor with a straight
+postblend and with OSD1 routed through the blend core and marked premultiplied there
+(`VIU_OSD1_MALI_UNPACK_CTRL` bit 28). Moving the conversion after the blend (VD1 converted
+to RGB, a post-blend matrix back to YUV) would also be exact but needs matrices with no
+mainline reference on SM1. The driver's modes are `vibe_vpu::video::Blend`; what each did on
+the board is in "The video plane on the board".
 
 Z-order: Linux gives the VD1 overlay an immutable zpos 0 and the OSD primary zpos 1 (its comment: the video
 plane is, for now, always at the back): **video under the desktop is the default arrangement**. The
@@ -351,6 +374,9 @@ CW x CH. Linux's limits: scale factor between 1/5 and 5 in each direction
    vd_end = min(vd_start + ((visible_h x ratio_y) >> 18), H - 1); vsc_start = max(start, y, 0),
    vsc_end = min(end, CH - 1, y + h - 1).
 4. Horizontal: the same with x, w, W, ratio_x giving hd_start/hd_end and hsc_start/hsc_end.
+   (RustPi keeps these windows but not Linux's phase steps and vertical phase: it steps by
+   `(n_in - 1) / (n_out - 1)` from phase 0, so the last output sample is the last source pixel;
+   Linux's steps leave the right and bottom edge lines out: "The video plane on the board".)
 5. Crop: Linux adds `crop_left` to the vertical lines and `crop_top` to the horizontal ones,
    which looks swapped; with no crop it does not matter **(apparent Linux bug; add cy to vd_* and
    cx to hd_*)**.
@@ -433,7 +459,8 @@ controls over video come out darker if the hardware treats premultiplied pixels 
 test: a 50 % premultiplied white (0x8080_8080) over black video must give mid-grey, not quarter-grey.
 **Measured** (see "The video plane on the board"): with U-Boot's blend settings OSD1 is blended as straight
 alpha (the test gave the darker grey); setting OSD1_BLEND_SRC_CTRL bit 16 adds OSD1's YUV to the video
-(magenta): leave it clear.
+(magenta): leave it clear. A.6 ("Premultiplied OSD pixels over video") shows why, and that the
+vendor's alpha divide before the matrix is the exact fix.
 
 ## A.12 Mode setting: scope assessment
 
@@ -943,7 +970,9 @@ to the source windows, not swapped) and the next vertical-sync interrupt writes 
 order with `VD1_BLEND_SRC_CTRL` last; a new picture with the same layout is two canvas entries
 (0x51 chroma, 0x50 luma, 64-bit swap); removing the pictures writes every register back as it
 was read before the first one, `VD1_BLEND_SRC_CTRL` first. While video shows, OSD1 uses its
-pixels' alpha (CTRL_STAT2 bit 14 clear) with global alpha 0x100. BT.601 pictures go through VD1's
+pixels' alpha (CTRL_STAT2 bit 14 clear) with global alpha 0x100, and the OSD blend block is set
+for premultiplied pixels as the blend mode says (default `core`: see "Blending premultiplied
+OSD1 over the video" below). BT.601 pictures go through VD1's
 matrix (vendor register map, 0x3290..0x329D) programmed from BT.601 to BT.709 limited range.
 `vpu=video` runs a 21 s self-test before the desktop (three runs, BPI-M2 Pro, HDMI 1280x720;
 logs `target/bpi-m5/runs/vplane-*.log`).
@@ -1013,6 +1042,112 @@ Not seen yet: the BT.601 stage (6) and the OSD1-off stage (7). If nothing shows
 in stages 1..6 but stage 7 shows the picture, VD1 works and OSD1's per-pixel alpha does not;
 if stage 7 is black too, VD1 does not reach the screen (next suspects: VD2_IF0_GEN_REG, which
 Linux writes with VD1's value, and VPP_MISC).
+
+### Blending premultiplied OSD1 over the video, and the scaler's ends (`vpu=blend`, same day)
+
+**The blend modes** (`vibe_vpu::video::Blend`, A.6 "Premultiplied OSD pixels over video" for
+the arithmetic). Each writes, while video shows, whole words of OSD1_BLEND_SRC_CTRL,
+VIU_OSD1_MALI_UNPACK_CTRL, VIU_OSD_BLEND_DUMMY_DATA0/ALPHA, BLEND0/1_SIZE, VIU_OSD_BLEND_CTRL1
+and VIU_OSD_BLEND_CTRL (`video::blend_words`), all saved before the first picture and put back
+when it goes:
+
+| Mode (`vpu=` word) | Registers (bench values) | On the board (log) | On screen |
+|---|---|---|---|
+| `straight` | all as found: BLEND_CTRL 0x8F10_0001 (bypass, bit 26), CTRL1 0, SRC_CTRL 0x0010_0300 | as found | **measured**: translucent too dark |
+| `postpremult` (`premult`) | SRC_CTRL bit 16: 0x0011_0300 | reads back | **measured**: magenta video |
+| `divide` | CTRL1 = 0x0003_0031 (vendor's value), bypass kept | CTRL1 **reads 0xC031** (bits 17:16 do not hold, 15:14 read set; bit 0 and 5:4 hold); RO_CURRENT_XY still (0x0006_0000) | as `straight`, patch for patch: the divide does nothing on the bypassed input |
+| `core` (**default**) | BLEND_CTRL 0x9B10_0001 (bypass off, blend2 inputs premultiplied), MALI_UNPACK 0x1010_1234 (bit 28 on the found 0x0010_1234), sizes 0x02D0_0500, dummy 0/0, CTRL1 as `divide` | all read back but CTRL1 (0xC031); **VIU_OSD_BLEND_RO_CURRENT_XY moves** (e.g. 0x04A2_0267, 0x0136_0003, 0x02E8_0087 a few ms apart): OSD1 now goes through the blend core | **matches the reference**: over the 40 patches the worst difference from stage 1 is 7 levels of 255 (red at 75 % over black), the mean 0.2 |
+| `coredin` | as `core` with BLEND_CTRL bit 16 (0x9B11_0001) instead of MALI bit 28 | reads back; core scanning | wrong: every translucent patch magenta (worst difference 172) |
+| `coreplain` | as `core` without either mark | reads back; core scanning | as `straight` (worst difference 76): unmarked pixels are taken as straight |
+
+The default is `core` because it is the vendor kernel's own configuration for a premultiplied
+layer (OSD through the blend core, MALI_UNPACK bit 28, alpha divide, straight postblend: A.6)
+and the board confirms the routing takes effect (the core's position register runs only in the
+core modes, every word reads back, every write lands on line 0..1, all 69 registers restored).
+And the picture is right: frames of `vpu=blend` captured from the HDMI output (1920x1080 JPEG,
+one per stage, the same day) were measured at the centre of every patch. Stage 4 (`core`)
+equals stage 1 (the reference) to within 7 levels of 255 at worst and 0.2 on average over the
+40 patches; `straight`, `divide` and `coreplain` are equal to each other and up to 76 levels
+too dark (white at 25 % over black reads 21 where the reference reads 69; grey over grey dips
+from 132 to 101); `coredin` is magenta. So the alpha divide acts only on a layer that goes
+through the blend core and is marked premultiplied by MALI_UNPACK bit 28, which is exactly the
+vendor's configuration. The same frames show stage 8's white frame on all four sides (the
+right and bottom lines that were missing) and stage 7's ramp at 1:1 with upright bands.
+
+Error of the default if it works as the vendor intends: the divide restores C = P / a from an
+8-bit P (`P = round(a C / 255)`), so C is off by at most 255 / (2a) before the blend, which
+the straight blend multiplies back by a / 255: at most half a level in the result, plus the
+matrix's own rounding (the same as for opaque pixels). If the divide were not applied, the
+error is that of `straight`: `C a (255 - a) / 255^2`, at most 64 levels (a white pixel at 50 %).
+
+**What a person sees during `vpu=blend`** (times from the kernel's start on the bench run
+`target/bpi-m5/runs/blend-122135.log`; 4 s per stage). The video, full screen, is black on the
+left half and grey (Y 126 = RGB 128) on the right; OSD1 shows over each half a 5 x 4 grid of
+96x96 patches, columns alpha 0, 64, 128, 191, 255 (0..100 %), rows white, black, grey (128),
+red; patch centres at x = 80, 200, 320, 440, 560 (left half) and 720, 840, 960, 1080, 1200
+(right half), y = 144, 264, 384, 504. Stage N shows N white 32x32 squares in a row from
+(16, 16): the marker that identifies a captured frame.
+
+| Kernel time | Stage (markers) | Mode | Expected |
+|---|---|---|---|
+| 1.4..3.5 s | boot picture | - | U-Boot's picture |
+| 3.5 s | 1 reference | straight, patches drawn with **straight** alpha | every patch at its "correct" value |
+| 8.1 s | 2 straight | straight, premultiplied patches | the "straight" values (darker) |
+| 12.2 s | 3 divide | divide | correct if the divide acts on the bypassed input, else as 2 |
+| 16.3 s | 4 core | core (default) | correct if right; desktop gone or shifted if the core's routing were wrong |
+| 20.5 s | 5 coredin | coredin | correct if BLEND_CTRL bit 16 marks input 0 |
+| 24.7 s | 6 coreplain | coreplain | as 2 if the core takes unmarked pixels as straight |
+| 28.8 s | 7 1:1 | core, no patches | the bars picture unscaled at (160, 90): white frame on all four sides, the ramp's steps 4.4 px wide |
+| 33.0 s | 8 640x360 | core, no patches | the bars picture in the middle quarter: white frame on all four sides (the right and bottom lines were missing before) |
+| 37.4 s | end | - | the boot picture again, then the desktop |
+
+Expected RGB per patch (alpha 0 / 64 / 128 / 191 / 255; the log prints the same table):
+
+| Patch | Over | Correct ("over") | Straight blend of premultiplied pixels (the fault) |
+|---|---|---|---|
+| white | black | 0, 64, 128, 191, 255 (grey levels) | 0, 16, 64, 143, 255 |
+| black | black | 0 everywhere | 0 everywhere |
+| grey 128 | black | 0, 32, 64, 96, 128 | 0, 8, 32, 72, 128 |
+| red | black | (0,0,0), (64,0,0), (128,0,0), (191,0,0), (255,0,0) | (0,0,0), (16,0,0), (64,0,0), (143,0,0), (255,0,0) |
+| white | grey 128 | 128, 160, 192, 223, 255 | 128, 112, 128, 175, 255 |
+| black | grey 128 | 128, 96, 64, 32, 0 | 128, 96, 64, 32, 0 (black does not tell) |
+| grey 128 | grey 128 | 128 everywhere | 128, 104, 96, 104, 128 |
+| red | grey 128 | (128,128,128), (160,96,96), (192,64,64), (223,32,32), (255,0,0) | (128,128,128), (112,96,96), (128,64,64), (175,32,32), (255,0,0) |
+
+The values go through the OSD's RGB to YUV matrix, the postblend in limited-range YUV and the
+HDMI output's conversion back (and a JPEG capture): expect a few levels of difference
+everywhere, also for the reference; compare the stages with stage 1 and with each other rather
+than with the numbers alone. The decisive patches are grey over grey (flat 128 in a correct
+blend, a dip to 96 in the fault) and white over black at 50 % (128 against 64).
+
+**The scaler's ends** (the white one-pixel lines missing on the right and bottom): Linux's
+setup steps by `n_in / n_out` from phase 0 horizontally and from its vertical phase (0x60 =
+0.375 line at 1.5:1). At 960 -> 640 the first output column samples source column 0 (the white
+line) but the last samples 958.5, between the black inner line and the white one; vertically
+the last line samples 538.875, almost all black inner line. Upscaled (960 -> 1280) the last
+sample falls past the picture (959.25). So it was the end handling, not the filter: the left
+and top lines sit exactly on a sample, the right and bottom ones never do. The driver now steps
+by `(n_in - 1) / (n_out - 1)` (24 fractional bits, rounded down) with initial phase 0 on both
+axes (`video::edge_step`): the last output sample is the last source pixel and line to within
+2^-24, at a scale error below one pixel over the whole width. Measured written values:
+VPP_HSC_START_PHASE_STEP 0x0180_3347 and VPP_VSC_START_PHASE_STEP 0x0180_5B46 at 960x540 ->
+640x360 (Linux: 0x0180_0000 both), 0x00BF_F330 / 0x00BF_E936 at 960x540 -> 1280x720,
+VPP_VSC_INI_PHASE 0. Stage 8 of `vpu=blend` (and stages 1 and 3 of `vpu=video`) show it.
+
+**The ramp's slanted bands**: the test picture is not the cause (its luma depends on the column
+only and its chroma is neutral in the ramp's rows; host test
+`the_ramp_does_not_depend_on_the_row`), and the scaler is very unlikely to be: a horizontal
+offset that varies by line would shear the colour bars' vertical edges in the same frames, and
+they were straight. The likely cause is the output path's quantisation of the scaled ramp: an
+upscaled 1-level step becomes intermediate 10-bit values that the 8-bit HDMI output (and the
+JPEG capture) rounds or dithers in a pattern that runs diagonally across a band edge. Stage 7
+of `vpu=blend` shows the ramp at 1:1 (no scaling at all): if the bands still slant there, it is
+the output, not the scaler; if they are straight there and slant only when scaled, it is
+the interpolation and rounding of intermediate values (still not a shear of the picture).
+
+`vpu=video` with the new default (run `blend-122305.log`): all seven stages written on lines
+0..1, 122 pictures in 2 s at one per vertical sync, all 69 registers restored, the interrupt
+off afterwards.
 
 ## The decoder on the board (`kernel/src/drivers/meson_vdec/`, `libs/vdec`, same day)
 
@@ -1269,8 +1404,18 @@ Mesa:
   fires for the ENCP/HDMI output on this board (Linux relies on it); whether reading
   VENC_INTFLAG is the acknowledge; meaning of the CURRENT_XY registers.
 - Canvas LUT read-back (DMC_CAV_LUT_ADDR bit 8) semantics.
-- Premultiplied-alpha behaviour of OSD over VD1 on SM1 (mainline sets no per-OSD bit; vendor bits
-  in MALI_UNPACK_CTRL bit 28, OSDx_BLEND_SRC_CTRL bit 16, VIU_OSD_BLEND_CTRL1).
+- Premultiplied-alpha behaviour of OSD over VD1 on SM1 as seen on screen: the straight result and
+  the magenta of OSD1_BLEND_SRC_CTRL bit 16 are measured; which of the other modes
+  (`vibe_vpu::video::Blend`: alpha divide alone, the blend core with MALI_UNPACK_CTRL bit 28 or
+  VIU_OSD_BLEND_CTRL bit 16, the core unmarked) gives the reference picture of `vpu=blend` is for
+  captured frames to decide. The default (`core`) is the vendor kernel's production path, chosen
+  from its source, not from a picture.
+- Whether the alpha divide acts on an input that bypasses the blend core; the meaning of
+  VIU_OSD_BLEND_CTRL1 bits 5:4 and 17:16 (the vendor always writes 3); whether
+  VIU_OSD_BLEND_CTRL bits 19:16 are per-input premultiplied flags.
+- The ramp's slanted bands (see "The video plane on the board"): attributed to the output
+  path's quantisation, not to the scaler, from the bars' straight edges; the `vpu=blend` 1:1
+  stage is the check.
 - U-Boot vs Linux disagreements: VIU_OSD_BLEND_BLEND0/1_SIZE field order; VPP_WRAP_OSD1_MATRIX_
   COEF22 bit position; OSD FIFO burst/hold settings; global alpha 0xFF vs 0x100.
 - OSD2 routing through the OSD blender on SM1 (vendor-only knowledge, not reproduced in mainline);
@@ -1282,9 +1427,10 @@ Mesa:
 - Colorimetry of VD1 for BT.601 or full-range content; use of VPP_MATRIX_* on SM1. The VD1 matrix
   block at 0x3290..0x329D (vendor map) exists and holds its writes; what it does to the picture is
   not yet seen.
-- Everything visible about VD1 on the board (see "The video plane on the board"): position,
-  scaling, crop, colours, and whether OSD1 bit 16 in OSD1_BLEND_SRC_CTRL is the right
-  premultiplied setting.
+- Everything visible about VD1 on the board beyond the captured frames (see "The video plane on
+  the board"): the BT.601 and OSD1-off stages of `vpu=video`.
+- VIU_OSD_BLEND_CTRL1 written 0x0003_0031 (the vendor's value) reads 0x0000_C031 on SM1: bits
+  17:16 are not held and bits 15:14 read set; their meaning is unknown.
 - The minimum workable VIFIFO size (Linux uses 16 MiB); whether the workspace must sit above
   16 MiB; whether the firmware needs zeroed workspace.
 - H.264 profile/level limits of `g12a_h264.bin`; 10-bit; interlaced handling; that pictures are

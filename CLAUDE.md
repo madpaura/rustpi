@@ -246,7 +246,11 @@ only on context switch between user threads.
   limited range; changes made in the same interrupt, a new picture at the same geometry is two canvas
   entries; the registers it touches read once before and written back as found when it is removed;
   canvas entries 0x50/0x51, never 0x80..=0xFF, the decoder's; nothing read-modified-written in the
-  interrupt, where OSD1's enable bit reads 0); `vpu=off|test|video|w0|keepmatrix|late|premult`; it alone
+  interrupt, where OSD1's enable bit reads 0; while it shows, OSD1's premultiplied pixels go through
+  the OSD blend core marked premultiplied and its alpha divide, then a straight postblend:
+  `vibe_vpu::video::Blend`, the vendor kernel's path); `vpu=off|test|video|blend|w0|keepmatrix|late`
+  (`video`, `blend`: bench self-tests before the desktop; experiment-only blend modes `straight`,
+  `postpremult`/`premult`, `divide`, `core` (the default), `coredin`, `coreplain`); it alone
   sets `display::FLAG_VSYNC` with the measured rate, and the compositor then starts frames just before
   the sync instead of right after a completion: `vibe_wm::pacing`), else a firmware
   `simple-framebuffer` node, else QEMU `ramfb` (through `fw_cfg`), else headless;

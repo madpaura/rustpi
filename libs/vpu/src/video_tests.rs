@@ -133,10 +133,15 @@ fn the_fact_sheets_worked_example() {
         Rect::new(0, 0, 1920, 1080),
         Rect::new(0, 0, 1280, 720),
     );
-    let pl = plan(&p, SCREEN, false).unwrap();
+    let pl = plan(&p, SCREEN, Blend::DEFAULT).unwrap();
     let s = pl.scaler;
     assert_eq!((s.ratio_x, s.ratio_y), (0x6_0000, 0x6_0000));
-    assert_eq!((s.phase, s.repeat), (0x60, 0x24));
+    // The steps end on the last pixel and line (Linux: 0x0180_0000 and phase 0x60).
+    assert_eq!((s.phase, s.repeat), (0, 0x24));
+    assert_eq!(
+        (s.step_x, s.step_y),
+        (edge_step(1920, 1280), edge_step(1080, 720))
+    );
     let w = setup(&pl, None, &bench_saved());
     for (r, want) in [
         (VD1_IF0_LUMA_X0, 0x077F_0000),
@@ -150,10 +155,10 @@ fn the_fact_sheets_worked_example() {
         (VPP_POSTBLEND_VD1_V_START_END, 0x0000_02CF),
         (VPP_HSC_REGION34_STARTP, 0x0000_04FF),
         (VPP_HSC_REGION4_ENDP, 0x4FF),
-        (VPP_HSC_START_PHASE_STEP, 0x0180_0000),
-        (VPP_VSC_START_PHASE_STEP, 0x0180_0000),
+        (VPP_HSC_START_PHASE_STEP, 0x0180_199E),
+        (VPP_VSC_START_PHASE_STEP, 0x0180_2D93),
         (VPP_VSC_REGION34_STARTP, 0x02CF_02CF),
-        (VPP_VSC_INI_PHASE, 0x6000),
+        (VPP_VSC_INI_PHASE, 0),
         (VPP_VSC_PHASE_CTRL, 0x2424),
         (VPP_LINE_IN_LENGTH, 0x780),
         (VPP_PREBLEND_H_SIZE, 0x780),
@@ -177,10 +182,10 @@ fn the_fact_sheets_worked_example() {
         Rect::new(0, 0, 1280, 720),
         Rect::new(0, 0, 1280, 720),
     );
-    let s = plan(&p, SCREEN, false).unwrap().scaler;
+    let s = plan(&p, SCREEN, Blend::DEFAULT).unwrap().scaler;
     assert_eq!(
-        (s.ratio_x << 6, s.ratio_y << 6, s.phase),
-        (0x0100_0000, 0x0100_0000, 0)
+        (s.ratio_x << 6, s.ratio_y << 6, s.step_x, s.step_y, s.phase),
+        (0x0100_0000, 0x0100_0000, 0x0100_0000, 0x0100_0000, 0)
     );
     assert_eq!(
         (s.hd_start, s.hd_end, s.vd_start, s.vd_end),
@@ -211,7 +216,7 @@ fn windowed_cropped_and_uneven_scales() {
         Rect::new(0, 0, 960, 540),
         Rect::new(320, 180, 640, 360),
     );
-    let s = plan(&p, SCREEN, false).unwrap().scaler;
+    let s = plan(&p, SCREEN, Blend::DEFAULT).unwrap().scaler;
     assert_eq!((s.ratio_x, s.ratio_y), (0x6_0000, 0x6_0000));
     assert_eq!(
         (s.hsc_start, s.hsc_end, s.vsc_start, s.vsc_end),
@@ -228,7 +233,7 @@ fn windowed_cropped_and_uneven_scales() {
         Rect::new(480, 270, 480, 270),
         Rect::new(0, 0, 1280, 720),
     );
-    let s = plan(&p, SCREEN, false).unwrap().scaler;
+    let s = plan(&p, SCREEN, Blend::DEFAULT).unwrap().scaler;
     assert_eq!((s.ratio_x, s.ratio_y), (0x1_8000, 0x1_8000));
     assert_eq!(
         (s.hd_start, s.hd_end, s.vd_start, s.vd_end),
@@ -246,7 +251,7 @@ fn windowed_cropped_and_uneven_scales() {
         (640, 360, Rect::new(1279 - 400, 719 - 300, 400, 300)),
     ] {
         let p = nv12(w, h, Rect::new(0, 0, w, h), dst);
-        let s = plan(&p, SCREEN, false).unwrap().scaler;
+        let s = plan(&p, SCREEN, Blend::DEFAULT).unwrap().scaler;
         assert!(s.hd_end < w && s.vd_end < h, "{:?}", s);
         assert!(
             s.hd_end - s.hd_start + 1 >= w - 2 && s.vd_end - s.vd_start + 1 >= h - 2,
@@ -282,11 +287,11 @@ fn windowed_cropped_and_uneven_scales() {
 fn bad_pictures_are_refused() {
     let full = Rect::new(0, 0, 640, 360);
     let ok = nv12(640, 360, full, Rect::new(0, 0, 1280, 720));
-    assert!(plan(&ok, SCREEN, false).is_ok());
+    assert!(plan(&ok, SCREEN, Blend::DEFAULT).is_ok());
     let with = |f: &dyn Fn(&mut Picture)| {
         let mut p = ok;
         f(&mut p);
-        plan(&p, SCREEN, false).unwrap_err()
+        plan(&p, SCREEN, Blend::DEFAULT).unwrap_err()
     };
     assert_eq!(with(&|p| p.width = 641), VideoError::Size);
     assert_eq!(with(&|p| p.luma_pitch = 600), VideoError::Size);
@@ -337,7 +342,7 @@ fn canvas_entries_are_nv12_with_the_64_bit_swap() {
         Rect::new(0, 0, 960, 540),
         Rect::new(0, 0, 1280, 720),
     );
-    let pl = plan(&p, SCREEN, false).unwrap();
+    let pl = plan(&p, SCREEN, Blend::DEFAULT).unwrap();
     let y = canvas::decode(pl.luma.0, pl.luma.1);
     let c = canvas::decode(pl.chroma.0, pl.chroma.1);
     assert_eq!(
@@ -364,7 +369,8 @@ fn canvas_entries_are_nv12_with_the_64_bit_swap() {
             ..
         }
     ));
-    assert!(LUMA_CANVAS < DECODER_CANVAS_FIRST && CHROMA_CANVAS < DECODER_CANVAS_FIRST);
+    const _: () =
+        assert!(LUMA_CANVAS < DECODER_CANVAS_FIRST && CHROMA_CANVAS < DECODER_CANVAS_FIRST);
     // Not the OSD's canvases (U-Boot's 0x4E, the flip's 0x40..0x43).
     for i in [LUMA_CANVAS, CHROMA_CANVAS] {
         assert!(!(0x40..=0x4F).contains(&i));
@@ -393,7 +399,7 @@ fn setup_order_and_coverage() {
         Rect::new(0, 0, 960, 540),
         Rect::new(320, 180, 640, 360),
     );
-    let a = plan(&p, SCREEN, false).unwrap();
+    let a = plan(&p, SCREEN, Blend::DEFAULT).unwrap();
     let w = setup(&a, None, &saved);
     let s = w.as_slice();
     // Canvases first, VD1_BLEND_SRC_CTRL last; the OSD switches to its pixels' alpha.
@@ -424,7 +430,7 @@ fn setup_order_and_coverage() {
             ..p
         },
         SCREEN,
-        false,
+        Blend::DEFAULT,
     )
     .unwrap();
     let w601 = setup(&b, None, &saved);
@@ -440,7 +446,7 @@ fn setup_order_and_coverage() {
             ..p
         },
         SCREEN,
-        false,
+        Blend::DEFAULT,
     )
     .unwrap();
     assert_eq!(update(Some(&a), &a2, &saved).as_slice(), canvases(&a2));
@@ -450,7 +456,7 @@ fn setup_order_and_coverage() {
             ..p
         },
         SCREEN,
-        false,
+        Blend::DEFAULT,
     )
     .unwrap();
     let w3 = update(Some(&a), &a3, &saved);
@@ -461,7 +467,7 @@ fn setup_order_and_coverage() {
         Write::Set(VD1_BLEND_SRC_CTRL, BLEND_SRC_VD1)
     );
     // Only the premultiplied flag changed: the set again, with that one OSD bit.
-    let a4 = plan(&p, SCREEN, true).unwrap();
+    let a4 = plan(&p, SCREEN, Blend::Postblend).unwrap();
     let w4 = update(Some(&a), &a4, &saved);
     assert!(
         w4.as_slice()
@@ -560,8 +566,13 @@ fn a_whole_sequence_ends_with_every_register_as_found() {
         plane.release(|p| freed.push(p));
         (w.map(|w| w.len()), plane.last_change())
     }
-    let target = |id, luma, dst, colour, premult| {
-        Target::Show(id, plan(&pic(luma, dst, colour), SCREEN, premult).unwrap())
+    let target = |id, luma, dst, colour, postblend: bool| {
+        let b = if postblend {
+            Blend::Postblend
+        } else {
+            Blend::DEFAULT
+        };
+        Target::Show(id, plan(&pic(luma, dst, colour), SCREEN, b).unwrap())
     };
     // On, in a window: the whole set; the OSD now uses its pixels' alpha.
     let (n, c) = step(
@@ -676,7 +687,7 @@ fn retired_pictures_never_overflow() {
                 )
             },
             SCREEN,
-            false,
+            Blend::DEFAULT,
         )
         .unwrap()
     };
@@ -877,17 +888,17 @@ fn bench_stages_fit_the_bench_screen() {
             colour: bench::PICTURES[s.picture].colour,
             ..nv12(bench::W, bench::H, s.crop, s.dst)
         };
-        let pl = plan(&p, SCREEN, s.premult).unwrap();
+        let pl = plan(&p, SCREEN, s.blend).unwrap();
         if s.osd != Osd::Off {
             // The band lies inside the destination, over the picture's black rows.
             let (t, r) = bench::band(s.dst);
             for b in [t, r] {
                 assert!(s.dst.contains(&b), "{}: band {:?}", s.name, b);
                 for y in [b.y, b.bottom() - 1] {
-                    let src = (y - pl.scaler.vsc_start) as u64 * pl.scaler.ratio_y as u64 >> 18;
+                    let src = ((y - pl.scaler.vsc_start) as u64 * pl.scaler.step_y as u64) >> 24;
                     let src = src as u32 + pl.scaler.vd_start;
                     assert!(
-                        src >= bench::RAMP_END && src < bench::H - 2,
+                        (bench::RAMP_END..bench::H - 2).contains(&src),
                         "{}: row {} -> {}",
                         s.name,
                         y,
@@ -904,5 +915,236 @@ fn bench_stages_fit_the_bench_screen() {
             .iter()
             .any(|s| bench::PICTURES[s.picture].colour == Colour::Bt601)
     );
-    assert!(!stages[0].premult && stages[1].premult);
+    assert!(stages[0].blend == Blend::DEFAULT && stages[1].blend == Blend::Postblend);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scaler's ends, the ramp, the blend modes and the blend test.
+
+#[test]
+fn steps_end_on_the_last_pixel() {
+    // The cases seen on the bench (window, full screen, crop) and odd ones.
+    for (n_in, n_out) in [
+        (960, 640),
+        (540, 360),
+        (960, 1280),
+        (540, 720),
+        (480, 1280),
+        (270, 720),
+        (1920, 1280),
+        (1080, 720),
+        (720, 1277),
+        (1920, 384),
+        (100, 100),
+    ] {
+        let s = edge_step(n_in, n_out) as u64;
+        let last = s * (n_out as u64 - 1);
+        let want = ((n_in - 1) as u64) << 24;
+        // Never past the last sample, short of it by less than one 2^-24 step per output.
+        assert!(last <= want, "{} -> {}", n_in, n_out);
+        assert!(want - last < n_out as u64, "{} -> {}", n_in, n_out);
+    }
+    assert_eq!(edge_step(1280, 1280), 1 << 24);
+    // Linux's step from phase 0 stops short at 960 -> 640: the last column samples 958.5.
+    let linux_last = (0x6_0000u64 << 6) * 639;
+    assert_eq!(linux_last, 958 << 24 | 1 << 23);
+    // The plans use the windows' counts.
+    let p = nv12(
+        960,
+        540,
+        Rect::new(0, 0, 960, 540),
+        Rect::new(320, 180, 640, 360),
+    );
+    let s = plan(&p, SCREEN, Blend::DEFAULT).unwrap().scaler;
+    assert_eq!(
+        (s.step_x, s.step_y, s.phase),
+        (edge_step(960, 640), edge_step(540, 360), 0)
+    );
+    let w = setup(
+        &plan(&p, SCREEN, Blend::DEFAULT).unwrap(),
+        None,
+        &bench_saved(),
+    );
+    assert_eq!(value(&w, VPP_HSC_START_PHASE_STEP), edge_step(960, 640));
+    assert_eq!(value(&w, VPP_VSC_INI_PHASE), 0);
+}
+
+#[test]
+fn the_ramp_does_not_depend_on_the_row() {
+    // The bands of the ramp looked slanted on screen: the picture itself is not.
+    for v in bench::PICTURES {
+        for x in 0..bench::W {
+            let first = bench::luma(v, x, bench::BARS_END);
+            for y in bench::BARS_END..bench::RAMP_END {
+                if x > 1 && x < bench::W - 2 {
+                    assert_eq!(bench::luma(v, x, y), first, "{:?} {} {}", v, x, y);
+                }
+            }
+        }
+        for cx in 0..bench::W / 2 {
+            for cy in bench::BARS_END / 2..bench::RAMP_END / 2 {
+                assert_eq!(bench::chroma(v, cx, cy), (128, 128));
+            }
+        }
+    }
+}
+
+#[test]
+fn blend_words_per_mode() {
+    let saved = bench_saved();
+    let get = |m: Blend, r: Reg| {
+        blend_words(&saved, m, SCREEN)
+            .iter()
+            .find(|(x, _)| *x == r)
+            .unwrap()
+            .1
+    };
+    // Straight: everything as found.
+    for (r, v) in blend_words(&saved, Blend::Straight, SCREEN) {
+        assert_eq!(v, saved.get(r), "{}", r.name);
+    }
+    assert_eq!(get(Blend::Postblend, OSD1_BLEND_SRC_CTRL), 0x0011_0300);
+    assert_eq!(get(Blend::Divide, VIU_OSD_BLEND_CTRL1), 0x0003_0031);
+    assert_eq!(get(Blend::Divide, VIU_OSD_BLEND_CTRL), 0x8F10_0001);
+    // The vendor's path: no bypass, blend2 premultiplied, sizes h << 16 | w, OSD1 marked.
+    assert_eq!(get(Blend::Core, VIU_OSD_BLEND_CTRL), 0x9B10_0001);
+    assert_eq!(get(Blend::Core, VIU_OSD1_MALI_UNPACK_CTRL), 1 << 28);
+    assert_eq!(get(Blend::Core, VIU_OSD_BLEND_BLEND0_SIZE), 0x02D0_0500);
+    assert_eq!(get(Blend::Core, VIU_OSD_BLEND_BLEND1_SIZE), 0x02D0_0500);
+    assert_eq!(get(Blend::Core, VIU_OSD_BLEND_CTRL1), 0x0003_0031);
+    assert_eq!(get(Blend::Core, OSD1_BLEND_SRC_CTRL), 0x0010_0300);
+    assert_eq!(get(Blend::CoreDin, VIU_OSD_BLEND_CTRL), 0x9B11_0001);
+    assert_eq!(get(Blend::CoreDin, VIU_OSD1_MALI_UNPACK_CTRL), 0);
+    assert_eq!(get(Blend::CorePlain, VIU_OSD_BLEND_CTRL), 0x9B10_0001);
+    assert_eq!(get(Blend::CorePlain, VIU_OSD1_MALI_UNPACK_CTRL), 0);
+    // Every blend register is saved and restored; the control word goes last when set.
+    for r in BLEND_REGS {
+        assert!(SAVED.contains(&r), "{}", r.name);
+    }
+    assert_eq!(BLEND_REGS[7], VIU_OSD_BLEND_CTRL);
+    // A change of mode alone writes the blend words, and nothing of OSD1's own.
+    let p = nv12(
+        960,
+        540,
+        Rect::new(0, 0, 960, 540),
+        Rect::new(0, 0, 1280, 720),
+    );
+    let a = plan(&p, SCREEN, Blend::Straight).unwrap();
+    let b = plan(&p, SCREEN, Blend::Core).unwrap();
+    let w = update(Some(&a), &b, &saved);
+    for r in BLEND_REGS {
+        assert!(regs_of(&w).contains(&r), "{}", r.name);
+    }
+    assert!(!regs_of(&w).contains(&VIU_OSD1_CTRL_STAT));
+    assert!(w.len() <= MAX_WRITES);
+    // Back to found: restore puts the bypass back right after the video's source.
+    let r = restore(&saved, true);
+    assert_eq!(r.as_slice()[1], Write::Set(VIU_OSD_BLEND_CTRL, 0x8F10_0001));
+    assert!(r.len() <= MAX_WRITES);
+}
+
+#[test]
+fn every_mode_ends_with_every_register_as_found() {
+    let saved = bench_saved();
+    for m in Blend::ALL {
+        let mut sim = Sim::new(&saved);
+        let mut plane: Plane<u32> = Plane::new();
+        let p = nv12(
+            960,
+            540,
+            Rect::new(0, 0, 960, 540),
+            Rect::new(0, 0, 1280, 720),
+        );
+        plane.queue(Target::Show(1, plan(&p, SCREEN, m).unwrap()), || saved);
+        sim.apply(&plane.vsync_writes().unwrap());
+        for (r, v) in blend_words(&saved, m, SCREEN) {
+            assert_eq!(sim.get(r), v, "{:?} {}", m, r.name);
+        }
+        plane.queue(Target::Off, || saved);
+        sim.apply(&plane.vsync_writes().unwrap());
+        assert_eq!(
+            check_restored(&saved, true, |r| sim.get(r)),
+            None,
+            "{:?}",
+            m
+        );
+    }
+}
+
+#[test]
+fn blend_test_patches_and_values() {
+    use bench::blend::*;
+    let (sw, sh) = SCREEN;
+    assert!(fits(sw, sh));
+    let all: Vec<Patch> = patches(sw).collect();
+    assert_eq!(all.len(), 40);
+    let screen = Rect::new(0, 0, sw, sh);
+    for (i, p) in all.iter().enumerate() {
+        assert!(screen.contains(&p.rect));
+        assert!(p.rect.w >= 96 && p.rect.h >= 96);
+        // Inside its half of the video, clear of the boundary's blur and of the markers.
+        let (x0, x1) = (p.video as u32 * sw / 2, (p.video as u32 + 1) * sw / 2);
+        assert!(p.rect.x >= x0 + 16 && p.rect.right() + 16 <= x1, "{:?}", p);
+        assert!(p.rect.y >= 16 + MARKER + 16);
+        for q in &all[i + 1..] {
+            let (a, b) = (p.rect, q.rect);
+            let overlap =
+                a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+            assert!(!overlap, "{:?} {:?}", p, q);
+        }
+    }
+    for n in 1..=8 {
+        for m in markers(n) {
+            assert!(m.bottom() < TOP && m.right() < sw / 2);
+        }
+    }
+    // The pictures' halves are what the expectations assume.
+    let v = bench::PICTURES[bench::HALVES];
+    assert_eq!(bench::luma(v, 10, 10), 16);
+    assert_eq!(bench::luma(v, bench::W - 10, 10), VIDEO_GREY_Y);
+    assert_eq!(bench::chroma(v, 10, 10), (128, 128));
+    let rgb = |y: u8| ((y as f64 - 16.0) * 255.0 / 219.0 + 0.5).floor() as u8;
+    assert_eq!(rgb(VIDEO_GREY_Y), VIDEO_RGB[1]);
+    assert_eq!(rgb(16), VIDEO_RGB[0]);
+    // 50 % white over black: 128 when correct, 64 when straight (the fault).
+    assert_eq!(correct((255, 255, 255), 128, 0), (128, 128, 128));
+    assert_eq!(straight((255, 255, 255), 128, 0), (64, 64, 64));
+    assert_eq!(pixel((255, 255, 255), 128, true), 0x8080_8080);
+    assert_eq!(pixel((255, 0, 0), 64, true), 0x4040_0000);
+    assert_eq!(pixel((255, 0, 0), 64, false), 0x40FF_0000);
+    // Alpha 0 and 255 agree; black patches agree; the reference (a straight pixel under a
+    // straight blend) is the correct value within a level.
+    for (_, c) in COLOURS {
+        for &a in &ALPHAS {
+            for v in VIDEO_RGB {
+                let ok = correct(c, a, v);
+                if a == 0 || a == 255 || c == (0, 0, 0) {
+                    assert_eq!(ok, straight(c, a, v));
+                }
+                let reference =
+                    |x: u8| ((x as u32 * a as u32 + v as u32 * (255 - a as u32) + 127) / 255) as u8;
+                for (got, want) in [(ok.0, reference(c.0)), (ok.2, reference(c.2))] {
+                    assert!(got.abs_diff(want) <= 1);
+                }
+            }
+        }
+    }
+    // The stages: a reference, every mode the hardware might do, then two geometry stages.
+    let st = stages(sw, sh);
+    assert!(st[0].straight_pixels && st[0].mode == Blend::Straight);
+    for m in [Blend::Divide, Blend::Core, Blend::CoreDin, Blend::CorePlain] {
+        assert!(st.iter().any(|s| s.mode == m && s.geometry.is_none()));
+    }
+    let total = st.len() as u32 * STAGE_MS;
+    assert!(total <= 40_000, "the watchdog's minute");
+    for s in &st {
+        if let Some((pic, crop, dst)) = s.geometry {
+            let p = Picture {
+                colour: bench::PICTURES[pic].colour,
+                ..nv12(bench::W, bench::H, crop, dst)
+            };
+            assert!(plan(&p, SCREEN, s.mode).is_ok());
+        }
+    }
+    assert_eq!(st[6].geometry.unwrap().2, Rect::new(160, 90, 960, 540));
 }

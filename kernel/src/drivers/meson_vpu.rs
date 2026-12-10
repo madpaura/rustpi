@@ -55,14 +55,16 @@
 //!   DATAH read back), or with `vpu=w0` `VIU_OSD1_BLK0_CFG_W0` with only bits 23:16 changed.
 //! * While video is shown (`set_video`, in the interrupt): the registers of
 //!   `vibe_vpu::video::SAVED` (VD1's interface, the VPP's video scaler and VD1 postblend
-//!   window, `VD1_BLEND_SRC_CTRL`; OSD1's global alpha, alpha-replace bit and postblend
-//!   premultiplied bit), VD1's matrix for BT.601 pictures, and canvas entries 0x50 (luma) and
-//!   0x51 (chroma); all of them read once before the first picture and written back as found
-//!   when the pictures are removed. Canvas indices 0x80..=0xFF (the video decoder's) are never
-//!   written.
+//!   window, `VD1_BLEND_SRC_CTRL`; OSD1's global alpha and alpha-replace bit; the OSD blend
+//!   block's control words, sizes and dummy background, `VIU_OSD1_MALI_UNPACK_CTRL` bit 28 and
+//!   the postblend's OSD1 word, as the blend mode `vibe_vpu::video::Blend` says), VD1's matrix
+//!   for BT.601 pictures, and canvas entries 0x50 (luma) and 0x51 (chroma); all of them read
+//!   once before the first picture and written back as found when the pictures are removed
+//!   (whole words, from values read in thread context: nothing is read-modified-written in
+//!   the interrupt). Canvas indices 0x80..=0xFF (the video decoder's) are never written.
 //!
-//! Nothing else: not the encoder's timing, the HDMI transmitter or PHY, the PLLs, the blend
-//! block, the OSD's window or format words, power domains or resets. Reads stay in the VPU,
+//! Nothing else: not the encoder's timing, the HDMI transmitter or PHY, the PLLs, the OSD's
+//! window or format words, power domains or resets. Reads stay in the VPU,
 //! HHI and canvas registers of the snapshot and of the video plane plus `VENC_INTFLAG` and
 //! `ENCP_INFO_READ` in the interrupt; never the video decoder's or the GPU's (powered off: a
 //! read may hang).
@@ -77,6 +79,9 @@
 //! before the desktop ([`vibe_vpu::bench`]), with a summary line. `vpu=video`: the video
 //! plane's stages before the desktop ([`vibe_vpu::video::bench`]): what should be seen, every
 //! register written with its read-back, the vertical-sync statistics, the restore check.
+//! `vpu=blend`: the blend modes one after the other over a video with flat patches of known
+//! colour ([`vibe_vpu::video::bench::blend`]): the RGB each patch must show, then per stage
+//! the registers and the blend core's position read back.
 
 mod video;
 
@@ -86,7 +91,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use core::time::Duration;
 
 use vibe_fdt::{Fdt, Node};
@@ -318,8 +323,9 @@ pub struct Vpu {
     observer: ObserverSlot,
     /// The real hardware: copy U-Boot's picture at start, arm watchdog timers.
     hw: bool,
-    /// OSD1 marked premultiplied while video shows (`vpu=premult`; the video test sets it).
-    video_premult: AtomicBool,
+    /// How OSD1 is blended over video (`vibe_vpu::video::Blend` as a number: the options'
+    /// mode, changed by the bench tests).
+    video_blend: AtomicU8,
 }
 
 /// Registers the VPU as the display if the hand-over checks out. Silent without a VPU node.
@@ -336,8 +342,8 @@ pub fn probe() {
     let (opts, unknown) = options::parse(bootargs::value("vpu").unwrap_or(""));
     if let Some(u) = unknown {
         warn!(
-            "vpu: unknown word \"{}\" in vpu= ignored (off, test, video, w0, keepmatrix, late, \
-             premult)",
+            "vpu: unknown word \"{}\" in vpu= ignored (off, test, video, blend, w0, keepmatrix, \
+             late, and the blend modes straight, postpremult, divide, core, coredin, coreplain)",
             u
         );
     }
@@ -397,6 +403,9 @@ pub fn probe() {
     }
     if opts.video {
         v.video_test();
+    }
+    if opts.blend_test {
+        v.blend_test();
     }
     display::register(v);
 }
@@ -594,7 +603,7 @@ impl Vpu {
             presented: AtomicU64::new(0),
             observer: ObserverSlot::new(),
             hw,
-            video_premult: AtomicBool::new(opts.premult),
+            video_blend: AtomicU8::new(opts.blend.to_u8()),
         })
     }
 
@@ -1598,7 +1607,7 @@ mod tests {
                 dst: flip::Rect::new(0, 0, 64, 16),
                 colour: video::Colour::Bt709,
             };
-            let p1 = video::plan(&pic(0x1000_0000), screen, false).unwrap();
+            let p1 = video::plan(&pic(0x1000_0000), screen, video::Blend::DEFAULT).unwrap();
             let mut list = Vec::new();
             video::emit_setup(&p1, None, &saved, &mut |x| list.push(x));
             let mut want = expected_ops(&list);
@@ -1626,7 +1635,7 @@ mod tests {
             assert_eq!(v.set_video(vec![nv12_picture(0x2000_0000, full)]), Ok(1));
             assert_eq!(take_ops(&rec), [Op::W(0xFF90_6DB8, 2)]);
             v.on_vsync(17_000_000);
-            let p2 = video::plan(&pic(0x2000_0000), screen, false).unwrap();
+            let p2 = video::plan(&pic(0x2000_0000), screen, video::Blend::DEFAULT).unwrap();
             let mut want = expected_ops(&video::canvases(&p2));
             want.push(Op::W(0xFF90_6DB8, 0));
             assert_eq!(take_ops(&rec), want);

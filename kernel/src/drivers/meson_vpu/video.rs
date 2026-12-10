@@ -21,9 +21,15 @@
 //! picture: the topmost is shown and 1 returned.
 //!
 //! While video shows, OSD1 blends with its pixels' alpha (`VIU_OSD1_CTRL_STAT2` bit 14
-//! cleared), its global alpha is 0x100 (opaque) and, with `vpu=premult`, it is marked
-//! premultiplied for the postblend (`OSD1_BLEND_SRC_CTRL` bit 16). The compositor's pixels are
-//! premultiplied ARGB with alpha 0xFF where opaque and 0 over the video.
+//! cleared), its global alpha is 0x100 (opaque) and the OSD blend block and postblend are set
+//! for premultiplied pixels as `vibe_vpu::video::Blend` says (default `Blend::DEFAULT`, the
+//! vendor kernel's path: OSD1 through the blend core marked premultiplied, the core's alpha
+//! divide, a straight postblend; other modes are `vpu=` experiment words). The compositor's
+//! pixels are premultiplied ARGB with alpha 0xFF where opaque and 0 over the video.
+//!
+//! `vpu=video` and `vpu=blend` are bench self-tests run before the desktop starts (see
+//! `vibe_vpu::video::bench` and `bench::blend`): every stage logged with what a person (or a
+//! captured HDMI frame) should show, every register written with its read-back.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -37,7 +43,9 @@ use core::time::Duration;
 use vibe_vpu::canvas;
 use vibe_vpu::flip::{self, Stats};
 use vibe_vpu::regs::{self, Bases, Reg};
-use vibe_vpu::video::{self, Change, Colour, Plane, Saved, Target, Write, Writes, bench};
+use vibe_vpu::video::{
+    self, Blend, Change, Colour, Plane, Saved, Target, Write, Writes, bench, bench::blend,
+};
 
 use super::super::display::{
     ContiguousMemory, DisplayDevice, DisplayError, MemoryKind, PictureMemory, Rect, VideoPicture,
@@ -163,7 +171,7 @@ fn access(io: &mut dyn Io, b: &Bases, x: Write) -> Write {
 pub(super) fn picture_plan(
     p: &VideoPicture,
     screen: (u32, u32),
-    premult: bool,
+    blend: Blend,
 ) -> Result<video::Plan, DisplayError> {
     if p.format != vibe_abi::display::VIDEO_NV12 {
         return Err(DisplayError::InvalidArgument);
@@ -188,7 +196,7 @@ pub(super) fn picture_plan(
             Colour::Bt601
         },
     };
-    video::plan(&pic, screen, premult).map_err(|_| DisplayError::InvalidArgument)
+    video::plan(&pic, screen, blend).map_err(|_| DisplayError::InvalidArgument)
 }
 
 impl Vpu {
@@ -302,7 +310,8 @@ impl Vpu {
             None => Target::Off,
             Some(p) => {
                 let screen = (self.mode.width, self.mode.height);
-                let plan = picture_plan(&p, screen, self.video_premult.load(Ordering::Relaxed))?;
+                let blend = Blend::from_u8(self.video_blend.load(Ordering::Relaxed));
+                let plan = picture_plan(&p, screen, blend)?;
                 Target::Show(p, plan)
             }
         };
@@ -456,7 +465,13 @@ impl Vpu {
 
     /// Reads back every register of the last list written and logs them: all on the first
     /// call (`full`), else only those that changed since `prev` or did not read back.
-    fn video_test_log_writes(&self, stage: usize, prev: &mut Vec<(Reg, u32)>, full: bool) {
+    fn video_test_log_writes(
+        &self,
+        tag: &str,
+        stage: usize,
+        prev: &mut Vec<(Reg, u32)>,
+        full: bool,
+    ) {
         // The record and its read-back, copied to the heap (a list is kilobytes).
         let written: Vec<(Write, u32, u32)> = {
             let mut guard = self.st.lock();
@@ -484,7 +499,7 @@ impl Vpu {
         let (mut same, mut differ, mut canv, mut latched) = (0, 0, 0, 0);
         let flush = |line: &mut String, n: &mut usize| {
             if !line.is_empty() {
-                info!("vpu: video test: stage {} wrote{}", stage, line);
+                info!("vpu: {} test: stage {} wrote{}", tag, stage, line);
                 line.clear();
                 *n = 0;
             }
@@ -544,15 +559,15 @@ impl Vpu {
             )
         };
         info!(
-            "vpu: video test: stage {}: {} registers read back as written, {} differ; {} read \
+            "vpu: {} test: stage {}: {} registers read back as written, {} differ; {} read \
              their old value right after the write in the interrupt (latched later); {} canvas \
              entries (the canvas registers now read DATAL {:#x} DATAH {:#x} ADDR {:#x}: the last \
              entry written)",
-            stage, same, differ, latched, canv, dl, dh, addr
+            tag, stage, same, differ, latched, canv, dl, dh, addr
         );
     }
 
-    fn video_test_stats(&self, stage: usize, name: &str, start: Instant) {
+    fn video_test_stats(&self, tag: &str, stage: usize, name: &str, start: Instant) {
         let (s, changes, idle, last) = {
             let mut st = self.st.lock();
             let s = st.video.stats;
@@ -561,10 +576,11 @@ impl Vpu {
             (s, st.video.changes, idle, st.video.plane.last_change())
         };
         info!(
-            "vpu: video test: stage {} \"{}\" over at +{} ms: {} vertical syncs with the plane \
+            "vpu: {} test: stage {} \"{}\" over at +{} ms: {} vertical syncs with the plane \
              busy, {} changes made ({}; last: {:?}; {} since boot), {} syncs with nothing \
              queued; interrupt entered at lines {}..{}, writes ended at lines {}..{} (blanking \
              {}), {} entered outside the blanking; {} intervals {}..{} us ({})",
+            tag,
             stage,
             name,
             start.elapsed().as_millis(),
@@ -590,19 +606,34 @@ impl Vpu {
         );
     }
 
+    /// The test pictures `which` (indices into `bench::PICTURES`), or a warning.
+    fn video_test_pictures(&self, tag: &str, which: &[usize]) -> Option<Vec<TestPicture>> {
+        let p: Option<Vec<TestPicture>> = which
+            .iter()
+            .map(|i| TestPicture::new(bench::PICTURES[*i]))
+            .collect();
+        if p.is_none() {
+            warn!(
+                "vpu: {} test: no contiguous memory below 4 GiB for the pictures",
+                tag
+            );
+        }
+        p
+    }
+
+    /// U-Boot's picture for two seconds before a test's first stage.
+    fn video_test_boot_wait(&self) {
+        self.video_test_boot_picture();
+        let _ = self.present(&[Rect::new(0, 0, self.mode.width, self.mode.height)]);
+        self.wait_presented();
+        crate::sched::sleep(Duration::from_secs(2));
+    }
+
     /// `vpu=video`: the video plane's bench test (see `vibe_vpu::video::bench`), before the
     /// desktop starts. Every stage is logged with what should be seen.
     pub(super) fn video_test(&self) {
-        let pictures: Vec<TestPicture> = match bench::PICTURES
-            .iter()
-            .map(|v| TestPicture::new(*v))
-            .collect()
-        {
-            Some(p) => p,
-            None => {
-                warn!("vpu: video test: no contiguous memory below 4 GiB for the pictures");
-                return;
-            }
+        let Some(pictures) = self.video_test_pictures("video", &[0, 1, 2]) else {
+            return;
         };
         let (sw, sh) = (self.mode.width, self.mode.height);
         let stages = bench::stages(sw, sh);
@@ -622,10 +653,7 @@ impl Vpu {
             stages.len(),
             stages.iter().map(|s| s.ms).sum::<u32>()
         );
-        self.video_test_boot_picture();
-        let _ = self.present(&[Rect::new(0, 0, sw, sh)]);
-        self.wait_presented();
-        crate::sched::sleep(Duration::from_secs(2));
+        self.video_test_boot_wait();
         let start = Instant::now();
         let mut prev: Vec<(Reg, u32)> = Vec::new();
         let mut osd_off = false;
@@ -633,11 +661,11 @@ impl Vpu {
         for (i, s) in stages.iter().enumerate() {
             let n = i + 1;
             self.video_test_osd(s.osd, s.dst);
-            self.video_premult.store(s.premult, Ordering::Relaxed);
+            self.video_blend.store(s.blend.to_u8(), Ordering::Relaxed);
             let v = bench::PICTURES[s.picture];
             info!(
                 "vpu: video test: +{} ms stage {}/{} \"{}\" for {} ms: picture {} ({:?}{}), crop \
-                 {}x{}+{}+{} -> {}x{}+{}+{} on screen, OSD1 {}{}; expect: {}",
+                 {}x{}+{}+{} -> {}x{}+{}+{} on screen, OSD1 {}, blend mode {}; expect: {}",
                 start.elapsed().as_millis(),
                 n,
                 stages.len(),
@@ -663,18 +691,14 @@ impl Vpu {
                     bench::Osd::Clear => "transparent but for the band",
                     bench::Osd::Off => "switched off",
                 },
-                if s.premult {
-                    ", marked premultiplied"
-                } else {
-                    ""
-                },
+                s.blend.word(),
                 s.see
             );
             let _ = self.video_set(vec![pictures[s.picture].picture(v, s.crop, s.dst)]);
             if !self.video_wait_applied() {
                 warn!("vpu: video test: stage {} not written within 100 ms", n);
             }
-            self.video_test_log_writes(n, &mut prev, i == 0);
+            self.video_test_log_writes("video", n, &mut prev, i == 0);
             if s.osd == bench::Osd::Off {
                 self.video_test_osd_switch(false);
                 osd_off = true;
@@ -697,60 +721,76 @@ impl Vpu {
                     "vpu: video test: stage {}: {} pictures queued, {} not written within 100 ms",
                     n, k, late
                 );
-                self.video_test_log_writes(n, &mut prev, false);
+                self.video_test_log_writes("video", n, &mut prev, false);
             } else {
                 crate::sched::sleep(until);
             }
-            self.video_test_stats(n, s.name, start);
+            self.video_test_stats("video", n, s.name, start);
         }
-        // Back: OSD1 on, the plane off, every register as found, the boot picture.
         if osd_off {
             self.video_test_osd_switch(true);
         }
+        self.video_test_end("video", stages.len() + 1, &mut prev, start, pictures);
+    }
+
+    /// The end of a test: the plane off, every register checked against what was found, the
+    /// boot picture, the blend mode of the options, the pictures dropped, the interrupt's state.
+    fn video_test_end(
+        &self,
+        tag: &str,
+        stage: usize,
+        prev: &mut Vec<(Reg, u32)>,
+        start: Instant,
+        pictures: Vec<TestPicture>,
+    ) {
         let _ = self.video_set(Vec::new());
         if !self.video_wait_applied() {
-            warn!("vpu: video test: the restore was not written within 100 ms");
+            warn!(
+                "vpu: {} test: the restore was not written within 100 ms",
+                tag
+            );
         }
-        self.video_test_log_writes(stages.len() + 1, &mut prev, false);
-        let (mismatch, saved_n) = {
+        self.video_test_log_writes(tag, stage, prev, false);
+        let checked = {
             let mut guard = self.st.lock();
             let st = &mut *guard;
-            let Some(saved) = st.video.plane.saved().copied() else {
-                return;
-            };
-            let b = self.bases;
-            let mut list = Vec::new();
-            for (r, v) in saved.all() {
-                let now = st.io.read(b.pa(r));
-                let mut mask = video::restored_bits(r);
-                if r == regs::VIU_OSD1_CTRL_STAT {
-                    mask |= video::OSD_ENABLE;
+            st.video.plane.saved().copied().map(|saved| {
+                let b = self.bases;
+                let mut list = Vec::new();
+                for (r, v) in saved.all() {
+                    let now = st.io.read(b.pa(r));
+                    let mut mask = video::restored_bits(r);
+                    if r == regs::VIU_OSD1_CTRL_STAT {
+                        mask |= video::OSD_ENABLE;
+                    }
+                    if now & mask != v & mask {
+                        list.push((r, now, v));
+                    }
                 }
-                if now & mask != v & mask {
-                    list.push((r, now, v));
-                }
-            }
-            (list, saved.all().count())
+                (list, saved.all().count())
+            })
         };
-        if mismatch.is_empty() {
-            info!(
-                "vpu: video test: restored: all {} registers read back as found (OSD1's words \
+        match checked {
+            Some((mismatch, n)) if mismatch.is_empty() => info!(
+                "vpu: {} test: restored: all {} registers read back as found (OSD1's words \
                  compared on the bits the plane changes, and on its enable bit)",
-                saved_n
-            );
-        } else {
-            for (r, now, was) in &mismatch {
-                warn!(
-                    "vpu: video test: restored: {} reads {:#x}, found {:#x}",
-                    r.name, now, was
-                );
+                tag, n
+            ),
+            Some((mismatch, _)) => {
+                for (r, now, was) in &mismatch {
+                    warn!(
+                        "vpu: {} test: restored: {} reads {:#x}, found {:#x}",
+                        tag, r.name, now, was
+                    );
+                }
             }
+            None => {}
         }
         self.video_test_boot_picture();
-        let _ = self.present(&[Rect::new(0, 0, sw, sh)]);
+        let _ = self.present(&[Rect::new(0, 0, self.mode.width, self.mode.height)]);
         self.wait_presented();
-        self.video_premult
-            .store(self.opts.premult, Ordering::Relaxed);
+        self.video_blend
+            .store(self.opts.blend.to_u8(), Ordering::Relaxed);
         self.st.lock().video.probe = false;
         // Drop the test pictures: the plane let go of them (the restore made its sync).
         {
@@ -764,8 +804,9 @@ impl Vpu {
             st.io.read(self.bases.pa(regs::VENC_INTCTRL))
         };
         info!(
-            "vpu: video test: done at +{} ms ({} uptime): the boot picture again, \
+            "vpu: {} test: done at +{} ms ({} uptime): the boot picture again, \
              VENC_INTCTRL = {:#x} ({})",
+            tag,
             start.elapsed().as_millis(),
             format!("{} ms", time::now_ns() / 1_000_000),
             intctrl,
@@ -775,5 +816,186 @@ impl Vpu {
                 "vertical-sync interrupt still on"
             }
         );
+    }
+
+    /// Draws a blend stage's OSD1 into the shadow and presents it: transparent, the patches
+    /// (premultiplied, or straight for the reference) unless it is a geometry stage, and `n`
+    /// white marker squares.
+    fn blend_test_osd(&self, s: &blend::Stage, n: usize) {
+        let (w, h) = (self.mode.width, self.mode.height);
+        let full = Rect::new(0, 0, w, h);
+        let r = |r: flip::Rect| Rect::new(r.x, r.y, r.w, r.h);
+        self.shadow.fill_rect(full, 0);
+        if s.geometry.is_none() {
+            for p in blend::patches(w) {
+                let c = blend::COLOURS[p.colour].1;
+                let a = blend::ALPHAS[p.alpha];
+                self.shadow
+                    .fill_rect(r(p.rect), blend::pixel(c, a, !s.straight_pixels));
+            }
+        }
+        for m in blend::markers(n) {
+            self.shadow.fill_rect(r(m), 0xFFFF_FFFF);
+        }
+        let _ = self.present(&[full]);
+        self.wait_presented();
+    }
+
+    /// Logs the expected colour of every patch: correct ("over") and straight (the fault).
+    fn blend_test_expectations(&self) {
+        let rgb = |c: (u8, u8, u8)| format!("{},{},{}", c.0, c.1, c.2);
+        for (vi, v) in blend::VIDEO_RGB.iter().enumerate() {
+            for (ci, (name, c)) in blend::COLOURS.iter().enumerate() {
+                let mut line = String::new();
+                for (ai, a) in blend::ALPHAS.iter().enumerate() {
+                    let p = blend::patches(self.mode.width)
+                        .find(|p| p.video == vi && p.colour == ci && p.alpha == ai);
+                    let at = p.map_or((0, 0), |p| {
+                        (p.rect.x + p.rect.w / 2, p.rect.y + p.rect.h / 2)
+                    });
+                    let _ = write!(
+                        line,
+                        " | a={} at ({},{}): correct {} straight {}",
+                        a,
+                        at.0,
+                        at.1,
+                        rgb(blend::correct(*c, *a, *v)),
+                        rgb(blend::straight(*c, *a, *v))
+                    );
+                }
+                info!(
+                    "vpu: blend test: expect {} patches over the {} (RGB {}){}",
+                    name,
+                    blend::VIDEO_NAMES[vi],
+                    v,
+                    line
+                );
+            }
+        }
+    }
+
+    /// Reads the OSD blend registers and the blend core's position three times (thread
+    /// context) and logs them.
+    fn blend_test_read(&self, n: usize) {
+        let mut line = String::new();
+        let mut xy = [0u32; 3];
+        {
+            let mut st = self.st.lock();
+            for r in video::BLEND_REGS {
+                let _ = write!(line, " {}={:#x}", r.name, st.io.read(self.bases.pa(r)));
+            }
+        }
+        for (i, slot) in xy.iter_mut().enumerate() {
+            if i > 0 {
+                crate::sched::sleep(Duration::from_millis(3));
+            }
+            *slot = self
+                .st
+                .lock()
+                .io
+                .read(self.bases.pa(regs::VIU_OSD_BLEND_RO_CURRENT_XY));
+        }
+        info!(
+            "vpu: blend test: stage {} reads{}; VIU_OSD_BLEND_RO_CURRENT_XY {:#x}, {:#x}, {:#x} \
+             ({})",
+            n,
+            line,
+            xy[0],
+            xy[1],
+            xy[2],
+            if xy[0] != xy[1] || xy[1] != xy[2] {
+                "moving: the blend core scans"
+            } else {
+                "still"
+            }
+        );
+    }
+
+    /// `vpu=blend`: OSD1's premultiplied patches over a video, one blend mode per stage, then
+    /// two geometry stages (see `vibe_vpu::video::bench::blend`), before the desktop starts.
+    pub(super) fn blend_test(&self) {
+        let (sw, sh) = (self.mode.width, self.mode.height);
+        if !blend::fits(sw, sh) {
+            warn!(
+                "vpu: blend test: needs a screen of at least 1280x720 for its patches, not {}x{}",
+                sw, sh
+            );
+            return;
+        }
+        let Some(pictures) = self.video_test_pictures("blend", &[0, bench::HALVES]) else {
+            return;
+        };
+        let stages = blend::stages(sw, sh);
+        info!(
+            "vpu: blend test: {} stages of {} ms after 2 s of the boot picture; the video {}x{} \
+             full screen, black on the left half, grey (Y {}, RGB {}) on the right; OSD1 \
+             patches {}x{} in rows {} and columns alpha {:?} over each half; stage N shows N \
+             white squares at the top left; default blend mode {}",
+            stages.len(),
+            blend::STAGE_MS,
+            bench::W,
+            bench::H,
+            blend::VIDEO_GREY_Y,
+            blend::VIDEO_RGB[1],
+            blend::PATCH,
+            blend::PATCH,
+            blend::COLOURS.map(|c| c.0).join(", "),
+            blend::ALPHAS,
+            Blend::DEFAULT.word()
+        );
+        self.blend_test_expectations();
+        self.video_test_boot_wait();
+        let start = Instant::now();
+        let mut prev: Vec<(Reg, u32)> = Vec::new();
+        self.st.lock().video.probe = true;
+        let screen = flip::Rect::new(0, 0, sw, sh);
+        let halves = flip::Rect::new(0, 0, bench::W, bench::H);
+        for (i, s) in stages.iter().enumerate() {
+            let n = i + 1;
+            self.blend_test_osd(s, n);
+            self.video_blend.store(s.mode.to_u8(), Ordering::Relaxed);
+            let (k, crop, dst) = match s.geometry {
+                Some((pic, crop, dst)) => (if pic == 0 { 0 } else { 1 }, crop, dst),
+                None => (1, halves, screen),
+            };
+            let v = bench::PICTURES[if k == 0 { 0 } else { bench::HALVES }];
+            info!(
+                "vpu: blend test: +{} ms stage {}/{} \"{}\" ({} white squares) for {} ms: blend \
+                 mode {}, {}, picture {}x{}+{}+{} -> {}x{}+{}+{}; expect: {}",
+                start.elapsed().as_millis(),
+                n,
+                stages.len(),
+                s.name,
+                n,
+                blend::STAGE_MS,
+                s.mode.word(),
+                match (s.geometry.is_some(), s.straight_pixels) {
+                    (true, _) => "no patches",
+                    (false, true) => "patches with straight alpha (the reference)",
+                    (false, false) => "patches premultiplied",
+                },
+                crop.w,
+                crop.h,
+                crop.x,
+                crop.y,
+                dst.w,
+                dst.h,
+                dst.x,
+                dst.y,
+                s.see
+            );
+            let _ = self.video_set(vec![pictures[k].picture(v, crop, dst)]);
+            if !self.video_wait_applied() {
+                warn!("vpu: blend test: stage {} not written within 100 ms", n);
+            }
+            self.video_test_log_writes("blend", n, &mut prev, i == 0);
+            crate::sched::sleep(Duration::from_millis(40));
+            self.blend_test_read(n);
+            let left = Duration::from_millis(blend::STAGE_MS as u64)
+                .saturating_sub(Duration::from_millis(50));
+            crate::sched::sleep(left);
+            self.video_test_stats("blend", n, s.name, start);
+        }
+        self.video_test_end("blend", stages.len() + 1, &mut prev, start, pictures);
     }
 }

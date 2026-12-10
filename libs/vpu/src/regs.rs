@@ -42,6 +42,9 @@ pub const VIU_OSD1_BLK0_CFG_W2: Reg = vpu(0x1A1D, "VIU_OSD1_BLK0_CFG_W2");
 pub const VIU_OSD1_BLK0_CFG_W3: Reg = vpu(0x1A1E, "VIU_OSD1_BLK0_CFG_W3");
 pub const VIU_OSD1_FIFO_CTRL_STAT: Reg = vpu(0x1A2B, "VIU_OSD1_FIFO_CTRL_STAT");
 pub const VIU_OSD1_CTRL_STAT2: Reg = vpu(0x1A2D, "VIU_OSD1_CTRL_STAT2");
+/// Bit 28: OSD1's pixels are premultiplied, for the OSD blend core (vendor `osd_setting_order`,
+/// which sets it for a premultiplied layer unless the blend core is bypassed).
+pub const VIU_OSD1_MALI_UNPACK_CTRL: Reg = vpu(0x1A2F, "VIU_OSD1_MALI_UNPACK_CTRL");
 
 // Encoders and the vertical-sync interrupt (A.3 step 4, A.7, A.13).
 pub const ENCI_VIDEO_EN: Reg = vpu(0x1B57, "ENCI_VIDEO_EN");
@@ -67,6 +70,16 @@ pub const VPP_OSD1_BLD_V_SCOPE: Reg = vpu(0x1DF6, "VPP_OSD1_BLD_V_SCOPE");
 pub const VD1_BLEND_SRC_CTRL: Reg = vpu(0x1DFB, "VD1_BLEND_SRC_CTRL");
 pub const OSD1_BLEND_SRC_CTRL: Reg = vpu(0x1DFD, "OSD1_BLEND_SRC_CTRL");
 pub const VIU_OSD_BLEND_CTRL: Reg = vpu(0x39B0, "VIU_OSD_BLEND_CTRL");
+pub const VIU_OSD_BLEND_DUMMY_DATA0: Reg = vpu(0x39B9, "VIU_OSD_BLEND_DUMMY_DATA0");
+pub const VIU_OSD_BLEND_DUMMY_ALPHA: Reg = vpu(0x39BA, "VIU_OSD_BLEND_DUMMY_ALPHA");
+pub const VIU_OSD_BLEND_BLEND0_SIZE: Reg = vpu(0x39BB, "VIU_OSD_BLEND_BLEND0_SIZE");
+pub const VIU_OSD_BLEND_BLEND1_SIZE: Reg = vpu(0x39BC, "VIU_OSD_BLEND_BLEND1_SIZE");
+/// The OSD blend core's scan position (read only; measured not to move while OSD1 bypasses
+/// the core, U-Boot's routing).
+pub const VIU_OSD_BLEND_RO_CURRENT_XY: Reg = vpu(0x39BF, "VIU_OSD_BLEND_RO_CURRENT_XY");
+/// Vendor (`set_blend_reg`): bit 0 OSD1 "alpha divide" (the blend output's premultiplied colour
+/// divided by its alpha before the VPP), bit 12 the same for OSD2, bits 5:4 and 17:16 = 3.
+pub const VIU_OSD_BLEND_CTRL1: Reg = vpu(0x39C0, "VIU_OSD_BLEND_CTRL1");
 
 // The OSD's RGB to YUV matrix (A.3 step 3, A.13, A.15, measured).
 pub const VPP_WRAP_OSD1_MATRIX_COEF00_01: Reg = vpu(0x3D60, "VPP_WRAP_OSD1_MATRIX_COEF00_01");

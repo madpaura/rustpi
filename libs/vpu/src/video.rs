@@ -14,7 +14,11 @@
 //!   with `VD1_BLEND_SRC_CTRL` last (the plane appears only once everything else is in place).
 //! * [`Saved`] / [`restore`]: the registers as found and the writes that restore them,
 //!   `VD1_BLEND_SRC_CTRL` first (the plane disappears before anything else changes).
-//! * [`bench`]: the driver's self-test (`vpu=video`): the test pictures and the stages.
+//! * [`Blend`] / [`blend_words`]: how OSD1's premultiplied pixels are blended over the picture
+//!   (the OSD blend block and postblend words; default [`Blend::DEFAULT`], the vendor's path).
+//! * [`edge_step`]: the scaler's phase steps, ending on the last source pixel and line.
+//! * [`bench`]: the driver's self-tests (`vpu=video`, `vpu=blend` in [`bench::blend`]): the
+//!   test pictures and the stages.
 //!
 //! Colours: VD1's YUV enters the postblend unconverted, where the OSD's RGB arrives converted
 //! to BT.709 limited range (A.11). A BT.709 limited picture needs nothing; a BT.601 one goes
@@ -57,6 +61,173 @@ pub const SCALE_COEF_IDX_LAST: u32 = 0x42;
 pub const BLEND_SRC_VD1: u32 = 0x0001_0111;
 /// The vertical repeat/skip codes by number of whole input lines skipped (Linux `skip_tab`).
 pub const REPEAT_CODES: [u32; 6] = [0x24, 0x04, 0x68, 0x48, 0x28, 0x08];
+
+/// How OSD1's premultiplied pixels are blended over the video (A.6, "The video plane on the
+/// board"). Every mode leaves the OSD blend block and the postblend as found when the plane is
+/// off; the words are [`blend_words`]. The vendor kernel's rule (`set_blend_reg`): when the OSD
+/// blend's output is premultiplied, set its "alpha divide" (`VIU_OSD_BLEND_CTRL1` bit 0) and
+/// leave the postblend's premultiplied bit (`OSD1_BLEND_SRC_CTRL` bit 16) clear: the postblend
+/// then blends straight alpha after the RGB to YUV matrix, whose offsets (16, 128, 128) are
+/// then weighted by alpha as they must be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blend {
+    /// U-Boot's routing (OSD1 bypasses the blend core, bit 26), straight alpha everywhere.
+    /// Measured: premultiplied translucent pixels come out too dark (colour times alpha twice).
+    Straight,
+    /// As `Straight` with the postblend's premultiplied bit (`OSD1_BLEND_SRC_CTRL` bit 16).
+    /// Measured wrong: the matrix's offsets are added to the video unweighted (magenta).
+    Postblend,
+    /// As `Straight` with the alpha divide (`VIU_OSD_BLEND_CTRL1` = vendor's value). Whether
+    /// the divide acts on the bypassed input is not known.
+    Divide,
+    /// The vendor's path for a premultiplied layer: OSD1 through the blend core (bit 26 clear,
+    /// blend2 inputs premultiplied, sizes height << 16 | width, transparent dummy background),
+    /// marked premultiplied by `VIU_OSD1_MALI_UNPACK_CTRL` bit 28, alpha divide on, postblend
+    /// straight.
+    Core,
+    /// As `Core`, marked premultiplied by `VIU_OSD_BLEND_CTRL` bit 16 (the vendor's
+    /// `din_premult_en` for input 0) instead of bit 28.
+    CoreDin,
+    /// As `Core` without either mark (a control: should look like `Straight`).
+    CorePlain,
+}
+
+impl Blend {
+    /// What the driver uses unless `vpu=` names another.
+    pub const DEFAULT: Blend = Blend::Core;
+
+    /// Every mode, in the order the bench test shows them after its reference.
+    pub const ALL: [Blend; 6] = [
+        Blend::Straight,
+        Blend::Postblend,
+        Blend::Divide,
+        Blend::Core,
+        Blend::CoreDin,
+        Blend::CorePlain,
+    ];
+
+    /// The `vpu=` word.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Blend::Straight => "straight",
+            Blend::Postblend => "postpremult",
+            Blend::Divide => "divide",
+            Blend::Core => "core",
+            Blend::CoreDin => "coredin",
+            Blend::CorePlain => "coreplain",
+        }
+    }
+
+    pub fn from_word(w: &str) -> Option<Blend> {
+        Blend::ALL.into_iter().find(|b| b.word() == w)
+    }
+
+    /// OSD1 goes through the OSD blend core.
+    pub const fn core(self) -> bool {
+        matches!(self, Blend::Core | Blend::CoreDin | Blend::CorePlain)
+    }
+
+    /// The alpha divide is on.
+    pub const fn divide(self) -> bool {
+        matches!(
+            self,
+            Blend::Divide | Blend::Core | Blend::CoreDin | Blend::CorePlain
+        )
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Blend::Straight => 0,
+            Blend::Postblend => 1,
+            Blend::Divide => 2,
+            Blend::Core => 3,
+            Blend::CoreDin => 4,
+            Blend::CorePlain => 5,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Blend {
+        match v {
+            0 => Blend::Straight,
+            1 => Blend::Postblend,
+            2 => Blend::Divide,
+            4 => Blend::CoreDin,
+            5 => Blend::CorePlain,
+            _ => Blend::Core,
+        }
+    }
+}
+
+/// VIU_OSD_BLEND_CTRL bit 26: input 0 bypasses the blend core to output 0 (U-Boot, Linux).
+pub const BLEND_DIN0_BYPASS: u32 = 1 << 26;
+/// VIU_OSD_BLEND_CTRL bits 28:27: blend2's inputs premultiplied (vendor `osd_setting_blend2`: 3).
+pub const BLEND2_PREMULT: u32 = 3 << 27;
+/// VIU_OSD_BLEND_CTRL bits 19:16: the inputs' premultiplied flags (vendor `din_premult_en`).
+pub const BLEND_DIN_PREMULT: u32 = 0xF << 16;
+pub const BLEND_DIN0_PREMULT: u32 = 1 << 16;
+/// VIU_OSD_BLEND_CTRL1 as the vendor writes it with OSD1's alpha divide on, and the bits that
+/// write touches.
+pub const BLEND_CTRL1_DIVIDE: u32 = 1 | 3 << 4 | 3 << 16;
+pub const BLEND_CTRL1_FIELDS: u32 = 1 | 3 << 4 | 1 << 12 | 3 << 16;
+/// VIU_OSD1_MALI_UNPACK_CTRL bit 28: OSD1's pixels premultiplied (vendor).
+pub const MALI_PREMULT: u32 = 1 << 28;
+
+/// The OSD blend and postblend registers a [`Blend`] sets, in the order they are written.
+pub const BLEND_REGS: [Reg; 8] = [
+    OSD1_BLEND_SRC_CTRL,
+    VIU_OSD1_MALI_UNPACK_CTRL,
+    VIU_OSD_BLEND_DUMMY_DATA0,
+    VIU_OSD_BLEND_DUMMY_ALPHA,
+    VIU_OSD_BLEND_BLEND0_SIZE,
+    VIU_OSD_BLEND_BLEND1_SIZE,
+    VIU_OSD_BLEND_CTRL1,
+    VIU_OSD_BLEND_CTRL,
+];
+
+/// The words of [`BLEND_REGS`] for `mode` on a `screen`, from the values found (whole words:
+/// they are written in the vertical-sync interrupt, never read there).
+pub fn blend_words(saved: &Saved, mode: Blend, screen: (u32, u32)) -> [(Reg, u32); 8] {
+    let g = |r| saved.get(r);
+    let src = g(OSD1_BLEND_SRC_CTRL) & !OSD_POSTBLEND_PREMULT
+        | if mode == Blend::Postblend {
+            OSD_POSTBLEND_PREMULT
+        } else {
+            0
+        };
+    let mut mali = g(VIU_OSD1_MALI_UNPACK_CTRL);
+    let mut ctrl = g(VIU_OSD_BLEND_CTRL);
+    let mut ctrl1 = g(VIU_OSD_BLEND_CTRL1);
+    let (mut data, mut alpha) = (g(VIU_OSD_BLEND_DUMMY_DATA0), g(VIU_OSD_BLEND_DUMMY_ALPHA));
+    let (mut s0, mut s1) = (g(VIU_OSD_BLEND_BLEND0_SIZE), g(VIU_OSD_BLEND_BLEND1_SIZE));
+    if mode.divide() {
+        ctrl1 = ctrl1 & !BLEND_CTRL1_FIELDS | BLEND_CTRL1_DIVIDE;
+    }
+    if mode.core() {
+        ctrl = ctrl & !(BLEND_DIN0_BYPASS | BLEND2_PREMULT | BLEND_DIN_PREMULT) | BLEND2_PREMULT;
+        if mode == Blend::CoreDin {
+            ctrl |= BLEND_DIN0_PREMULT;
+        }
+        mali &= !MALI_PREMULT;
+        if mode == Blend::Core {
+            mali |= MALI_PREMULT;
+        }
+        // Linux's and the vendor's order (U-Boot writes width << 16 | height, A.15: harmless
+        // only while the core is bypassed).
+        let size = screen.1 << 16 | screen.0;
+        (s0, s1) = (size, size);
+        (data, alpha) = (0, 0);
+    }
+    [
+        (OSD1_BLEND_SRC_CTRL, src),
+        (VIU_OSD1_MALI_UNPACK_CTRL, mali),
+        (VIU_OSD_BLEND_DUMMY_DATA0, data),
+        (VIU_OSD_BLEND_DUMMY_ALPHA, alpha),
+        (VIU_OSD_BLEND_BLEND0_SIZE, s0),
+        (VIU_OSD_BLEND_BLEND1_SIZE, s1),
+        (VIU_OSD_BLEND_CTRL1, ctrl1),
+        (VIU_OSD_BLEND_CTRL, ctrl),
+    ]
+}
 
 /// VIU_OSD1_CTRL_STAT bits 20:12: the global alpha (9 bits, 0x100 opaque; U-Boot leaves 0xFF,
 /// which lets 1/256 of the video through the desktop once the plane is under it).
@@ -117,10 +288,17 @@ pub enum VideoError {
 /// The scaler's numbers (A.11 "The scaler"), in source pixels/lines and screen pixels/lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scaler {
-    /// Input per output step, 18 fractional bits (1.0 = 0x4_0000).
+    /// Input per output step, 18 fractional bits (1.0 = 0x4_0000): places the picture (Linux's
+    /// centring of the windows).
     pub ratio_x: u32,
     pub ratio_y: u32,
-    /// Initial vertical phase (8 bits) and repeat/skip code.
+    /// The phase steps written (`VPP_HSC/VSC_START_PHASE_STEP`, 24 fractional bits): the
+    /// first and last output samples fall exactly on the first and last source pixel and line
+    /// ([`edge_step`]), so the picture's four edges are treated alike.
+    pub step_x: u32,
+    pub step_y: u32,
+    /// Initial vertical phase (8 bits) and repeat/skip code (0 and Linux's code for no skip:
+    /// the first output line samples the first source line).
     pub phase: u32,
     pub repeat: u32,
     /// First and last source pixel and line read (crop included).
@@ -137,7 +315,25 @@ pub struct Scaler {
     pub h_in: u32,
 }
 
+/// The phase step (24 fractional bits) that takes `n_out` output samples from source sample 0
+/// to source sample `n_in - 1` exactly (rounded down, so never past it).
+///
+/// Linux steps by `n_in / n_out` from phase 0 horizontally (and from Linux's vertical phase
+/// below): the last output sample then falls short of the last source sample by up to a whole
+/// step's fraction (at 960 -> 640, 1.5 px: the last column samples 958.5, half the black line
+/// inside the picture's white frame; vertically, with phase 0.375, 538.875) while the first
+/// one falls on it, so a one-pixel line on the right and bottom edges vanished where the left
+/// and top ones showed (seen on the bench). Ending on the last sample costs at most
+/// `1 / (n_out - 1)` of scale, below a pixel over the whole width.
+pub fn edge_step(n_in: u32, n_out: u32) -> u32 {
+    if n_out <= 1 || n_in <= 1 {
+        return (((n_in.max(1) as u64) << 24) / n_out.max(1) as u64) as u32;
+    }
+    ((((n_in - 1) as u64) << 24) / (n_out - 1) as u64) as u32
+}
+
 /// Linux `meson_overlay_get_vertical_phase` for progressive output: `(phase, repeat code)`.
+/// No longer used (see [`edge_step`]); kept as the reference the fact sheet's example follows.
 pub fn vertical_phase(ratio_y: u32) -> (u32, u32) {
     let offset_out = if ratio_y > 1 << 18 { ratio_y >> 10 } else { 0 };
     let mut skip = offset_out / 1024;
@@ -197,14 +393,15 @@ pub fn scaler(crop: Rect, dst: Rect, screen_w: u32, screen_h: u32) -> Result<Sca
     }
     let ratio_x = ((crop.w as u64) << 18).div_ceil(dst.w as u64) as u32;
     let ratio_y = (((crop.h as u64) << 18) / dst.h as u64) as u32;
-    let (phase, repeat) = vertical_phase(ratio_y);
     let (vd_start, vd_end, vsc_start, vsc_end) = axis(dst.y, dst.h, crop.h, ratio_y, screen_h);
     let (hd_start, hd_end, hsc_start, hsc_end) = axis(dst.x, dst.w, crop.w, ratio_x, screen_w);
     Ok(Scaler {
         ratio_x,
         ratio_y,
-        phase,
-        repeat,
+        step_x: edge_step(hd_end - hd_start + 1, hsc_end - hsc_start + 1),
+        step_y: edge_step(vd_end - vd_start + 1, vsc_end - vsc_start + 1),
+        phase: 0,
+        repeat: REPEAT_CODES[0],
         hd_start: hd_start + crop.x,
         hd_end: hd_end + crop.x,
         vd_start: vd_start + crop.y,
@@ -229,8 +426,8 @@ pub struct Layout {
     pub dst: Rect,
     pub screen: (u32, u32),
     pub colour: Colour,
-    /// OSD1 marked premultiplied for the postblend ([`OSD_POSTBLEND_PREMULT`]).
-    pub premult: bool,
+    /// How OSD1 is blended over the picture.
+    pub blend: Blend,
 }
 
 /// A checked picture: its layout, scaler and the canvas words `(DATAL, DATAH)` of its planes.
@@ -243,7 +440,7 @@ pub struct Plan {
 }
 
 /// Checks `p` against a `screen` and works out its registers.
-pub fn plan(p: &Picture, screen: (u32, u32), premult: bool) -> Result<Plan, VideoError> {
+pub fn plan(p: &Picture, screen: (u32, u32), blend: Blend) -> Result<Plan, VideoError> {
     let (w, h) = (p.width, p.height);
     let even = |v: u32| v.is_multiple_of(2);
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || !even(w) || !even(h) {
@@ -284,7 +481,7 @@ pub fn plan(p: &Picture, screen: (u32, u32), premult: bool) -> Result<Plan, Vide
             dst: p.dst,
             screen,
             colour: p.colour,
-            premult,
+            blend,
         },
         scaler,
         luma,
@@ -308,7 +505,7 @@ pub enum Write {
 }
 
 /// Longest list (the whole set with a BT.601 matrix, or a full restore).
-pub const MAX_WRITES: usize = 72;
+pub const MAX_WRITES: usize = 80;
 
 /// A fixed-capacity list of [`Write`]s (no allocation: built and applied in the interrupt).
 #[derive(Clone, Copy, Debug)]
@@ -387,11 +584,18 @@ pub const BT601_TO_709: [(Reg, u32); 9] = [
 
 /// The registers the plane writes, saved before its first use, in the order they are restored
 /// after [`VD1_BLEND_SRC_CTRL`] (which goes first).
-pub const SAVED: [Reg; 52] = [
+pub const SAVED: [Reg; 59] = [
     VD1_BLEND_SRC_CTRL,
+    VIU_OSD_BLEND_CTRL,
     VIU_OSD1_CTRL_STAT,
     VIU_OSD1_CTRL_STAT2,
     OSD1_BLEND_SRC_CTRL,
+    VIU_OSD1_MALI_UNPACK_CTRL,
+    VIU_OSD_BLEND_DUMMY_DATA0,
+    VIU_OSD_BLEND_DUMMY_ALPHA,
+    VIU_OSD_BLEND_BLEND0_SIZE,
+    VIU_OSD_BLEND_BLEND1_SIZE,
+    VIU_OSD_BLEND_CTRL1,
     VD1_IF0_GEN_REG,
     VD1_IF0_GEN_REG2,
     VIU_VD1_FMT_CTRL,
@@ -458,10 +662,12 @@ pub const SAVED_MATRIX: [Reg; 10] = [
 ];
 /// The desktop's registers the plane changes, and the bits it changes (the rest is written as
 /// found; some of it is status that reads differently from read to read).
-pub const RMW: [(Reg, u32); 3] = [
+pub const RMW: [(Reg, u32); 4] = [
     (VIU_OSD1_CTRL_STAT, OSD_GLOBAL_ALPHA),
     (VIU_OSD1_CTRL_STAT2, OSD_ALPHA_REPLACE),
     (OSD1_BLEND_SRC_CTRL, OSD_POSTBLEND_PREMULT),
+    // Its other bits are AFBC's (never read on the bench: compared on the one bit set here).
+    (VIU_OSD1_MALI_UNPACK_CTRL, MALI_PREMULT),
 ];
 
 fn is_matrix(r: Reg) -> bool {
@@ -550,10 +756,10 @@ pub fn osd_ctrl_stat2(saved: &Saved) -> u32 {
     saved.get(VIU_OSD1_CTRL_STAT2) & !OSD_ALPHA_REPLACE
 }
 
-/// `OSD1_BLEND_SRC_CTRL` while video shows: as found, the premultiplied flag as asked.
-pub fn osd_blend_src(saved: &Saved, premult: bool) -> u32 {
-    saved.get(OSD1_BLEND_SRC_CTRL) & !OSD_POSTBLEND_PREMULT
-        | if premult { OSD_POSTBLEND_PREMULT } else { 0 }
+fn emit_blend(f: Emit<'_>, saved: &Saved, mode: Blend, screen: (u32, u32)) {
+    for (r, v) in blend_words(saved, mode, screen) {
+        f(Write::Set(r, v));
+    }
 }
 
 /// The whole register set for `p` in Linux's order, to `f`; `prev`: the layout shown now
@@ -617,7 +823,7 @@ pub fn emit_setup(p: &Plan, prev: Option<&Layout>, saved: &Saved, f: Emit<'_>) {
     set(VPP_HSC_REGION12_STARTP, s.hsc_start);
     set(VPP_HSC_REGION34_STARTP, s.hsc_start << 16 | hsc);
     set(VPP_HSC_REGION4_ENDP, hsc);
-    set(VPP_HSC_START_PHASE_STEP, s.ratio_x << 6);
+    set(VPP_HSC_START_PHASE_STEP, s.step_x);
     set(VPP_HSC_REGION1_PHASE_SLOPE, 0);
     set(VPP_HSC_REGION3_PHASE_SLOPE, 0);
     set(VPP_LINE_IN_LENGTH, in_w);
@@ -625,27 +831,21 @@ pub fn emit_setup(p: &Plan, prev: Option<&Layout>, saved: &Saved, f: Emit<'_>) {
     set(VPP_VSC_REGION12_STARTP, 0);
     set(VPP_VSC_REGION34_STARTP, vsc << 16 | vsc);
     set(VPP_VSC_REGION4_ENDP, vsc);
-    set(VPP_VSC_START_PHASE_STEP, s.ratio_y << 6);
+    set(VPP_VSC_START_PHASE_STEP, s.step_y);
     set(VPP_VSC_INI_PHASE, s.phase << 8);
     set(VPP_VSC_PHASE_CTRL, VSC_PHASE_CTRL_BASE | s.repeat);
     set(VPP_HSC_PHASE_CTRL, HSC_PHASE_CTRL);
     set(VPP_SCALE_COEF_IDX, SCALE_COEF_IDX_LAST);
     set(VD1_AFBCD0_MISC_CTRL, 0);
     matrix_writes(f, p.layout.colour, prev.map(|l| l.colour), saved);
-    let premult = p.layout.premult;
+    let (blend, screen) = (p.layout.blend, p.layout.screen);
     match prev {
         None => {
             f(Write::Set(VIU_OSD1_CTRL_STAT, osd_ctrl_stat(saved)));
             f(Write::Set(VIU_OSD1_CTRL_STAT2, osd_ctrl_stat2(saved)));
-            f(Write::Set(
-                OSD1_BLEND_SRC_CTRL,
-                osd_blend_src(saved, premult),
-            ));
+            emit_blend(f, saved, blend, screen);
         }
-        Some(l) if l.premult != premult => f(Write::Set(
-            OSD1_BLEND_SRC_CTRL,
-            osd_blend_src(saved, premult),
-        )),
+        Some(l) if l.blend != blend || l.screen != screen => emit_blend(f, saved, blend, screen),
         Some(_) => {}
     }
     f(Write::Set(VD1_BLEND_SRC_CTRL, BLEND_SRC_VD1));
@@ -915,7 +1115,7 @@ impl<P> Plane<P> {
 
 /// The driver's self-test (`vpu=video`): pictures made by the driver, and the stages it shows.
 pub mod bench {
-    use super::{Colour, Rect};
+    use super::{Blend, Colour, Rect};
 
     /// The test pictures' size: smaller than the screen both ways (scaled up full screen, down
     /// in the window stages), a multiple of 16.
@@ -955,29 +1155,41 @@ pub mod bench {
         (16, 128, 128),
     ];
 
-    /// Which picture: its matrix and the direction of the luma ramp.
+    /// Which picture: its matrix, the direction of the luma ramp, and the pattern.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Variant {
         pub colour: Colour,
         /// Ramp from white on the left to black on the right (else black to white).
         pub ramp_down: bool,
+        /// The blend test's picture ([`blend`]) instead of the bars.
+        pub halves: bool,
     }
 
-    /// The three pictures the test makes.
-    pub const PICTURES: [Variant; 3] = [
+    /// The three pictures of `vpu=video`, and the blend test's (index [`HALVES`]).
+    pub const PICTURES: [Variant; 4] = [
         Variant {
             colour: Colour::Bt709,
             ramp_down: false,
+            halves: false,
         },
         Variant {
             colour: Colour::Bt709,
             ramp_down: true,
+            halves: false,
         },
         Variant {
             colour: Colour::Bt601,
             ramp_down: false,
+            halves: false,
+        },
+        Variant {
+            colour: Colour::Bt709,
+            ramp_down: false,
+            halves: true,
         },
     ];
+    /// The blend test's picture: left half black, right half [`blend::VIDEO_GREY`].
+    pub const HALVES: usize = 3;
 
     /// Rows `0..BARS_END` are the eight bars, `BARS_END..RAMP_END` the luma ramp, the rest black
     /// (under the test's translucent band). All even (chroma rows are pairs).
@@ -988,6 +1200,13 @@ pub mod bench {
     /// line inside it (a crop or scale error shows as a missing, doubled or smeared edge), then
     /// the bars, the ramp (16 at one end, 235 at the other) and black.
     pub fn luma(v: Variant, x: u32, y: u32) -> u8 {
+        if v.halves {
+            return if x < W / 2 {
+                Y_BLACK
+            } else {
+                blend::VIDEO_GREY_Y
+            };
+        }
         if x == 0 || y == 0 || x == W - 1 || y == H - 1 {
             return Y_WHITE;
         }
@@ -1009,7 +1228,7 @@ pub mod bench {
     /// colour elsewhere.
     pub fn chroma(v: Variant, cx: u32, cy: u32) -> (u8, u8) {
         let (x, y) = (cx * 2, cy * 2);
-        if cx == 0 || cy == 0 || cx == W / 2 - 1 || cy == H / 2 - 1 || y >= BARS_END {
+        if v.halves || cx == 0 || cy == 0 || cx == W / 2 - 1 || cy == H / 2 - 1 || y >= BARS_END {
             return (C_NEUTRAL, C_NEUTRAL);
         }
         let b = bars(v.colour)[(x * 8 / W) as usize];
@@ -1085,7 +1304,7 @@ pub mod bench {
         pub per_frame: bool,
         pub crop: Rect,
         pub dst: Rect,
-        pub premult: bool,
+        pub blend: Blend,
         pub osd: Osd,
         pub ms: u32,
         /// What a person should see.
@@ -1094,7 +1313,7 @@ pub mod bench {
 
     /// The window of the windowed stages: the middle quarter of the screen.
     pub const fn window(sw: u32, sh: u32) -> Rect {
-        Rect::new(sw / 4 & !1, sh / 4 & !1, sw / 2 & !1, sh / 2 & !1)
+        Rect::new((sw / 4) & !1, (sh / 4) & !1, (sw / 2) & !1, (sh / 2) & !1)
     }
 
     /// The translucent band and its reference (left and right halves) inside `dst`, over the
@@ -1122,7 +1341,7 @@ pub mod bench {
                 per_frame: false,
                 crop: full,
                 dst: win,
-                premult: false,
+                blend: Blend::DEFAULT,
                 osd: Osd::Hole,
                 ms: 4000,
                 see: "the boot picture with the test picture scaled down into its middle quarter: \
@@ -1130,8 +1349,8 @@ pub mod bench {
                       them a grey ramp from black on the left to white on the right, then black; \
                       a thin white frame on all four sides of the picture; in the black part a \
                       band whose right half is mid-grey and whose left half is either the same \
-                      grey (premultiplied blend) or a darker grey (straight alpha); OSD1 not \
-                      marked premultiplied",
+                      grey (premultiplied blend: the driver's default blend mode) or a darker \
+                      grey (straight alpha)",
             },
             Stage {
                 name: "window, OSD premultiplied",
@@ -1139,7 +1358,7 @@ pub mod bench {
                 per_frame: false,
                 crop: full,
                 dst: win,
-                premult: true,
+                blend: Blend::Postblend,
                 osd: Osd::Hole,
                 ms: 3000,
                 see: "the same with OSD1 marked premultiplied (OSD1_BLEND_SRC_CTRL bit 16): \
@@ -1153,7 +1372,7 @@ pub mod bench {
                 per_frame: false,
                 crop: full,
                 dst: screen,
-                premult: false,
+                blend: Blend::DEFAULT,
                 osd: Osd::Clear,
                 ms: 3000,
                 see: "the test picture alone, scaled up to the whole screen: the white frame on \
@@ -1165,7 +1384,7 @@ pub mod bench {
                 per_frame: false,
                 crop: Rect::new(W / 2, H / 2, W / 2, H / 2),
                 dst: screen,
-                premult: false,
+                blend: Blend::DEFAULT,
                 osd: Osd::Clear,
                 ms: 3000,
                 see: "the picture's bottom-right quarter on the whole screen: magenta, red, \
@@ -1178,7 +1397,7 @@ pub mod bench {
                 per_frame: true,
                 crop: full,
                 dst: screen,
-                premult: false,
+                blend: Blend::DEFAULT,
                 osd: Osd::Clear,
                 ms: 2000,
                 see: "as \"full screen\", the ramp flickering grey (two pictures whose ramps run \
@@ -1190,7 +1409,7 @@ pub mod bench {
                 per_frame: false,
                 crop: full,
                 dst: screen,
-                premult: false,
+                blend: Blend::DEFAULT,
                 osd: Osd::Clear,
                 ms: 3000,
                 see: "a BT.601 picture of the same colours through VD1's matrix: identical to \
@@ -1202,12 +1421,212 @@ pub mod bench {
                 per_frame: false,
                 crop: full,
                 dst: screen,
-                premult: false,
+                blend: Blend::DEFAULT,
                 osd: Osd::Off,
                 ms: 3000,
                 see: "the test picture full screen with OSD1 switched off: the plane alone, \
                       no band (shows the plane even if the alpha blend did not)",
             },
         ]
+    }
+
+    /// `vpu=blend`: how OSD1's premultiplied pixels come out over the video, one blend mode
+    /// per stage, judged from captured frames.
+    ///
+    /// The video is [`HALVES`] full screen: black on the left half, grey (RGB 128) on the
+    /// right. Over each half OSD1 shows a grid of flat 96x96 patches: rows white, black, grey
+    /// (128) and red, columns alpha 0, 64, 128, 191 and 255 (0, 25, 50, 75, 100 %), drawn
+    /// premultiplied (except in the reference stage, which draws them with straight alpha
+    /// under the measured straight blend: what a correct premultiplied blend must look like).
+    /// Stage `n` shows `n` white squares in the top-left corner. [`correct`] and
+    /// [`straight`] give the RGB of each patch for a premultiplied ("over") blend and for a
+    /// straight-alpha blend of the premultiplied pixels (the fault being fixed).
+    pub mod blend {
+        use super::super::{Blend, Rect};
+        use super::{H, W};
+
+        /// The grey half of the picture: luma 126 is RGB 128 (limited range, 16 + 219 x 128 /
+        /// 255 = 125.9).
+        pub const VIDEO_GREY_Y: u8 = 126;
+        /// The RGB of the two halves (black, grey), what the patches blend over.
+        pub const VIDEO_RGB: [u8; 2] = [0, 128];
+        pub const VIDEO_NAMES: [&str; 2] = ["black video", "grey video"];
+
+        /// The patches' colours (straight, not premultiplied), by row.
+        pub const COLOURS: [(&str, (u8, u8, u8)); 4] = [
+            ("white", (255, 255, 255)),
+            ("black", (0, 0, 0)),
+            ("grey", (128, 128, 128)),
+            ("red", (255, 0, 0)),
+        ];
+        /// Alpha by column: 0, 25, 50, 75, 100 %.
+        pub const ALPHAS: [u8; 5] = [0, 64, 128, 191, 255];
+
+        pub const PATCH: u32 = 96;
+        pub const GAP: u32 = 24;
+        /// First row of patches, and the inset of each grid in its half.
+        pub const TOP: u32 = 96;
+        pub const INSET: u32 = 32;
+        /// The stage markers: squares of this side, `MARKER_PITCH` apart, from (16, 16).
+        pub const MARKER: u32 = 32;
+        pub const MARKER_PITCH: u32 = 48;
+        /// Every stage lasts this long.
+        pub const STAGE_MS: u32 = 4000;
+
+        /// The patch grid fits (the bench's 1280x720 does).
+        pub const fn fits(sw: u32, sh: u32) -> bool {
+            sw >= 2 * (INSET + 5 * PATCH + 4 * GAP) && sh >= TOP + 4 * PATCH + 3 * GAP + 16
+        }
+
+        /// One patch: where, which colour (row), alpha (column), over which half.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Patch {
+            pub rect: Rect,
+            pub colour: usize,
+            pub alpha: usize,
+            pub video: usize,
+        }
+
+        /// The 40 patches on a `sw` wide screen.
+        pub fn patches(sw: u32) -> impl Iterator<Item = Patch> {
+            (0..2usize).flat_map(move |video| {
+                (0..COLOURS.len()).flat_map(move |colour| {
+                    (0..ALPHAS.len()).map(move |alpha| Patch {
+                        rect: Rect::new(
+                            video as u32 * sw / 2 + INSET + alpha as u32 * (PATCH + GAP),
+                            TOP + colour as u32 * (PATCH + GAP),
+                            PATCH,
+                            PATCH,
+                        ),
+                        colour,
+                        alpha,
+                        video,
+                    })
+                })
+            })
+        }
+
+        /// The marker squares of stage `n` (1-based).
+        pub fn markers(n: usize) -> impl Iterator<Item = Rect> {
+            (0..n as u32).map(|i| Rect::new(16 + i * MARKER_PITCH, 16, MARKER, MARKER))
+        }
+
+        /// `c` times `a`, rounded (the compositor's premultiplication).
+        pub const fn premul(c: u8, a: u8) -> u8 {
+            ((c as u32 * a as u32 + 127) / 255) as u8
+        }
+
+        /// The OSD word of a patch: premultiplied ARGB, or straight (the reference).
+        pub fn pixel(c: (u8, u8, u8), a: u8, premultiplied: bool) -> u32 {
+            let ch = |v: u8| if premultiplied { premul(v, a) } else { v } as u32;
+            ((a as u32) << 24) | (ch(c.0) << 16) | (ch(c.1) << 8) | ch(c.2)
+        }
+
+        fn each(c: (u8, u8, u8), f: impl Fn(u8) -> u8) -> (u8, u8, u8) {
+            (f(c.0), f(c.1), f(c.2))
+        }
+
+        /// What a correct blend shows: the premultiplied colour plus the video times one minus
+        /// alpha.
+        pub fn correct(c: (u8, u8, u8), a: u8, video: u8) -> (u8, u8, u8) {
+            let (a, v) = (a as u32, video as u32);
+            each(c, |x| {
+                ((premul(x, a as u8) as u32 * 255 + v * (255 - a) + 127) / 255) as u8
+            })
+        }
+
+        /// What a straight-alpha blend of the premultiplied pixel shows (colour times alpha
+        /// twice): darker wherever alpha is neither 0 nor 255 and the colour is not black.
+        pub fn straight(c: (u8, u8, u8), a: u8, video: u8) -> (u8, u8, u8) {
+            let (a, v) = (a as u32, video as u32);
+            each(c, |x| {
+                ((premul(x, a as u8) as u32 * a + v * (255 - a) + 127) / 255) as u8
+            })
+        }
+
+        /// One stage of `vpu=blend`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Stage {
+            pub name: &'static str,
+            pub mode: Blend,
+            /// The patches drawn with straight alpha (the reference) instead of premultiplied.
+            pub straight_pixels: bool,
+            /// `Some((picture, crop, dst))`: a geometry stage (the bars picture, no patches).
+            pub geometry: Option<(usize, Rect, Rect)>,
+            pub see: &'static str,
+        }
+
+        /// The stages for a `sw x sh` screen, in order.
+        pub fn stages(sw: u32, sh: u32) -> [Stage; 8] {
+            let full = Rect::new(0, 0, W, H);
+            let one = Rect::new(((sw - W) / 2) & !1, ((sh - H) / 2) & !1, W, H);
+            let blend = |name, mode, see| Stage {
+                name,
+                mode,
+                straight_pixels: false,
+                geometry: None,
+                see,
+            };
+            [
+                Stage {
+                    name: "reference",
+                    mode: Blend::Straight,
+                    straight_pixels: true,
+                    geometry: None,
+                    see: "the patches drawn with straight alpha under the straight blend (U-Boot's \
+                          settings, measured straight): every patch shows its \"correct\" value; \
+                          the other stages are compared with this one",
+                },
+                blend(
+                    "straight",
+                    Blend::Straight,
+                    "the former default: translucent patches darker than the reference (their \
+                     \"straight\" values); alpha 0 and 255 columns as the reference",
+                ),
+                blend(
+                    "divide",
+                    Blend::Divide,
+                    "the alpha divide with OSD1 bypassing the blend core: as the reference if \
+                     the divide acts on the bypassed input, else as \"straight\"",
+                ),
+                blend(
+                    "core",
+                    Blend::Core,
+                    "the vendor's path (blend core, MALI_UNPACK bit 28, alpha divide): as the \
+                     reference if right; the desktop's picture gone or shifted if the core's \
+                     routing is wrong",
+                ),
+                blend(
+                    "coredin",
+                    Blend::CoreDin,
+                    "blend core marked premultiplied by VIU_OSD_BLEND_CTRL bit 16 instead: as \
+                     the reference if that bit marks input 0",
+                ),
+                blend(
+                    "coreplain",
+                    Blend::CorePlain,
+                    "blend core without a premultiplied mark (control): as \"straight\" if the \
+                     core takes unmarked pixels as straight",
+                ),
+                Stage {
+                    name: "1:1",
+                    mode: Blend::DEFAULT,
+                    straight_pixels: false,
+                    geometry: Some((0, full, one)),
+                    see: "the bars picture unscaled in the middle of the screen: the one-pixel \
+                          white frame on all four sides, the ramp's 219 steps about 4.4 px wide \
+                          with vertical edges (no scaling: any slant here is not the scaler's)",
+                },
+                Stage {
+                    name: "640x360",
+                    mode: Blend::DEFAULT,
+                    straight_pixels: false,
+                    geometry: Some((0, full, super::window(sw, sh))),
+                    see: "the bars picture scaled to 640x360 in the middle quarter: the white \
+                          frame on all four sides (the right and bottom lines were missing \
+                          before the scaler's steps ended on the last pixel)",
+                },
+            ]
+        }
     }
 }
