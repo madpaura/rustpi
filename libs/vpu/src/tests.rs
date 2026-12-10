@@ -201,6 +201,48 @@ fn bench_timing_and_scan_positions() {
     assert_eq!(timing::frame_ns(None), 16_666_667);
 }
 
+#[test]
+fn period_follows_interrupts_with_gaps() {
+    // Nominal 60 Hz, really 16 700 us (the bench's 59.880 Hz), interrupts with gaps of 1..90
+    // frames between them (the interrupt is off while no flip is in flight) and some jitter.
+    let mut p = timing::Period::new(timing::frame_ns(Some(60_000)));
+    assert_eq!(p.mhz(), 60_000);
+    let mut t = 5_000_000_000u64;
+    p.vsync(t);
+    for k in 0..400u64 {
+        let gap = 1 + (k * 37) % 90;
+        t += gap * 16_700_000;
+        p.vsync(t + (k % 3) * 20_000);
+    }
+    assert!(p.ns().abs_diff(16_700_000) < 2_000, "{}", p.ns());
+    assert!(p.mhz().abs_diff(59_880) <= 8, "{}", p.mhz());
+    // Too far apart to count frames: ignored; never beyond 2 % of the nominal period.
+    let before = p.ns();
+    p.vsync(t + 10_000_000_000);
+    assert_eq!(p.ns(), before);
+    // An interrupt at another time (a stale flag when the interrupt is enabled) is ignored.
+    let t = t + 10_000_000_000;
+    p.vsync(t);
+    let before = p.ns();
+    p.vsync(t + 7_000_000);
+    p.vsync(t + 16_700_000);
+    assert_eq!(p.ns(), before);
+    // Never beyond 2 % of the nominal period.
+    let mut q = timing::Period::new(16_666_666);
+    let mut t = 0;
+    for _ in 0..500 {
+        t += 16_666_666 * 1004 / 1000;
+        q.vsync(t);
+    }
+    let mut d = 0;
+    while q.ns() < 16_666_666 + 333_333 && d < 2000 {
+        d += 1;
+        t += q.ns() * 1004 / 1000;
+        q.vsync(t);
+    }
+    assert_eq!(q.ns(), 16_666_666 + 333_333);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The colour matrix.
 

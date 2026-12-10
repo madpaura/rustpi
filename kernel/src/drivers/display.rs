@@ -439,6 +439,14 @@ pub trait DisplayDevice: Send + Sync {
         false
     }
 
+    /// Presents complete at a vertical sync of a real display, which refreshes at this rate
+    /// (millihertz, as measured where the driver can): `vibe_abi::display::FLAG_VSYNC`, and the
+    /// rate reported to userspace instead of the 60 Hz hint. `None` (the default): no vertical
+    /// sync to pace by (virtio-gpu, plain framebuffers, a driver that gave up on its interrupt).
+    fn vsync_refresh_mhz(&self) -> Option<u32> {
+        None
+    }
+
     /// Current mode of the framebuffer.
     fn mode(&self) -> ModeInfo;
 

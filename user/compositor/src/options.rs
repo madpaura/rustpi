@@ -19,6 +19,8 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 /// | `swcursor` | draw the pointer into the framebuffer (screenshots show it) |
 /// | `perf` | log frame / latency statistics every few seconds |
 /// | `perfpanel` | (measurement) offset every other CPU sample so each status period repaints the panel's gauges: with `perf`, one panel-tick frame per 2 s window |
+/// | `perfpointer` | (measurement) a few seconds after the first frame, move the pointer along a rectangle at 125 Hz through the input decoder (4 s), then again while the launcher opens and closes (4 s); one summary line per phase (pointer latency, frames per second, missed vertical syncs) |
+/// | `nolatch` | (measurement) on a display whose presents complete at a vertical sync, start frames at once instead of just before the sync (the old pacing, for comparisons) |
 /// | `wmlog` | log the window list (geometry, state) whenever it changes (tests) |
 /// | `debugkeys` | Ctrl+Alt+Shift+F12 crashes the compositor on purpose (restart tests) |
 /// The board's identity (the raspberry or the banana, `vibe_brand::Identity`) is not an option:
@@ -31,6 +33,8 @@ pub struct Options {
     pub sw_cursor: bool,
     pub perf: bool,
     pub perf_panel: bool,
+    pub perf_pointer: bool,
+    pub no_latch: bool,
     pub wmlog: bool,
     pub debug_keys: bool,
 }
@@ -46,6 +50,8 @@ impl Options {
                     "bootanim" => o.boot_anim = true,
                     "perf" => o.perf = true,
                     "perfpanel" => o.perf_panel = true,
+                    "perfpointer" => o.perf_pointer = true,
+                    "nolatch" => o.no_latch = true,
                     "wmlog" => o.wmlog = true,
                     "debugkeys" => o.debug_keys = true,
                     _ => {}

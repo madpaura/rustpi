@@ -142,6 +142,70 @@ pub const fn frame_ns(refresh_mhz: Option<u32>) -> u64 {
     }
 }
 
+/// The frame period measured from vertical-sync interrupts, whether or not the interrupt stayed
+/// on between them (it is on only while a flip is in flight): starts at the mode's nominal
+/// period (U-Boot's pixel clock is not exactly the standard one: 59.880 Hz measured for a
+/// nominal 60) and follows every pair of interrupts at most [`Period::MAX_FRAMES`] frames apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Period {
+    nominal: u64,
+    period: u64,
+    last: Option<u64>,
+}
+
+impl Period {
+    /// Interrupts further apart than this many frames are not compared (the frame count between
+    /// them would be ambiguous).
+    pub const MAX_FRAMES: u64 = 120;
+    /// The measured period stays within this of the nominal one (parts per million).
+    pub const RANGE_PPM: u64 = 20_000;
+    /// Intervals saying more than this away from the current period are ignored (ppm).
+    pub const OUTLIER_PPM: u64 = 5_000;
+
+    pub const fn new(nominal_ns: u64) -> Period {
+        Period {
+            nominal: nominal_ns,
+            period: nominal_ns,
+            last: None,
+        }
+    }
+
+    /// A vertical-sync interrupt at `now` (ns): moves the period an eighth of the way to what
+    /// the interval since the last one says. An interval off by more than [`Period::OUTLIER_PPM`]
+    /// (an interrupt that was not a vertical sync: a stale flag when it is enabled) is ignored.
+    pub fn vsync(&mut self, now: u64) {
+        let p = self.period;
+        if let Some(l) = self.last
+            && now > l
+        {
+            let dt = now - l;
+            let n = (dt + p / 2) / p;
+            let sample = dt / n.max(1);
+            if (1..=Self::MAX_FRAMES).contains(&n)
+                && sample.abs_diff(p) <= p * Self::OUTLIER_PPM / 1_000_000
+            {
+                let moved = if sample >= p {
+                    p + (sample - p) / 8
+                } else {
+                    p - (p - sample) / 8
+                };
+                let range = self.nominal * Self::RANGE_PPM / 1_000_000;
+                self.period = moved.clamp(self.nominal - range, self.nominal + range);
+            }
+        }
+        self.last = Some(now);
+    }
+
+    pub const fn ns(&self) -> u64 {
+        self.period
+    }
+
+    /// The rate in millihertz.
+    pub const fn mhz(&self) -> u32 {
+        (1_000_000_000_000 / self.period) as u32
+    }
+}
+
 /// The scan position `ENCP_INFO_READ` reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanPos {

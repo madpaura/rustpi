@@ -225,7 +225,9 @@ only on context switch between user threads.
   the registers it left are checked; clients draw into a cacheable shadow, presents are copied to one of
   two scan-out buffers and shown by rewriting the plane's canvas entry in the vertical-sync interrupt,
   which is on only while a flip is in flight; no hardware cursor, fixed mode; on any mismatch it declines
-  and the next kind shows the picture; `vpu=off|test|w0|keepmatrix|late`), else a firmware
+  and the next kind shows the picture; `vpu=off|test|w0|keepmatrix|late`; it alone sets
+  `display::FLAG_VSYNC` with the measured rate, and the compositor then starts frames just before the
+  sync instead of right after a completion: `vibe_wm::pacing`), else a firmware
   `simple-framebuffer` node, else QEMU `ramfb` (through `fw_cfg`), else headless;
   `display=virtio|meson|simplefb|ramfb|none` forces one (`meson` still falls back to `simplefb`). The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a

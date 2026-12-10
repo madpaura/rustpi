@@ -867,12 +867,31 @@ impl Engine {
     /// When the engine next needs [`Engine::tick`] or a frame (absolute monotonic ms), or
     /// `None` when idle (nothing animates, no key repeats and the clock is off): the host may
     /// sleep until the next input or client message.
+    ///
+    /// This is the earlier of [`Engine::frame_deadline`] and [`Engine::tick_deadline`]. A host
+    /// that holds a due frame back (to start it just before a vertical sync, or while a present
+    /// is in flight) arms its timer for `tick_deadline` and its own instant instead: while a
+    /// frame is due, this one is "now" and a timer armed for it would fire at once, again and
+    /// again.
     pub fn next_deadline(&self) -> Option<u64> {
+        match (self.frame_deadline(), self.tick_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// When a frame is due (absolute ms; `now` or earlier while one is due), or `None` when no
+    /// frame is wanted. [`Engine::frame_due`] is true from then on.
+    pub fn frame_deadline(&self) -> Option<u64> {
+        self.wants_frame()
+            .then(|| self.last_frame.map_or(self.now, |t| (t + self.frame_interval).max(self.now)))
+    }
+
+    /// When the engine next needs [`Engine::tick`] (absolute ms: key repeat, the wallpaper's
+    /// slideshow and fade, the clock's next minute), frames left out; `None` when nothing waits.
+    pub fn tick_deadline(&self) -> Option<u64> {
         let mut d: Option<u64> = None;
         let mut min = |t: u64| d = Some(d.map_or(t, |x: u64| x.min(t)));
-        if self.wants_frame() {
-            min(self.last_frame.map_or(self.now, |t| (t + self.frame_interval).max(self.now)));
-        }
         if let Some(t) = self.kbd.next_repeat() {
             min(t);
         }
@@ -923,6 +942,18 @@ impl Engine {
         self.launcher.anim.is_some()
             || self.wall.fading()
             || self.wins.iter().any(|w| w.anim.is_some() || w.geo.is_some())
+    }
+
+    /// An animation is running (a window, the launcher, a wallpaper fade): the next frames may
+    /// cost far more than the last ones (a host pacing by measured cost treats them as heavy).
+    pub fn animating(&self) -> bool {
+        self.anims_active()
+    }
+
+    /// Pixels the next frame composites so far (damage from input and client commits; an
+    /// animation adds its own when the frame renders).
+    pub fn pending_damage_area(&self) -> u64 {
+        self.damage.area()
     }
 
     /// True if a frame should be rendered (damage, animation or owed frame callbacks).

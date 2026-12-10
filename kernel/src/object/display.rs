@@ -243,6 +243,10 @@ impl Display {
         if self.dev.has_video_plane() {
             flags |= dabi::FLAG_VIDEO_PLANE;
         }
+        let vsync = self.dev.vsync_refresh_mhz();
+        if vsync.is_some() {
+            flags |= dabi::FLAG_VSYNC;
+        }
         DisplayInfo {
             width: m.width,
             height: m.height,
@@ -252,7 +256,7 @@ impl Display {
                 PixelFormat::Argb8888 => dabi::FORMAT_ARGB8888,
             },
             fb_size: (fb.page_count() * PAGE_SIZE) as u64,
-            refresh_mhz: REFRESH_MHZ,
+            refresh_mhz: vsync.unwrap_or(REFRESH_MHZ),
             flags,
             mode_serial: self.mode_serial.load(Ordering::Acquire),
             preferred_width: preferred.0,

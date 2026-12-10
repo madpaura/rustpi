@@ -22,6 +22,10 @@ pub struct Decoder {
     dy: i32,
     /// Kernel timestamp (ns) of the last key press handed to the engine (latency probe).
     pub last_key_ns: u64,
+    /// Kernel timestamp (ns) of the newest pointer motion handed to the engine (pointer
+    /// latency, `perf`), and of the motion being assembled.
+    pub last_motion_ns: u64,
+    motion_ns: u64,
     /// Held Ctrl / Alt / Shift (bit 0/1/2), for the debug chord only.
     held: u8,
     /// Set when the debug chord (Ctrl+Alt+Shift+F12) was pressed.
@@ -35,15 +39,23 @@ impl Decoder {
     pub fn feed(&mut self, eng: &mut Engine, now: u64, evs: &[InputEvent]) {
         for e in evs {
             match (e.ev_type, e.code) {
-                (input::EV_ABS, input::ABS_X) => self.x = Some(e.value),
-                (input::EV_ABS, input::ABS_Y) => self.y = Some(e.value),
+                (input::EV_ABS, input::ABS_X) => {
+                    self.x = Some(e.value);
+                    self.motion_ns = self.motion_ns.max(e.time_ns);
+                }
+                (input::EV_ABS, input::ABS_Y) => {
+                    self.y = Some(e.value);
+                    self.motion_ns = self.motion_ns.max(e.time_ns);
+                }
                 (input::EV_REL, input::REL_X) => {
                     self.dx = self.dx.saturating_add(e.value);
                     self.relative = true;
+                    self.motion_ns = self.motion_ns.max(e.time_ns);
                 }
                 (input::EV_REL, input::REL_Y) => {
                     self.dy = self.dy.saturating_add(e.value);
                     self.relative = true;
+                    self.motion_ns = self.motion_ns.max(e.time_ns);
                 }
                 (input::EV_REL, input::REL_WHEEL) => {
                     self.flush(eng, now);
@@ -102,6 +114,9 @@ impl Decoder {
     }
 
     fn flush(&mut self, eng: &mut Engine, now: u64) {
+        if self.x.is_some() || self.y.is_some() || self.dx != 0 || self.dy != 0 {
+            self.last_motion_ns = self.last_motion_ns.max(self.motion_ns);
+        }
         if self.x.is_some() || self.y.is_some() {
             let p = eng.pointer();
             eng.pointer_motion(

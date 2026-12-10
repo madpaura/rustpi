@@ -936,8 +936,18 @@ pub mod fs {
 ///    loop is: wait for input/timer → draw → present → wait `PRESENT_DONE` → repeat. Include
 ///    `PRESENT_DONE` in the wait set only while a present is in flight (it is level-triggered
 ///    and stays asserted when idle).
-/// 5. Pacing: there is no vblank. Draw at most once per `1e6 / refresh_mhz` ms (a timer), and
-///    never more often than presents complete; draw nothing when nothing changed (0 % CPU).
+/// 5. Pacing: without `display::FLAG_VSYNC` there is no vblank. Draw at most once per
+///    `1e6 / refresh_mhz` ms (a timer), and never more often than presents complete; draw
+///    nothing when nothing changed (0 % CPU).
+/// 6. With `display::FLAG_VSYNC` (a real display flipping buffers: the Banana Pi's VPU) a
+///    present is copied at once but shown at the next vertical sync, and completes there:
+///    `PRESENT_DONE` rises in the vertical-sync interrupt, and `refresh_mhz` is the display's
+///    real rate (as measured, not the nominal one). A frame drawn right after a completion waits
+///    a whole period before it is shown; to show fresh input, start drawing just before the
+///    next sync instead ("late latching": the last completion seen gives the phase, the period
+///    comes from `refresh_mhz`; leave the time a frame costs, from drawing to `DISPLAY_PRESENT`
+///    returning, plus a margin). A present that returns after the sync is shown one period
+///    later. The compositor's arithmetic is `vibe_wm::pacing`.
 ///
 /// The hardware cursor is composed by the host and never touches the framebuffer: moving it
 /// needs no redraw. With `DISPLAY_TRACK_CURSOR` the kernel moves it from the input interrupt
@@ -975,6 +985,9 @@ pub mod display {
     pub const FLAG_DIRECT_SCANOUT: u32 = 1 << 4;
     /// `DisplayInfo::flags`: the display has a video plane (`DISPLAY_VIDEO`).
     pub const FLAG_VIDEO_PLANE: u32 = 1 << 5;
+    /// `DisplayInfo::flags`: presents complete at a vertical sync of a real display (see the
+    /// frame protocol, point 6); `DisplayInfo::refresh_mhz` is its real rate.
+    pub const FLAG_VSYNC: u32 = 1 << 6;
     /// `DISPLAY_VIDEO`: the most planes in one list.
     pub const VIDEO_PLANES_MAX: usize = 4;
     /// `VideoPlane::format`: 8-bit Y, then U and V at half resolution both ways (I420).
@@ -1053,7 +1066,8 @@ pub struct DisplayInfo {
     pub format: u32,
     /// Size of the framebuffer VMO in bytes (`stride * height` rounded up to pages).
     pub fb_size: u64,
-    /// Pacing hint: the host's refresh rate in millihertz (no vblank is delivered).
+    /// Pacing hint: the refresh rate in millihertz. Without `display::FLAG_VSYNC` the host's
+    /// (no vblank is delivered); with it the display's real rate.
     pub refresh_mhz: u32,
     /// `display::FLAG_*`.
     pub flags: u32,

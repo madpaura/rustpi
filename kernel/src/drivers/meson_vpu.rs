@@ -269,6 +269,8 @@ struct State {
     test: Option<TestRun>,
     watchdog: Option<TimerId>,
     lost_logged: bool,
+    /// The frame period as the interrupts measure it (`DisplayInfo::refresh_mhz`).
+    period: timing::Period,
 }
 
 pub struct Vpu {
@@ -553,6 +555,7 @@ impl Vpu {
                 test: None,
                 watchdog: None,
                 lost_logged: false,
+                period: timing::Period::new(frame_ns),
             }),
             presenting: Mutex::new(()),
             flipped: WaitQueue::new(),
@@ -661,6 +664,7 @@ impl Vpu {
             let t = self.adopted.timing;
             let entry = timing::scan_pos(st.io.read(info)).line;
             let in_blank = t.in_vblank(entry);
+            st.period.vsync(now);
             if let Some(run) = st.test.as_mut() {
                 let next = run.shown.map_or(0, |s| s + 1);
                 let mut after = None;
@@ -938,6 +942,12 @@ impl DisplayDevice for Vpu {
 
     fn direct_scanout(&self) -> bool {
         false
+    }
+
+    fn vsync_refresh_mhz(&self) -> Option<u32> {
+        // Without the interrupt (given up on) presents complete at once: nothing to pace by.
+        let st = self.st.lock();
+        (self.hw && !st.flip.degraded()).then(|| st.period.mhz())
     }
 
     fn mode(&self) -> ModeInfo {
