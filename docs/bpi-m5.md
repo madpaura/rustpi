@@ -12,9 +12,13 @@ boot animation). **USB**: the on-board hub and, behind it, a wireless keyboard a
 receiver (a full-speed device through the hub's transaction translator) are found and
 registered as keyboard and mouse; external hubs, USB sticks and hot plugging are proven on QEMU's
 controller and not yet tried on the board. USB 2 speeds only.
-**Not yet:** the SD card and eMMC as storage (no `/data`: nothing is kept across reboots, unless
-a USB stick holds it), Ethernet, WiFi, sound, video decoding, the real-time clock. Each of
-these needs a driver of its own.
+**Storage**: the SD slot (`mmc0`) and the on-board eMMC (`mmc1`) are found and read (seen on the
+board, read-only); the card image carries a data partition that becomes `/data` at first boot
+(grown to the end of the card, then formatted: this writing path is proven on QEMU's Raspberry
+Pi card and has not run on the board yet). The rest of the card (boot chain, boot partition) and
+an eMMC without such a partition are never written.
+**Not yet:** Ethernet, WiFi, sound, video decoding, the real-time clock. Each of these needs a
+driver of its own.
 
 Where this page says "expected", look and tell us what you see. The hardware and boot facts
 behind it (device-tree nodes, registers, U-Boot's behaviour, with their sources, and what the
@@ -113,16 +117,17 @@ cargo xtask bpi-m5-image --bootloader ~/Downloads/Armbian_26.11.3_Bananapim5_tri
 (On a Windows PC with the build in WSL, the Downloads folder is `/mnt/c/Users/NAME/Downloads`.)
 It builds the kernel and the system image (dev profile; `--release` for the release one; `--append`
 and the desktop options as for `bpi-m5-sd`, [below](#the-kernel-command-line)) and writes
-`target/vibeos/<profile>/rustpi-bpi-m5.img` (132 MiB) and `rustpi-bpi-m5.img.gz` beside it
+`target/vibeos/<profile>/rustpi-bpi-m5.img` (196 MiB) and `rustpi-bpi-m5.img.gz` beside it
 (`-o FILE` writes elsewhere). It reports what it took from your file and the layout:
 
 | Where | What | From |
 |---|---|---|
 | sector 0, bytes 0..440 | the bootloader's boot code | your file |
-| sector 0, bytes 440..512 | disk signature `RPM5`, the partition table (one entry), 0x55AA | RustPi |
+| sector 0, bytes 440..512 | disk signature `RPM5`, the partition table (two entries), 0x55AA | RustPi |
 | sector 1 (byte 512) to the end of the chain (about 1.1 MiB on Armbian's) | Amlogic's boot chain and U-Boot | your file |
 | then zeros up to 4 MiB | | |
 | partition 1, from 4 MiB, 128 MiB | FAT32, label `RUSTPI`, bootable: `extlinux/extlinux.conf`, `rustpi/Image`, `rustpi/system.img`, `README.txt` | RustPi |
+| partition 2, after it, 64 MiB | type 0xDA (vibeOS data), blank: the first boot grows it to the end of the card and formats it as `/data` | RustPi |
 
 The image's `extlinux/extlinux.conf` names the files with absolute paths, `/rustpi/Image` and
 `/rustpi/system.img`, which U-Boot reads from the partition's root (the way-2 files use
@@ -130,9 +135,8 @@ The image's `extlinux/extlinux.conf` names the files with absolute paths, `/rust
 the `RUSTPI` drive when you update.
 
 Nothing of your file's partition table or partitions goes into the image. The partition starts
-at the first 4 MiB boundary after the bootloader (4 MiB for Armbian's). There is no data
-partition yet: the kernel has no SD card driver for this board, and its command line says
-`data=none`.
+at the first 4 MiB boundary after the bootloader (4 MiB for Armbian's). Windows shows only the
+`RUSTPI` drive; the data partition has no file system a PC knows.
 
 ### Write it to a card
 
@@ -205,17 +209,20 @@ It builds the kernel and the system image and writes:
 The kernel command line (the `append` line of `extlinux.conf`, for both ways) is
 
 ```
-hosttz=MIN deftheme=dark wallpaper=banana bootanim data=none
+hosttz=MIN deftheme=dark wallpaper=banana bootanim data=mmc0p2
 ```
 
 `hosttz=` is this PC's time zone (a default: the board has no clock to keep one), the next three
 are the RustPi look with the Banana Pi's wallpaper (the desktop also recognises the board by its
 model, so logo, boot animation and texts are the Banana Pi's whatever this word says; a card
 made before this still says `wallpaper=rustpi` and keeps the raspberry wallpaper until that word
-is changed), and `data=none` says there is no data volume: there is no driver for the card slot
-yet, and when there is one it must not go looking for a volume on the card your other system
-lives on. Nothing names Bluetooth, a USB stick or a network device (`--append data=sda` puts the
-data volume on a USB stick: a blank one is formatted).
+is changed), and `data=mmc0p2` puts `/data` on the card's second partition: the image's data
+partition (MBR type 0xDA), which the first boot grows to the end of the card and formats. A card
+of way 2 (your Armbian card) has no such partition: the kernel says `no such device ... no /data`
+and boots without one; it never writes anything else on a card. `--append mmc=ro` keeps even the
+data partition read-only (a first boot you only want to look at); `--append data=sda` puts the
+data volume on a USB stick instead (a blank one is formatted). Nothing names Bluetooth or a
+network device.
 The usual options add to it: `--append "debug"` (more kernel log), `--kbd fr`, `--theme light`,
 `--res`, `--scale`, `--tz`. Edit the `append` line on the card afterwards just as well (one line,
 no `$`: U-Boot would expand it).

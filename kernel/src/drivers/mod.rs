@@ -17,6 +17,8 @@
 //! * [`dwc3`] — the BPI-M5's USB host up to live xHCI registers ([`dwc3::host`]): the DWC3 core
 //!   in host mode, and in front of it the Amlogic glue and USB2 PHYs ([`meson_usb`]), the power
 //!   domain ([`meson_pwrc`]), resets ([`meson_reset`]) and the hub's GPIOs ([`meson_gpio`]).
+//! * [`mmc`] — SD cards and eMMC as block devices (the protocol is `vibe-mmc`): the Pi's
+//!   [`sdhost`] and the BPI-M5's [`meson_mmc`] (SD slot, eMMC) behind it.
 //! * [`rtc`] — wall-clock time from the PL031 real-time clock, when present.
 //! * [`pci`] — PCI host bridges (ECAM), enumeration, BAR assignment, INTx and MSI-X.
 //! * [`virtio`] — the virtio-mmio and virtio-pci transports, split virtqueues and the
@@ -47,8 +49,10 @@ pub mod fw_cfg;
 mod gfxdemo;
 pub mod input;
 pub mod lfb;
+pub mod mmc;
 pub mod meson_clk;
 pub mod meson_gpio;
+pub mod meson_mmc;
 pub mod meson_pwrc;
 pub mod meson_reset;
 pub mod meson_rng;

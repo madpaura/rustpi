@@ -19,11 +19,13 @@ use std::path::Path;
 
 /// The kernel command line of a BPI-M5 card (before the user's options): the RustPi look with
 /// the Banana Pi's banana (`wallpaper=banana`; the desktop also finds it from the board's model,
-/// this names it explicitly, as the Pi's line names `rustpi`), and no data volume
-/// (`data=none`): the kernel has no driver for this board's card slot yet, and when it has one
-/// it must not go looking for a volume on the card the user's system lives on. No `bt=`: there
-/// is no Bluetooth driver for this board. (A USB stick can hold the volume: `--append data=sda`.)
-pub const DEFAULT_CMDLINE: &str = "deftheme=dark wallpaper=banana bootanim data=none";
+/// this names it explicitly, as the Pi's line names `rustpi`), and `/data` on the card's vibeOS
+/// data partition (`data=mmc0p2`, as the Pi's card image): the image's partition 2, type 0xDA,
+/// grown to the end of the card and formatted at first boot. A card without one (the files of
+/// `bpi-m5-sd` on an Armbian card) has no `mmc0p2`: the kernel says so and boots without
+/// `/data`, never touching the card's other partitions. No `bt=`: there is no Bluetooth driver
+/// for this board. (A USB stick can hold the volume instead: `--append data=sda`.)
+pub const DEFAULT_CMDLINE: &str = "deftheme=dark wallpaper=banana bootanim data=mmc0p2";
 
 /// The directory holding the kernel and the system image, beside `extlinux/`.
 pub const DIR: &str = "rustpi";
@@ -267,6 +269,11 @@ pub const ALIGN_SECTORS: u32 = 8192;
 pub const BOOT_MIB: u32 = 128;
 /// FAT32 with LBA addressing.
 pub const PART_TYPE: u8 = 0x0c;
+/// The vibeOS data partition after the boot partition: type 0xDA, blank, [`DATA_MIB`] in the image;
+/// the kernel's card driver grows it to the end of the card at first boot (only while blank and
+/// last), then formats it as `/data` (`kernel/src/drivers/mmc.rs`).
+pub const DATA_TYPE: u8 = 0xda;
+pub const DATA_MIB: u32 = 64;
 pub const IMAGE_NAME: &str = "rustpi-bpi-m5.img";
 /// The volume label (what Windows Explorer shows).
 pub const LABEL: &str = "RUSTPI";
@@ -567,13 +574,17 @@ pub struct Layout {
     /// First sector of the boot partition.
     pub partition_start: u32,
     pub partition_sectors: u32,
+    /// First sector and length of the data partition (partition 2).
+    pub data_start: u32,
+    pub data_sectors: u32,
     /// Bytes of the FAT volume its files use.
     pub used: u64,
 }
 
-/// The card image: sector 0 = the bootloader's boot code, RustPi's disk signature, one MBR
-/// entry (FAT32, bootable) and 0x55AA; the chain from sector 1; the FAT32 boot partition with
-/// `extlinux/extlinux.conf`, `rustpi/Image`, `rustpi/system.img` and `README.txt`.
+/// The card image: sector 0 = the bootloader's boot code, RustPi's disk signature, two MBR
+/// entries (FAT32, bootable; vibeOS data, type 0xDA) and 0x55AA; the chain from sector 1; the
+/// FAT32 boot partition with `extlinux/extlinux.conf`, `rustpi/Image`, `rustpi/system.img` and
+/// `README.txt`; the blank data partition after it.
 pub fn card_image(
     bl: &Bootloader,
     kernel: &[u8],
@@ -593,10 +604,13 @@ pub fn card_image(
         .build()
         .map_err(|e| format!("the {BOOT_MIB} MiB boot partition: {e}"))?;
     let off = start as usize * SECTOR;
-    let mut img = vec![0u8; off + vol.len()];
+    let data_start = start + sectors;
+    let data_sectors = DATA_MIB << 11;
+    let mut img = vec![0u8; (data_start + data_sectors) as usize * SECTOR];
     img[..BOOT_CODE].copy_from_slice(&bl.boot_code);
     img[440..444].copy_from_slice(&DISK_SIGNATURE);
-    // One entry: bootable (distro boot tries `part list -bootable` first), LBA only.
+    // Entry 1, the boot partition: bootable (distro boot tries `part list -bootable` first),
+    // LBA only.
     let e = 446;
     img[e] = 0x80;
     img[e + 1..e + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);
@@ -604,15 +618,24 @@ pub fn card_image(
     img[e + 5..e + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
     img[e + 8..e + 12].copy_from_slice(&start.to_le_bytes());
     img[e + 12..e + 16].copy_from_slice(&sectors.to_le_bytes());
+    // The data partition: not bootable, LBA only, blank (all zeros).
+    let e = 446 + 16;
+    img[e + 1..e + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    img[e + 4] = DATA_TYPE;
+    img[e + 5..e + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    img[e + 8..e + 12].copy_from_slice(&data_start.to_le_bytes());
+    img[e + 12..e + 16].copy_from_slice(&data_sectors.to_le_bytes());
     img[510] = 0x55;
     img[511] = 0xaa;
     img[SECTOR..SECTOR + bl.blob.len()].copy_from_slice(&bl.blob);
-    img[off..].copy_from_slice(&vol);
+    img[off..off + vol.len()].copy_from_slice(&vol);
     Ok((
         img,
         Layout {
             partition_start: start,
             partition_sectors: sectors,
+            data_start,
+            data_sectors,
             used,
         },
     ))
@@ -629,6 +652,8 @@ This partition (FAT32, label {LABEL}) holds
   extlinux/extlinux.conf   what U-Boot's distro boot reads
   {DIR}/{KERNEL}             the kernel
   {DIR}/{SYSTEM}        all programs (loaded into RAM)
+The card's second partition (type 0xDA, not shown by Windows) is RustPi's /data: blank in
+the image, the first boot extends it to the end of the card and formats it.
 
 Update RustPi: build again (cargo xtask bpi-m5-sd DIR, or bpi-m5-image) and copy the new
 {DIR}/{KERNEL} and {DIR}/{SYSTEM} over these (in Windows Explorer: the card's drive,
@@ -738,13 +763,14 @@ mod tests {
     #[test]
     fn default_cmdline_names_no_missing_device() {
         let words: Vec<&str> = DEFAULT_CMDLINE.split(' ').collect();
-        assert!(words.contains(&"data=none"));
+        // /data on the card's partition 2, the image's data partition (as the Pi's card).
+        assert!(words.contains(&"data=mmc0p2"));
         // The Banana Pi's own wallpaper, never the Raspberry Pi's.
         assert!(words.contains(&"wallpaper=banana") && words.contains(&"bootanim"));
         assert!(!words.iter().any(|w| w.starts_with("wallpaper=") && *w != "wallpaper=banana"));
         for w in &words {
             assert!(!w.starts_with("bt=") && !w.starts_with("netdev="), "{w}");
-            assert!(!w.starts_with("data=") || *w == "data=none", "{w}");
+            assert!(!w.starts_with("data=") || *w == "data=mmc0p2", "{w}");
         }
     }
 
@@ -938,9 +964,11 @@ mod tests {
         assert_eq!(start % ALIGN_SECTORS, 0);
         assert!(start >= bl.end_sector() && start >= ALIGN_SECTORS);
         assert_eq!(layout.partition_sectors, BOOT_MIB << 11);
+        assert_eq!(layout.data_start, start + (BOOT_MIB << 11));
+        assert_eq!(layout.data_sectors, DATA_MIB << 11);
         assert_eq!(
             img.len(),
-            (start as usize + (BOOT_MIB as usize) * 2048) * SECTOR
+            (start as usize + ((BOOT_MIB + DATA_MIB) as usize) * 2048) * SECTOR
         );
         // Sector 0: the boot code, then ours.
         assert_eq!(img[..BOOT_CODE], src[..BOOT_CODE]);
@@ -954,7 +982,48 @@ mod tests {
             u32::from_le_bytes(e[12..16].try_into().unwrap()),
             BOOT_MIB << 11
         );
-        assert!(img[462..510].iter().all(|&b| b == 0), "one entry only");
+        // Entry 2: the blank vibeOS data partition right after, LBA only; no third or fourth.
+        let d = &img[462..478];
+        assert_eq!(d[0], 0, "not bootable");
+        assert_eq!(
+            (d[1..4].to_vec(), d[4], d[5..8].to_vec()),
+            (vec![0xfe, 0xff, 0xff], DATA_TYPE, vec![0xfe, 0xff, 0xff])
+        );
+        assert_eq!(
+            u32::from_le_bytes(d[8..12].try_into().unwrap()),
+            layout.data_start
+        );
+        assert_eq!(
+            u32::from_le_bytes(d[12..16].try_into().unwrap()),
+            DATA_MIB << 11
+        );
+        assert!(img[478..510].iter().all(|&b| b == 0), "two entries only");
+        let data = &img[layout.data_start as usize * SECTOR..];
+        assert_eq!(data.len(), (DATA_MIB as usize) << 20);
+        assert!(data.iter().all(|&b| b == 0), "the data partition is blank");
+        // The kernel's rule (vibe-mmc, what the card driver runs): on a card larger than the
+        // image the data partition is the one writable partition and is grown to the end; on a
+        // card of exactly the image's size it is not grown.
+        let s0: [u8; 512] = img[..512].try_into().unwrap();
+        let card = 15_523_840u64;
+        let used: Vec<_> = vibe_mmc::mbr::used(&s0).collect();
+        assert_eq!(used.len(), 2);
+        assert!(!vibe_mmc::mbr::writable(&s0, &used[0], card));
+        assert!(vibe_mmc::mbr::writable(&s0, &used[1], card));
+        let g = vibe_mmc::mbr::plan_grow(&s0, card).unwrap();
+        assert_eq!(
+            (g.index, g.start, g.new_len),
+            (1, layout.data_start as u64, card - layout.data_start as u64)
+        );
+        let grown = vibe_mmc::mbr::grown(&s0, &g);
+        assert!(
+            (0..512).all(|i| grown[i] == s0[i] || (474..478).contains(&i)),
+            "the grow changes the size field only"
+        );
+        assert_eq!(
+            vibe_mmc::mbr::plan_grow(&s0, (img.len() / SECTOR) as u64),
+            None
+        );
         assert_eq!(img[510..512], [0x55, 0xaa]);
         // The chain, byte for byte, then zeros up to the partition.
         assert_eq!(img[SECTOR..bl.end], src[SECTOR..bl.end]);

@@ -1168,6 +1168,21 @@ for this board and boot chain.
 - The M2 Pro's eMMC: manufacturer 0x15, "AJTD4R", MMC 5.1, 14.6 GiB, 8-bit high speed at 52 MHz
   in U-Boot, two 4 MiB boot areas (not write protected) and a 4 MiB RPMB.
 
+- U-Boot's tree names both controllers `amlogic,meson-sm1-mmc` only (Linux's has
+  `amlogic,meson-axg-mmc`); its `max-frequency` for the SD slot is 50 MHz.
+- **After the reset pulse, CLOCK must be the first controller register written** (Linux's probe
+  order: clock, configuration, then START and the interrupt registers). With START, IRQ_EN,
+  STATUS and CFG written first and CLOCK last, the board hung without a word at that point:
+  the pulse leaves CLOCK at its reset value, and a divider of 0 gives the controller no clock.
+- With that order (`kernel/src/drivers/meson_mmc.rs`), read-only: the SD card answers CMD8,
+  is ready after 2 ACMD41 (OCR 0xC0FF_8000), 30253056 blocks, SCR says SD 3.0 with CMD23, 4-bit
+  at 25 MHz (CLOCK 0x1000_0268), ready 58 ms after the stage starts; the eMMC is ready after 2
+  CMD1 (OCR 0xC0FF_8080), EXT_CSD revision 8, 30535680 sectors, card type 0x57, partition
+  configuration 0x10, RST_n function 1, high-speed timing at 50 MHz (CLOCK 0x1000_0254) on an
+  8-bit bus (checked by reading EXT_CSD again), ready in 63 ms. Both pass the read self-check
+  (sector 0 twice, 32 blocks multi-block against single reads); the interrupt (INTID 222 / 223)
+  arrives.
+
 ### Loading a test kernel without touching the card
 
 `reboot` in RustPi's serial shell resets the board (PSCI); a key during U-Boot's two-second
@@ -1177,6 +1192,14 @@ ${ramdisk_addr_r} system.img`, `setenv bootargs ...`, `booti ${kernel_addr_r}
 ${ramdisk_addr_r}:${filesize} ${fdtcontroladdr}` (0x0808_0000, 0x1300_0000; the tree is at
 0x7BF1_C540). This U-Boot has `tftpboot`, `pxe`, `loadb`/`loadx`/`loady` and `ums`, but no
 `wget`, `tftpsrv` or `fastboot`: the PC must accept the TFTP request (inbound UDP 69).
+
+A test kernel that hangs would need a hand on the power plug. The SoC's watchdog
+(`amlogic,meson-gxbb-wdt`, 0xFFD0_F0D0) avoids that: before `booti`, `mw.l ffd0f0d8 MS` (the
+timeout in milliseconds, at most 0xFFFF), `mw.l ffd0f0dc 0` (clear the counter), `mw.l ffd0f0d0
+03245dc0` (24 MHz / 24000, reset enable, clock, enable). RustPi does not service it, so the board
+resets MS later whatever the kernel does and then boots the card's own kernel. Seen: armed for
+8 s at the U-Boot prompt, the board was back in U-Boot 11 s later. (The firmware leaves CTRL =
+0x0160_5DBF and TCNT = 5000 after a PSCI reset.)
 
 ## Sources
 

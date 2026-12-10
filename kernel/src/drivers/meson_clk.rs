@@ -56,6 +56,11 @@ pub const RNG0: Gate = Gate::new(HHI_GCLK_MPEG0, 12);
 /// from the always-on 24 MHz crystal and have no gate. Linux marks it `CLK_IGNORE_UNUSED`.
 pub const USB: Gate = Gate::new(HHI_GCLK_MPEG1, 26);
 
+/// The SD/eMMC controllers' bus clocks (Linux `CLKID_SD_EMMC_B`/`_C`): the microSD slot at
+/// 0xFFE0_5000 and the eMMC at 0xFFE0_7000 (`docs/bpi-m5-net-mmc.md` B.1).
+pub const SD_EMMC_B: Gate = Gate::new(HHI_GCLK_MPEG0, 25);
+pub const SD_EMMC_C: Gate = Gate::new(HHI_GCLK_MPEG0, 26);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClkError {
     /// No enabled, mappable `amlogic,meson-gx-hhi-sysctrl` node (not an Amlogic board).

@@ -54,6 +54,11 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "sdhost",
         run: crate::drivers::sdhost::init,
     },
+    // The BPI-M5's SD slot (mmc0, /data) and eMMC (mmc1). Silent elsewhere.
+    InitStage {
+        name: "meson-mmc",
+        run: crate::drivers::meson_mmc::init,
+    },
     InitStage {
         name: "wifi",
         run: crate::drivers::wifi::init,

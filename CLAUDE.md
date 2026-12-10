@@ -44,6 +44,12 @@ libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standar
                              host-tested against the specification); the kernel's USB host stack in
                              `kernel/src/drivers/usb/` uses it: the host-controller interface `hcd.rs`, the Pi's
                              DWC2 behind it (`dwc2_hcd.rs`), and xHCI (`xhci/`)
+libs/mmc/      vibe-mmc      SD/eMMC protocol (pure library, no alloc): commands, CID/CSD/SCR/EXT_CSD, the SD and
+                             eMMC initialisation sequences, block I/O with stop and busy wait, recovery, the read
+                             self-check, the MBR rule for vibeOS data partitions (type 0xDA) and their first-boot
+                             grow, the Amlogic `meson-gx-mmc` register words; simulated cards in its tests. The
+                             kernel's `drivers/mmc.rs` registers cards with it, behind the Pi's `sdhost.rs` and
+                             the Banana Pi's `meson_mmc.rs`
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
                              `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
@@ -122,7 +128,7 @@ firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto 
                              image's /lib/firmware/brcm
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -167,9 +173,9 @@ only on context switch between user threads.
   cannot reach the UART (RAM in its 1 GiB block: the Pi, the BPI-M5) it is mapped as one device page right
   after the early map is narrowed (`console::early_attach`), so output is live before `mm::init`.
 - Banana Pi BPI-M5 (Amlogic S905X3; work in progress, no QEMU model): booted by mainline U-Boot's `booti`
-  with U-Boot's own device tree; console, entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`) and
-  USB so far. Facts with their sources: `docs/bpi-m5-port.md`, `docs/bpi-m5-usb.md`; user guide:
-  `docs/bpi-m5.md`. The same image runs the BPI-M2 Pro (same SoC and USB wiring).
+  with U-Boot's own device tree; console, entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`),
+  USB and the SD slot and eMMC so far. Facts with their sources and what the board showed:
+  `docs/bpi-m5-port.md`, `docs/bpi-m5-usb.md`, `docs/bpi-m5-net-mmc.md`; user guide: `docs/bpi-m5.md`. The same image runs the BPI-M2 Pro (same SoC and USB wiring).
 - USB host controllers (`kernel/src/drivers/usb/mod.rs` picks one per machine: a host-mode DWC2 in the
   tree, else the DWC3, else a PCI xHCI): the Pi's DWC2; xHCI (`usb/xhci/`) on PCI (QEMU `qemu-xhci`,
   `cargo xtask run --usb [--usb-disk FILE]`: hub, keyboard, tablet, optional mouse and stick in place of
@@ -180,6 +186,16 @@ only on context switch between user threads.
   bounce buffers with cache maintenance (`xhci=noncoherent` forces that path on QEMU). The bus and class
   drivers reach a controller only through `usb/hcd.rs`; SuperSpeed hubs are refused (their USB 2 half
   works).
+- SD cards and eMMC (`kernel/src/drivers/mmc.rs` on `vibe-mmc`): the Pi's SDHOST (`sdhost.rs`) and the
+  Banana Pi's `meson-gx-mmc` (`meson_mmc.rs`: `amlogic,meson-axg-mmc` or U-Boot's
+  `amlogic,meson-sm1-mmc`; the SD slot is `mmc0`, the eMMC `mmc1`; commands complete by interrupt, data
+  goes through a bounce buffer with cache maintenance; after the controller's reset pulse the clock
+  word is written before anything else, or the board hangs). A whole card is read-only; only MBR
+  partitions of type 0xDA are writable (`mmcNpK`, the vibeOS data volume), on the Banana Pi only after
+  a read self-check, and the controller refuses writes outside them; a blank last data partition is
+  grown to the end of the card at first boot. Never touched: the signal voltage, an eMMC's boot areas.
+  Boot argument `mmc=ro,hs,nocd,noreset,phase270,nosd,noemmc` (Banana Pi; `ro`: nothing is written).
+  A `data=mmc…` device that is not there is final: no `/data`, no wait.
 - PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every
@@ -642,7 +658,8 @@ cargo xtask rpi3-flash /dev/sdX   # build it and write it to a removable, unmoun
 cargo xtask bpi-m5-sd DIR    # Banana Pi BPI-M5 (WIP): extlinux/extlinux.conf + rustpi/{Image,system.img} for a card
                              # that already boots mainline U-Boot (docs/bpi-m5.md); U-Boot's own device tree
 cargo xtask bpi-m5-image --bootloader FILE   # BPI-M5 card image rustpi-bpi-m5.img(.gz): the user's boot chain
-                             # (Armbian .img/.img.xz, card dump or u-boot.bin.sd.bin; never in the repo) + FAT32 boot partition
+                             # (Armbian .img/.img.xz, card dump or u-boot.bin.sd.bin; never in the repo) + FAT32 boot
+                             # partition + a blank vibeOS data partition (type 0xda, grown and formatted at first boot)
 cargo xtask input --pi HOST "move 35 1047; click; type settings; key enter"   # mouse/keyboard for a board built
                              # with --remote-input (compositor debug server, port 7070, no authentication)
 cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222) forwarded; authorizes FILE.pub

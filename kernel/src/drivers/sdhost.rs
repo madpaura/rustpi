@@ -1,36 +1,28 @@
 //! SD card on the BCM2835 "SDHOST" controller (`brcm,bcm2835-sdhost`): the Raspberry Pi 3's
 //! card slot. (The other SD controller, the Arasan SDHCI, is wired to the WiFi chip.)
 //!
-//! Protocol (SD Physical Layer Simplified Specification): reset (CMD0), interface condition
-//! (CMD8), power-up with ACMD41 until the card is ready (and says whether it is SDHC/SDXC: block
-//! addressing), card ID (CMD2), relative address (CMD3), capacity from the CSD (CMD9), select
-//! (CMD7), 4-bit bus (ACMD6), then 512-byte block reads (CMD17/18) and writes (CMD24/25), multi-
-//! block transfers ended with CMD12. Data moves through the controller's 16-word FIFO by the CPU
-//! (programmed I/O).
+//! This file is the controller: its registers, handshakes and quirks, behind the `vibe-mmc`
+//! library's [`vibe_mmc::Host`] trait. The protocol (SD Physical Layer Simplified
+//! Specification: CMD0, CMD8, ACMD41, CMD2, CMD3, CMD9, CMD7, ACMD6, 512-byte block reads and
+//! writes with CMD17/18/24/25, multi-block transfers ended with CMD12) is the library's
+//! ([`vibe_mmc::init::init_sd`], [`vibe_mmc::io`]), and what the card holds is registered by
+//! [`super::mmc`] (the safety rules of the card's contents are there). Data moves through the
+//! controller's 16-word FIFO by the CPU (programmed I/O).
 //!
 //! Waiting: the controller's handshakes (command accepted, FIFO data, write busy) are polled —
 //! a spin of at most 200 us, then 1 ms sleeps — rather than taken as interrupts: a command takes
 //! microseconds at 25 MHz and a FIFO refill a few, so the spin almost always wins, and a slow
 //! card costs sleeps, never a spinning CPU.
-//!
-//! Safety of the card's contents: the whole card is registered **read-only** (`mmc0`), so
-//! nothing generic (the data-disk probe, which formats blank devices) can write it. Only MBR
-//! partitions of type 0xDA ("non-filesystem data", used by vibeOS for its data volume) are
-//! registered writable (`mmc0pN`). A card without one is only ever read. One exception: a
-//! flashed RustPi image's data partition, while still blank and last on the card, has its MBR
-//! entry extended to the end of the card at first boot (`grow_data_partition`).
 
-use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use core::time::Duration;
 
+use vibe_mmc::{Buf, Error, Request, Resp};
+
 use super::bcm2835_gpio::{self, Function};
-use super::block::{self, BlockDevice, BlockError};
+use super::mmc::{self, CardHost, MmcCard, Policy};
 use crate::dtb;
 use crate::mm::mmio::MmioRegion;
-use crate::sync::Mutex;
 use crate::time::Instant;
 use crate::{info, mm, sched, warn};
 
@@ -83,24 +75,53 @@ const EDM_WRITE_THRESHOLD_SHIFT: u32 = 9;
 const EDM_THRESHOLD_MASK: u32 = 0x1f;
 const FIFO_WORDS: u32 = 16;
 
-const BLOCK: usize = 512;
 /// Blocks per command (SDHBLC has 9 bits).
-const MAX_BLOCKS: usize = 128;
+const MAX_BLOCKS: u32 = 128;
 const INIT_HZ: u32 = 400_000;
 const DATA_HZ: u32 = 25_000_000;
 const CMD_TIMEOUT: Duration = Duration::from_millis(500);
 const DATA_TIMEOUT: Duration = Duration::from_millis(1000);
 
+/// The card protocol's settings for this slot: default speed at 25 MHz, 4 bits, no SCR, the
+/// card's ACMD41 polled for up to 1 s.
+const CONFIG: vibe_mmc::Config = vibe_mmc::Config {
+    max_hz: DATA_HZ,
+    bus_width: 4,
+    high_speed: false,
+    read_scr: false,
+    op_cond_timeout_ms: 1000,
+    op_cond_period_us: 1000,
+    mmc_rca: 1,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SdError {
-    /// The card did not answer (no card, or not this command).
+enum SdError {
+    /// The card did not answer the command.
     Timeout,
+    /// The card stayed busy (DAT0) past the data timeout.
+    BusyTimeout,
+    /// The FIFO did not move in time.
+    DataTimeout,
     /// CRC, FIFO or other transfer error (`SDHSTS` bits).
     Transfer(u32),
     /// The controller never accepted or finished the command.
     Stuck,
-    /// The card is not one we can drive (no SD answer to ACMD41, bad CSD).
-    Unsupported,
+}
+
+impl From<SdError> for Error {
+    fn from(e: SdError) -> Error {
+        match e {
+            SdError::Timeout => Error::NoResponse,
+            SdError::BusyTimeout => Error::Busy,
+            SdError::DataTimeout => Error::DataTimeout,
+            SdError::Transfer(st) if st & HSTS_CMD_TIME_OUT != 0 => Error::NoResponse,
+            SdError::Transfer(st) if st & HSTS_CRC7 != 0 => Error::ResponseCrc,
+            SdError::Transfer(st) if st & HSTS_CRC16 != 0 => Error::DataCrc,
+            SdError::Transfer(st) if st & HSTS_REW_TIME_OUT != 0 => Error::DataTimeout,
+            SdError::Transfer(st) => Error::Controller(st),
+            SdError::Stuck => Error::Controller(0),
+        }
+    }
 }
 
 /// Response kinds (they select the SDCMD flags).
@@ -115,6 +136,24 @@ enum Rsp {
     Busy,
     /// 136-bit (R2: CID, CSD).
     Long,
+}
+
+impl From<Resp> for Rsp {
+    fn from(r: Resp) -> Rsp {
+        match r {
+            Resp::None => Rsp::None,
+            Resp::R1b => Rsp::Busy,
+            Resp::R2 => Rsp::Long,
+            Resp::R3 => Rsp::Short { crc: false },
+            Resp::R1 | Resp::R6 | Resp::R7 => Rsp::Short { crc: true },
+        }
+    }
+}
+
+/// A buffer for the FIFO: filled from it (read) or emptied into it (write).
+enum Pio<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
 }
 
 struct Host {
@@ -143,12 +182,13 @@ fn wait(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 impl Host {
-    fn set_clock(&self, hz: u32) {
-        // f = core / (div + 2)
+    /// f = core / (div + 2); returns f.
+    fn set_clock(&self, hz: u32) -> u32 {
         let div = (self.core_hz.div_ceil(hz.max(1)))
             .saturating_sub(2)
             .min(0x7ff);
         self.regs.write32(SDCDIV, div);
+        self.core_hz / (div + 2)
     }
 
     fn reset(&mut self) {
@@ -214,23 +254,21 @@ impl Host {
             let ok = wait(DATA_TIMEOUT, || r.read32(SDHSTS) & HSTS_BUSY_IRPT != 0);
             r.write32(SDHSTS, HSTS_BUSY_IRPT);
             if !ok {
-                return Err(SdError::Timeout);
+                return Err(SdError::BusyTimeout);
             }
         }
         let v = |i: usize| r.read32(SDRSP0 + 4 * i);
         Ok([v(0), v(1), v(2), v(3)])
     }
 
-    /// An application command (CMD55 first).
-    fn acmd(&self, rca: u32, idx: u32, arg: u32, rsp: Rsp) -> Result<[u32; 4], SdError> {
-        self.cmd(55, rca << 16, Rsp::Short { crc: true }, 0)?;
-        self.cmd(idx, arg, rsp, 0)
-    }
-
-    /// Moves `buf.len()` bytes through the FIFO after a read or write command.
-    fn pio(&self, buf: &mut [u8], write: bool) -> Result<(), SdError> {
+    /// Moves the buffer's bytes through the FIFO after a read or write command.
+    fn pio(&self, mut buf: Pio<'_>) -> Result<(), SdError> {
         let r = &self.regs;
-        let words = buf.len() / 4;
+        let (write, len) = match &buf {
+            Pio::Read(b) => (false, b.len()),
+            Pio::Write(b) => (true, b.len()),
+        };
+        let words = len / 4;
         let mut i = 0;
         while i < words {
             let st = r.read32(SDHSTS);
@@ -251,7 +289,7 @@ impl Host {
                         || r.read32(SDHSTS) & (HSTS_ERRORS | HSTS_DATA_FLAG) != 0
                 });
                 if !ok {
-                    return Err(SdError::Timeout);
+                    return Err(SdError::DataTimeout);
                 }
                 if write || (r.read32(SDEDM) >> EDM_FIFO_LEVEL_SHIFT) & 0x1f > 0 {
                     continue;
@@ -259,307 +297,141 @@ impl Host {
                 // DATA_FLAG with an empty FIFO level (some revisions): take one word.
             }
             for _ in 0..n.clamp(1, words - i) {
-                let b = &mut buf[i * 4..i * 4 + 4];
-                if write {
-                    r.write32(SDDATA, u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                } else {
-                    b.copy_from_slice(&r.read32(SDDATA).to_le_bytes());
+                match &mut buf {
+                    Pio::Write(b) => {
+                        let b = &b[i * 4..i * 4 + 4];
+                        r.write32(SDDATA, u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    }
+                    Pio::Read(b) => {
+                        b[i * 4..i * 4 + 4].copy_from_slice(&r.read32(SDDATA).to_le_bytes());
+                    }
                 }
                 i += 1;
             }
         }
         Ok(())
     }
-}
 
-pub struct SdCard {
-    host: Mutex<Host>,
-    rca: u32,
-    /// SDHC/SDXC: block addresses (else byte addresses).
-    block_addressed: bool,
-    blocks: u64,
-}
-
-impl SdCard {
-    fn transfer(&self, lba: u64, buf: &mut [u8], write: bool) -> Result<(), BlockError> {
-        let host = self.host.lock();
-        for (k, chunk) in buf.chunks_mut(MAX_BLOCKS * BLOCK).enumerate() {
-            let at = lba + (k * MAX_BLOCKS) as u64;
-            let n = chunk.len() / BLOCK;
-            let arg = if self.block_addressed {
-                at
-            } else {
-                at * BLOCK as u64
-            };
-            let arg = u32::try_from(arg).map_err(|_| BlockError::OutOfRange)?;
-            let r = &host.regs;
-            r.write32(SDHBCT, BLOCK as u32);
-            r.write32(SDHBLC, n as u32);
-            let (idx, dir) = match (write, n > 1) {
-                (false, false) => (17, CMD_READ),
-                (false, true) => (18, CMD_READ),
-                (true, false) => (24, CMD_WRITE),
-                (true, true) => (25, CMD_WRITE),
-            };
-            let mut res = host
-                .cmd(idx, arg, Rsp::Short { crc: true }, dir)
-                .and_then(|_| host.pio(chunk, write));
-            // A multi-block write: the FIFO filled is not the blocks sent. The stop must wait
-            // until the controller has sent the last block (its FIFO empty, the card's CRC
-            // status in, the state machine waiting for a next block, or idle), as Linux's
-            // driver waits for the last block's interrupt: a stop sent earlier makes the card
-            // drop the block in flight, silently. QEMU's controller is idle at once.
-            if write && n > 1 && res.is_ok() {
-                let sent = wait(DATA_TIMEOUT, || {
-                    let edm = r.read32(SDEDM);
-                    let fsm = edm & EDM_FSM_MASK;
-                    ((edm >> EDM_FIFO_LEVEL_SHIFT) & 0x1f == 0
-                        && (fsm == EDM_FSM_WRITESTART1 || fsm == EDM_FSM_DATAMODE))
-                        || r.read32(SDHSTS) & HSTS_ERRORS != 0
-                });
-                let st = r.read32(SDHSTS);
-                if st & HSTS_ERRORS != 0 {
-                    r.write32(SDHSTS, HSTS_CLEAR);
-                    res = Err(SdError::Transfer(st));
-                } else if !sent {
-                    warn!("sd: write at {} not sent (state {:#x})", at, r.read32(SDEDM) & EDM_FSM_MASK);
-                    res = Err(SdError::Stuck);
-                }
-            }
-            // A multi-block transfer goes on until the card is told to stop (CMD12): stop, then
-            // wait for the controller to settle. (On a real Pi 3 the controller stays in its read
-            // state until the stop; QEMU's goes idle once the count is done.)
-            let stop = if n > 1 {
-                host.cmd(12, 0, Rsp::Busy, 0).map(|_| ())
-            } else {
-                Ok(())
-            };
-            // Data end: the controller back in data mode (the last CRC / busy done). A write
-            // can leave it waiting for a next block: Linux forces data mode then, as here.
-            let done = wait(DATA_TIMEOUT, || {
+    /// A data command, its FIFO transfer and its stop, as one request.
+    fn transfer(
+        &self,
+        cmd: vibe_mmc::Command,
+        data: vibe_mmc::Data<'_>,
+        stop: Option<vibe_mmc::Command>,
+    ) -> Result<[u32; 4], Error> {
+        let r = &self.regs;
+        let n = data.blocks();
+        let write = data.is_write();
+        r.write32(SDHBCT, data.block_size);
+        r.write32(SDHBLC, n);
+        let dir = if write { CMD_WRITE } else { CMD_READ };
+        let buf = match data.buf {
+            Buf::Read(b) => Pio::Read(b),
+            Buf::Write(b) => Pio::Write(b),
+        };
+        let mut res = self
+            .cmd(cmd.index as u32, cmd.arg, cmd.resp.into(), dir)
+            .and_then(|resp| self.pio(buf).map(|_| resp));
+        // A multi-block write: the FIFO filled is not the blocks sent. The stop must wait
+        // until the controller has sent the last block (its FIFO empty, the card's CRC
+        // status in, the state machine waiting for a next block, or idle), as Linux's
+        // driver waits for the last block's interrupt: a stop sent earlier makes the card
+        // drop the block in flight, silently. QEMU's controller is idle at once.
+        if write && n > 1 && res.is_ok() {
+            let sent = wait(DATA_TIMEOUT, || {
                 let edm = r.read32(SDEDM);
-                match edm & EDM_FSM_MASK {
-                    EDM_FSM_DATAMODE => true,
-                    EDM_FSM_WRITESTART1 if write => {
-                        r.write32(SDEDM, edm | EDM_FORCE_DATA_MODE);
-                        true
-                    }
-                    _ => false,
-                }
+                let fsm = edm & EDM_FSM_MASK;
+                ((edm >> EDM_FIFO_LEVEL_SHIFT) & 0x1f == 0
+                    && (fsm == EDM_FSM_WRITESTART1 || fsm == EDM_FSM_DATAMODE))
+                    || r.read32(SDHSTS) & HSTS_ERRORS != 0
             });
-            if write {
-                // Until the card has programmed the blocks (CMD13: ready for data).
-                wait(DATA_TIMEOUT, || {
-                    host.cmd(13, self.rca << 16, Rsp::Short { crc: true }, 0)
-                        .is_ok_and(|s| s[0] & (1 << 8) != 0)
-                });
-            }
-            if let Err(e) = res.and(stop) {
+            let st = r.read32(SDHSTS);
+            if st & HSTS_ERRORS != 0 {
+                r.write32(SDHSTS, HSTS_CLEAR);
+                res = Err(SdError::Transfer(st));
+            } else if !sent {
                 warn!(
-                    "sd: {} {} block(s) at {}: {:?}",
-                    if write { "write" } else { "read" },
+                    "sd: write of {} blocks not sent (state {:#x})",
                     n,
-                    at,
-                    e
+                    r.read32(SDEDM) & EDM_FSM_MASK
                 );
-                return Err(BlockError::Io);
-            }
-            if !done {
-                warn!("sd: transfer at {} did not finish", at);
-                return Err(BlockError::Io);
+                res = Err(SdError::Stuck);
             }
         }
-        Ok(())
-    }
-}
-
-/// The whole card, read-only (see the module docs).
-struct Whole(Arc<SdCard>);
-
-impl BlockDevice for Whole {
-    fn name(&self) -> &str {
-        "mmc0"
-    }
-    fn block_size(&self) -> usize {
-        BLOCK
-    }
-    fn num_blocks(&self) -> u64 {
-        self.0.blocks
-    }
-    fn read_only(&self) -> bool {
-        true
-    }
-    fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        block::check_range(self, lba, buf.len())?;
-        self.0.transfer(lba, buf, false)
-    }
-    fn write_blocks(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlockError> {
-        Err(BlockError::ReadOnly)
-    }
-    fn flush(&self) -> Result<(), BlockError> {
-        Ok(())
-    }
-}
-
-/// A vibeOS data partition (MBR type 0xDA), writable.
-struct DataPart {
-    card: Arc<SdCard>,
-    name: String,
-    start: u64,
-    blocks: u64,
-}
-
-impl BlockDevice for DataPart {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn block_size(&self) -> usize {
-        BLOCK
-    }
-    fn num_blocks(&self) -> u64 {
-        self.blocks
-    }
-    fn read_only(&self) -> bool {
-        false
-    }
-    fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        block::check_range(self, lba, buf.len())?;
-        self.card.transfer(self.start + lba, buf, false)
-    }
-    fn write_blocks(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
-        block::check_range(self, lba, buf.len())?;
-        // The transfer engine wants a mutable buffer for both directions.
-        let mut copy = buf.to_vec();
-        self.card.transfer(self.start + lba, &mut copy, true)
-    }
-    fn flush(&self) -> Result<(), BlockError> {
-        // Writes return once the card reports the blocks programmed (CMD13).
-        Ok(())
-    }
-}
-
-/// MBR type vibeOS uses for its data volume on an SD card ("non-filesystem data").
-pub const MBR_VIBE_DATA: u8 = 0xda;
-
-fn init_card(host: &mut Host) -> Result<(u32, bool, u64), SdError> {
-    host.reset();
-    host.cmd(0, 0, Rsp::None, 0)?;
-    sched::sleep(Duration::from_millis(2));
-    // CMD8: 2.7-3.6 V, check pattern 0xaa. No answer: a version 1 card.
-    let v2 = match host.cmd(8, 0x1aa, Rsp::Short { crc: true }, 0) {
-        Ok(r) if r[0] & 0xfff == 0x1aa => true,
-        Ok(_) => return Err(SdError::Unsupported),
-        Err(SdError::Timeout) => false,
-        Err(e) => return Err(e),
-    };
-    let hcs = if v2 { 1 << 30 } else { 0 };
-    let mut ocr = 0;
-    let mut answered = false;
-    let ready = wait(Duration::from_secs(1), || {
-        match host.acmd(0, 41, hcs | 0x00ff_8000, Rsp::Short { crc: false }) {
-            Ok(r) => {
-                answered = true;
-                ocr = r[0];
-                ocr & (1 << 31) != 0
+        // A multi-block transfer goes on until the card is told to stop (CMD12): stop, then
+        // wait for the controller to settle. (On a real Pi 3 the controller stays in its read
+        // state until the stop; QEMU's goes idle once the count is done.)
+        let stopped = match stop {
+            Some(s) => self
+                .cmd(s.index as u32, s.arg, s.resp.into(), 0)
+                .map(|_| ()),
+            None => Ok(()),
+        };
+        // Data end: the controller back in data mode (the last CRC / busy done). A write
+        // can leave it waiting for a next block: Linux forces data mode then, as here.
+        let done = wait(DATA_TIMEOUT, || {
+            let edm = r.read32(SDEDM);
+            match edm & EDM_FSM_MASK {
+                EDM_FSM_DATAMODE => true,
+                EDM_FSM_WRITESTART1 if write => {
+                    r.write32(SDEDM, edm | EDM_FORCE_DATA_MODE);
+                    true
+                }
+                _ => false,
             }
-            Err(_) => false,
-        }
-    });
-    if !ready {
-        // Nothing answered at all: an empty slot (or not an SD card).
-        return Err(if answered {
-            SdError::Unsupported
-        } else {
-            SdError::Timeout
         });
-    }
-    let block_addressed = ocr & (1 << 30) != 0;
-    host.cmd(2, 0, Rsp::Long, 0)?;
-    let rca = host.cmd(3, 0, Rsp::Short { crc: true }, 0)?[0] >> 16;
-    let csd = host.cmd(9, rca << 16, Rsp::Long, 0)?;
-    let blocks = csd_blocks(&csd).ok_or(SdError::Unsupported)?;
-    host.cmd(7, rca << 16, Rsp::Busy, 0)?;
-    // 4-bit bus.
-    host.acmd(rca, 6, 2, Rsp::Short { crc: true })?;
-    host.hcfg |= HCFG_WIDE_EXT_BUS;
-    host.regs.write32(SDHCFG, host.hcfg);
-    if !block_addressed {
-        host.cmd(16, BLOCK as u32, Rsp::Short { crc: true }, 0)?;
-    }
-    host.set_clock(DATA_HZ);
-    Ok((rca, block_addressed, blocks))
-}
-
-/// Capacity in 512-byte blocks from a CSD (`r[3]` = bits 127..96).
-fn csd_blocks(r: &[u32; 4]) -> Option<u64> {
-    let csd = (r[3] as u128) << 96 | (r[2] as u128) << 64 | (r[1] as u128) << 32 | r[0] as u128;
-    let bits = |hi: u32, lo: u32| ((csd >> lo) & ((1u128 << (hi - lo + 1)) - 1)) as u64;
-    match bits(127, 126) {
-        // CSD 2.0 (SDHC/SDXC): (C_SIZE + 1) * 512 KiB.
-        1 => Some((bits(69, 48) + 1) * 1024),
-        // CSD 1.0: (C_SIZE + 1) * 2^(C_SIZE_MULT + 2) blocks of 2^READ_BL_LEN bytes.
-        0 => {
-            let bytes = (bits(73, 62) + 1) << (bits(49, 47) + 2) << bits(83, 80);
-            Some(bytes / BLOCK as u64)
+        let resp = res.and_then(|resp| stopped.map(|_| resp))?;
+        if !done {
+            warn!("sd: transfer of {} blocks did not finish", n);
+            return Err(Error::Controller(r.read32(SDEDM)));
         }
-        _ => None,
+        Ok(resp)
     }
 }
 
-/// `(type, first block, blocks)` of MBR entry `i`.
-fn mbr_entry(mbr: &[u8], i: usize) -> (u8, u64, u64) {
-    let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
-    let w = |o: usize| u32::from_le_bytes([e[o], e[o + 1], e[o + 2], e[o + 3]]) as u64;
-    (e[4], w(8), w(12))
-}
-
-/// First boot of a flashed card image: its vibeOS data partition is small (images stay small)
-/// and blank. When it is the last partition, still blank (both vibe-fs superblock slots, the
-/// first 8 KiB, all zeros: never formatted) and the card has room after it, its MBR entry is
-/// extended to the end of the card (at most 2 TiB, the MBR limit) before it is registered, so
-/// the volume formatted on it fills the card. The only write the driver makes outside a data
-/// partition, and only to that entry.
-fn grow_data_partition(card: &SdCard, mbr: &mut [u8], blocks: u64) {
-    let used: alloc::vec::Vec<(usize, u8, u64, u64)> = (0..4)
-        .map(|i| {
-            let (ty, start, len) = mbr_entry(mbr, i);
-            (i, ty, start, len)
-        })
-        .filter(|&(_, ty, _, len)| ty != 0 && len != 0)
-        .collect();
-    let Some(&(i, ty, start, len)) = used.iter().max_by_key(|&&(_, _, start, _)| start) else {
-        return;
-    };
-    let end = start.saturating_add(len);
-    let new_len = blocks.saturating_sub(start).min(u32::MAX as u64);
-    // Not worth a write for less than 1 MiB; never shrink, never overlap another partition.
-    if ty != MBR_VIBE_DATA || end > blocks || new_len < len + 2048 {
-        return;
-    }
-    let mut head = vec![0u8; 16 * BLOCK];
-    if card.transfer(start, &mut head, false).is_err() || head.iter().any(|&b| b != 0) {
-        return;
-    }
-    let off = 446 + 16 * i;
-    let mut grown = mbr.to_vec();
-    grown[off + 12..off + 16].copy_from_slice(&(new_len as u32).to_le_bytes());
-    // CHS end: "beyond CHS", LBA only.
-    grown[off + 5..off + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
-    let mut write = grown.clone();
-    match card.transfer(0, &mut write, true) {
-        Ok(()) => {
-            mbr.copy_from_slice(&grown);
-            info!(
-                "sd: data partition {} grown from {} MiB to {} MiB to fill the card",
-                i + 1,
-                len / 2048,
-                new_len / 2048
-            );
+impl vibe_mmc::Host for Host {
+    fn request(&mut self, req: Request<'_>) -> Result<[u32; 4], Error> {
+        let Request { cmd, data, stop } = req;
+        match data {
+            Some(d) => self.transfer(cmd, d, stop),
+            None => {
+                let r = self.cmd(cmd.index as u32, cmd.arg, cmd.resp.into(), 0)?;
+                if let Some(s) = stop {
+                    self.cmd(s.index as u32, s.arg, s.resp.into(), 0)?;
+                }
+                Ok(r)
+            }
         }
-        // Registered at its old size.
-        Err(err) => warn!("sd: cannot grow data partition {}: {:?}", i + 1, err),
+    }
+
+    fn set_clock(&mut self, hz: u32) -> u32 {
+        Host::set_clock(self, hz)
+    }
+
+    fn set_bus_width(&mut self, bits: u8) {
+        if bits >= 4 {
+            self.hcfg |= HCFG_WIDE_EXT_BUS;
+        } else {
+            self.hcfg &= !HCFG_WIDE_EXT_BUS;
+        }
+        self.regs.write32(SDHCFG, self.hcfg);
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        sched::sleep(Duration::from_micros(us as u64));
+    }
+
+    fn now_us(&mut self) -> u64 {
+        Instant::now().as_nanos() / 1000
+    }
+
+    fn max_blocks(&self) -> u32 {
+        MAX_BLOCKS
     }
 }
+
+/// No write fence beyond the block devices' own (see [`super::mmc`]).
+impl CardHost for Host {}
 
 /// Finds the controller, brings up the card and registers it (late init, after the mailbox:
 /// the clock divider needs the core clock). Thread context.
@@ -587,75 +459,36 @@ pub fn init() {
         hcfg: 0,
     };
     let t = Instant::now();
-    let (rca, block_addressed, blocks) = match init_card(&mut host) {
-        Ok(v) => v,
-        Err(SdError::Timeout) => {
+    host.reset();
+    let card = match vibe_mmc::init::init_sd(&mut host, &CONFIG, &mut |_| {}) {
+        Ok(c) => c,
+        Err(e) if e.no_card() => {
             info!("sd: no card");
             return;
         }
         Err(e) => {
-            warn!("sd: card not usable: {:?}", e);
+            warn!("sd: card not usable: {}", e);
             return;
         }
     };
-    let card = Arc::new(SdCard {
-        host: Mutex::new(host),
-        rca,
-        block_addressed,
-        blocks,
-    });
+    let blocks = card.blocks;
     crate::hwinfo::set(
         "storage.sd_card",
-        &alloc::format!(
-            "{} MiB ({})",
-            blocks / 2048,
-            if block_addressed { "SDHC/SDXC" } else { "SDSC" }
-        ),
+        &alloc::format!("{} MiB ({})", blocks / 2048, card.kind_name()),
     );
     info!(
         "sd: card of {} MiB ({}), ready in {} ms",
         blocks / 2048,
-        if block_addressed { "SDHC/SDXC" } else { "SDSC" },
+        card.kind_name(),
         t.elapsed().as_millis()
     );
-    block::register(Arc::new(Whole(card.clone())));
-    let mut mbr = vec![0u8; BLOCK];
-    if card.transfer(0, &mut mbr, false).is_err() || mbr[510..512] != [0x55, 0xaa] {
-        info!("sd: no MBR partition table");
-        return;
-    }
-    grow_data_partition(&card, &mut mbr, blocks);
-    for i in 0..4 {
-        let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
-        let ty = e[4];
-        let start = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64;
-        let len = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
-        if ty == 0 || len == 0 {
-            continue;
-        }
-        let kind = match ty {
-            0x0b | 0x0c => "FAT32",
-            0x0e | 0x06 => "FAT16",
-            0x83 => "Linux",
-            0xee => "GPT protective",
-            MBR_VIBE_DATA => "vibeOS data",
-            _ => "other",
-        };
-        info!(
-            "sd: partition {}: type {:#04x} ({}), {} MiB at block {}",
-            i + 1,
-            ty,
-            kind,
-            len / 2048,
-            start
-        );
-        if ty == MBR_VIBE_DATA && start.checked_add(len).is_some_and(|e| e <= blocks) {
-            block::register(Arc::new(DataPart {
-                card: card.clone(),
-                name: format!("mmc0p{}", i + 1),
-                start,
-                blocks: len,
-            }));
-        }
-    }
+    let card = Arc::new(MmcCard::new(host, card, "mmc0", "sd", 0));
+    mmc::register(
+        card,
+        Policy {
+            writes: true,
+            grow: true,
+            retries: 0,
+        },
+    );
 }

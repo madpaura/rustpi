@@ -100,7 +100,7 @@ fn decode_irq(parent: Option<&Node>, cells: &[u32]) -> Option<IrqSpec> {
 }
 
 /// The `index`th interrupt of `node`, decoded through its interrupt parent (see [`decode_irq`]).
-pub fn irq_spec(fdt: &Fdt, node: &Node, index: usize) -> Option<IrqSpec> {
+pub fn irq_spec(fdt: &vibe_fdt::Fdt<'_>, node: &Node, index: usize) -> Option<IrqSpec> {
     fdt.interrupt_specs(node)
         .nth(index)
         .and_then(|raw| decode_irq(raw.parent.as_ref(), raw.cells()))
@@ -111,7 +111,7 @@ pub fn irq_spec(fdt: &Fdt, node: &Node, index: usize) -> Option<IrqSpec> {
 /// with an empty one, the bus address is the physical address (the device tree's rule). The
 /// Raspberry Pi's 0xc000_0000 alias (the uncached view the VideoCore and its USB controller use)
 /// comes from its `/soc` `dma-ranges`, in the firmware's tree and in xtask's (`rpi3::tree`).
-pub fn dma_address(fdt: &Fdt, node: &Node, pa: u64) -> Option<u64> {
+pub fn dma_address(fdt: &vibe_fdt::Fdt<'_>, node: &Node, pa: u64) -> Option<u64> {
     let bus = fdt.parent_of(node)?;
     let ranges = match bus.prop("dma-ranges") {
         None | Some([]) => return Some(pa),

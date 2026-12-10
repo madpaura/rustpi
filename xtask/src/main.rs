@@ -1037,7 +1037,7 @@ fn bpi_m5_image(args: &[String]) -> Result<ExitCode, String> {
     eprintln!("xtask: layout:");
     eprintln!(
         "xtask:   sector 0      bytes 0..{} boot code (from the file), {}..444 disk signature \"{}\", \
-         446.. one MBR entry, 0x55AA",
+         446.. two MBR entries, 0x55AA",
         bpim5::BOOT_CODE,
         bpim5::BOOT_CODE,
         String::from_utf8_lossy(&bpim5::DISK_SIGNATURE)
@@ -1063,6 +1063,13 @@ fn bpi_m5_image(args: &[String]) -> Result<ExitCode, String> {
         bpim5::SYSTEM,
         system_bytes.len().div_ceil(1024),
         layout.used.div_ceil(1024)
+    );
+    eprintln!(
+        "xtask:   partition 2   sectors {}..{} ({} MiB), vibeOS data (0x{:02x}), blank: grown to the end of the card and formatted as /data at first boot",
+        layout.data_start,
+        layout.data_start + layout.data_sectors,
+        layout.data_sectors >> 11,
+        bpim5::DATA_TYPE
     );
     eprintln!(
         "xtask: card image {} ({} MiB), compressed {} ({} MiB)",

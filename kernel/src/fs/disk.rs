@@ -660,7 +660,13 @@ pub fn wait_data(deadline: Option<crate::time::Instant>) -> KResult<()> {
     if mounted() {
         return Ok(());
     }
-    if !matches!(bootargs::value("data"), Some(n) if n != "none") {
+    let want = match bootargs::value("data") {
+        Some(n) if n != "none" => n,
+        _ => return Err(Error::NOT_FOUND),
+    };
+    // Card devices (`mmc0p2`) are registered by late init, before any program runs: one not
+    // there now never comes (a card without a data partition).
+    if late_name_final(want) && block::find(want).is_none() {
         return Err(Error::NOT_FOUND);
     }
     let cap = crate::time::Instant::now() + DATA_WAIT_MAX;
@@ -670,6 +676,12 @@ pub fn wait_data(deadline: Option<crate::time::Instant>) -> KResult<()> {
     } else {
         Err(Error::TIMED_OUT)
     }
+}
+
+/// Whether a device named `name` can only come from late init (the card drivers: `mmc...`),
+/// so its absence once programs run is final (unlike a USB stick's).
+fn late_name_final(name: &str) -> bool {
+    name.starts_with("mmc")
 }
 
 /// Boot: finds the data disk and mounts it at `/data` (see the module docs).
@@ -682,6 +694,13 @@ pub fn mount_data() {
     let devs: Vec<_> = match want {
         Some(name) => match block::find(name) {
             Some(d) => vec![d],
+            None if late_name_final(name) => {
+                info!(
+                    "fs: data={}: no such device (no vibeOS data partition on the card?), no /data",
+                    name
+                );
+                return;
+            }
             None => {
                 // It may still appear (a USB stick): `device_added` mounts it then.
                 info!("fs: data={}: not present (yet)", name);
