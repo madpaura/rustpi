@@ -50,6 +50,10 @@ libs/mmc/      vibe-mmc      SD/eMMC protocol (pure library, no alloc): commands
                              grow, the Amlogic `meson-gx-mmc` register words; simulated cards in its tests. The
                              kernel's `drivers/mmc.rs` registers cards with it, behind the Pi's `sdhost.rs` and
                              the Banana Pi's `meson_mmc.rs`
+libs/gmac/     vibe-gmac     Synopsys DesignWare GMAC 3.70a with Amlogic's glue and the RTL8211F PHY (pure library):
+                             register values, normal descriptors, ring bookkeeping, clause-22 and PHY set-up and
+                             link decoding, tested against a simulated DMA and PHY; the kernel's `drivers/dwmac/`
+                             drives the Banana Pi's wired Ethernet with it
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
                              `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
@@ -128,7 +132,7 @@ firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto 
                              image's /lib/firmware/brcm
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -174,7 +178,7 @@ only on context switch between user threads.
   after the early map is narrowed (`console::early_attach`), so output is live before `mm::init`.
 - Banana Pi BPI-M5 (Amlogic S905X3; work in progress, no QEMU model): booted by mainline U-Boot's `booti`
   with U-Boot's own device tree; console, entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`),
-  USB and the SD slot and eMMC so far. Facts with their sources and what the board showed:
+  USB, the SD slot and eMMC and wired Ethernet so far. Facts with their sources and what the board showed:
   `docs/bpi-m5-port.md`, `docs/bpi-m5-usb.md`, `docs/bpi-m5-net-mmc.md`; user guide: `docs/bpi-m5.md`. The same image runs the BPI-M2 Pro (same SoC and USB wiring).
 - USB host controllers (`kernel/src/drivers/usb/mod.rs` picks one per machine: a host-mode DWC2 in the
   tree, else the DWC3, else a PCI xHCI): the Pi's DWC2; xHCI (`usb/xhci/`) on PCI (QEMU `qemu-xhci`,
@@ -196,6 +200,14 @@ only on context switch between user threads.
   grown to the end of the card at first boot. Never touched: the signal voltage, an eMMC's boot areas.
   Boot argument `mmc=ro,hs,nocd,noreset,phase270,nosd,noemmc` (Banana Pi; `ro`: nothing is written).
   A `data=mmc…` device that is not there is final: no `/data`, no wait.
+- The Banana Pi's wired Ethernet (`kernel/src/drivers/dwmac/` on `vibe-gmac`; `amlogic,meson-g12a-dwmac`):
+  the `dwmac` stage (before `net`) registers `eth0` with the link down; an `eth` thread then does the
+  bring-up (glue register, MDIO multiplexer, pins, the PHY's reset on GPIOZ_15, RTL8211F set-up, DMA
+  reset, rings in uncached memory, cacheable buffers with cache maintenance) without relying on what
+  U-Boot left, and reads the PHY once a second for link changes: the one deliberate timer in a driver
+  (the PHY's interrupt goes through a GPIO interrupt controller nothing drives). Receive and transmit
+  are interrupt driven like virtio-net's. The speed is always the one the PHY reports (it gives up
+  gigabit by itself on a cable that cannot carry it, after more than 10 s). `dwmac=off|promisc`.
 - PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every

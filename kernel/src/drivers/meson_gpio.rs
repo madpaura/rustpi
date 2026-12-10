@@ -19,9 +19,11 @@
 //! output value, then the direction. Pull and drive strength are left alone (Linux sets no bias
 //! for these lines).
 //!
-//! Only bank H's register facts are in the fact sheet, and of it only GPIOH_0..GPIOH_7 (the
-//! mux nibble of GPIOH_8 would be the next register's): every other pin and bank is refused
-//! rather than guessed. The AO pin controller is not supported at all.
+//! Only bank H's register facts are in the USB fact sheet, and of it only GPIOH_0..GPIOH_7 (the
+//! mux nibble of GPIOH_8 would be the next register's); bank Z (GPIOZ_0..15, the Ethernet's) is
+//! from `docs/bpi-m5-net-mmc.md` A.3. Every other pin and bank is refused rather than guessed.
+//! The AO pin controller is not supported at all. A [`ResetLine`] may be open drain
+//! (`snps,reset-gpio`): released to an input instead of driven high.
 
 use core::fmt;
 
@@ -50,17 +52,32 @@ struct Bank {
 
 /// GPIOH_0 = pin 16 (`dt-bindings/gpio/meson-g12a-gpio.h`): dir reg 9, out 10, in 11, bit 0;
 /// mux register 0xB, offset 0. GPIOH_8 is left out (see the module docs).
-const BANKS: &[Bank] = &[Bank {
-    prefix: "GPIOH_",
-    first: 16,
-    count: 8,
-    dir_reg: 9,
-    out_reg: 10,
-    in_reg: 11,
-    bit: 0,
-    mux_reg: 0xB,
-    mux_offset: 0,
-}];
+/// GPIOZ_0 = pin 0 (`docs/bpi-m5-net-mmc.md` A.3): dir reg 12, out 13, in 14, bit 0; mux
+/// register 6, offset 0, GPIOZ_8..15 in the next mux register.
+const BANKS: &[Bank] = &[
+    Bank {
+        prefix: "GPIOH_",
+        first: 16,
+        count: 8,
+        dir_reg: 9,
+        out_reg: 10,
+        in_reg: 11,
+        bit: 0,
+        mux_reg: 0xB,
+        mux_offset: 0,
+    },
+    Bank {
+        prefix: "GPIOZ_",
+        first: 0,
+        count: 16,
+        dir_reg: 12,
+        out_reg: 13,
+        in_reg: 14,
+        bit: 0,
+        mux_reg: 6,
+        mux_offset: 0,
+    },
+];
 
 /// A pin's registers, by physical address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,13 +126,16 @@ pub fn pin_regs(gpio: (u64, u64), mux: (u64, u64), pin: u32) -> Result<PinRegs, 
         .ok_or(GpioError::NoFacts(pin))?;
     let i = pin - b.first;
     let last = b.dir_reg.max(b.out_reg).max(b.in_reg);
-    if 4 * last + 4 > gpio.1 || 4 * b.mux_reg + 4 > mux.1 {
+    // A nibble past bit 31 is in the next mux register.
+    let shift = b.mux_offset + 4 * i;
+    let mux_reg = b.mux_reg + (shift / 32) as u64;
+    if 4 * last + 4 > gpio.1 || 4 * mux_reg + 4 > mux.1 {
         return Err(GpioError::NoReg);
     }
     Ok(PinRegs {
         pin,
-        mux: mux.0 + 4 * b.mux_reg,
-        mux_shift: b.mux_offset + 4 * i,
+        mux: mux.0 + 4 * mux_reg,
+        mux_shift: shift % 32,
         dir: gpio.0 + 4 * b.dir_reg,
         out: gpio.0 + 4 * b.out_reg,
         input: gpio.0 + 4 * b.in_reg,
@@ -254,6 +274,16 @@ fn check_ranges(ctrl: &Node<'_>, pin: u32) -> Result<(), GpioError> {
 
 /// The output `cells` (pin, flags) name on controller `ctrl`.
 pub fn output<'a>(fdt: &'a Fdt<'a>, ctrl: &Node<'a>, cells: &[u32]) -> Result<Output, GpioError> {
+    output_with(fdt, ctrl, cells, GPIO_ACTIVE_LOW)
+}
+
+/// [`output`], accepting the flags in `allowed` as well.
+fn output_with<'a>(
+    fdt: &'a Fdt<'a>,
+    ctrl: &Node<'a>,
+    cells: &[u32],
+    allowed: u32,
+) -> Result<Output, GpioError> {
     if ctrl.prop("gpio-controller").is_none() {
         return Err(GpioError::NotAController);
     }
@@ -270,7 +300,7 @@ pub fn output<'a>(fdt: &'a Fdt<'a>, ctrl: &Node<'a>, cells: &[u32]) -> Result<Ou
     if n != 2 {
         return Err(GpioError::BadCells(n));
     }
-    if flags & !GPIO_ACTIVE_LOW != 0 {
+    if flags & !allowed != 0 {
         return Err(GpioError::Flags(flags));
     }
     check_ranges(ctrl, pin)?;
@@ -280,6 +310,70 @@ pub fn output<'a>(fdt: &'a Fdt<'a>, ctrl: &Node<'a>, cells: &[u32]) -> Result<Ou
         active_low: flags & GPIO_ACTIVE_LOW != 0,
         windows,
     })
+}
+
+/// `GPIO_SINGLE_ENDED | GPIO_LINE_OPEN_DRAIN` (`dt-bindings/gpio/gpio.h`).
+pub const GPIO_OPEN_DRAIN: u32 = 6;
+
+/// A reset line that may be open drain (`snps,reset-gpio = <&gpio GPIOZ_15 (GPIO_ACTIVE_LOW |
+/// GPIO_OPEN_DRAIN)>`, the Ethernet PHY's on the BPI-M5): an open-drain line is never driven
+/// high, it is released to an input and the board's pull-up takes it there.
+#[derive(Clone, Copy, Debug)]
+pub struct ResetLine {
+    pub out: Output,
+    pub open_drain: bool,
+}
+
+/// The reset line `consumer`'s `prop` names, if the property is there.
+pub fn reset_line<'a>(
+    fdt: &'a Fdt<'a>,
+    consumer: &Node<'a>,
+    prop: &str,
+) -> Result<Option<ResetLine>, GpioError> {
+    if consumer.prop(prop).is_none() {
+        return Ok(None);
+    }
+    let spec = phandle_args(fdt, consumer, prop, "#gpio-cells", 0).map_err(GpioError::Spec)?;
+    let flags = spec.cells().get(1).copied().unwrap_or(0);
+    let out = output_with(
+        fdt,
+        &spec.node,
+        spec.cells(),
+        GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN,
+    )?;
+    Ok(Some(ResetLine {
+        out,
+        open_drain: flags & GPIO_OPEN_DRAIN == GPIO_OPEN_DRAIN,
+    }))
+}
+
+impl ResetLine {
+    /// Muxes the pin to GPIO (its level untouched until [`ResetLine::set`]).
+    pub fn take(&self, io: &mut dyn Io) {
+        let r = &self.out.regs;
+        update(io, r.mux, 0xF << r.mux_shift, 0);
+    }
+
+    /// Puts the line in its `active` (logical) state: low is always driven; high is driven on
+    /// a push-pull line and released (direction input) on an open-drain one.
+    pub fn set(&self, io: &mut dyn Io, active: bool) {
+        let r = &self.out.regs;
+        let high = active ^ self.out.active_low;
+        if self.open_drain && high {
+            update(io, r.dir, 0, r.mask);
+        } else {
+            update(io, r.out, r.mask, if high { r.mask } else { 0 });
+            update(io, r.dir, r.mask, 0);
+        }
+    }
+
+    /// Drives the line high whatever its kind (the fallback when a released open-drain line
+    /// reads low: no pull-up on the board).
+    pub fn drive_high(&self, io: &mut dyn Io) {
+        let r = &self.out.regs;
+        update(io, r.out, 0, r.mask);
+        update(io, r.dir, r.mask, 0);
+    }
 }
 
 /// A switched supply: a `regulator-fixed` on a GPIO.
@@ -421,15 +515,33 @@ mod tests {
             assert_eq!((h0.mux_shift, h0.mask), (0, 1));
             let h7 = pin_regs(GPIO, MUX, 23).unwrap();
             assert_eq!((h7.mux_shift, h7.mask), (28, 1 << 7));
-            // No facts: bank Z (0..15), GPIOH_8 (24), the banks after H.
-            for pin in [0, 15, 24, 25, 85, 86, u32::MAX] {
+            // No facts: GPIOH_8 (24), the banks after H.
+            for pin in [24, 25, 85, 86, u32::MAX] {
                 assert_eq!(pin_regs(GPIO, MUX, pin), Err(GpioError::NoFacts(pin)));
             }
+            // Bank Z (net-mmc fact sheet A.3): GPIOZ_14 and GPIOZ_15 in the second mux register.
+            let z15 = pin_regs(GPIO, MUX, 15).unwrap();
+            assert_eq!(
+                (z15.mux, z15.mux_shift, z15.dir, z15.out, z15.input, z15.mask),
+                (
+                    0xFF63_46DC,
+                    28,
+                    0xFF63_4470,
+                    0xFF63_4474,
+                    0xFF63_4478,
+                    1 << 15
+                )
+            );
+            let z14 = pin_regs(GPIO, MUX, 14).unwrap();
+            assert_eq!((z14.mux, z14.mux_shift), (0xFF63_46DC, 24));
+            let z0 = pin_regs(GPIO, MUX, 0).unwrap();
+            assert_eq!((z0.mux, z0.mux_shift, z0.mask), (0xFF63_46D8, 0, 1));
+            assert_eq!(alloc::format!("{}", PinName(15)), "GPIOZ_15");
             // Regions too small for the registers.
             assert_eq!(pin_regs((GPIO.0, 0x2C), MUX, 20), Err(GpioError::NoReg));
             assert_eq!(pin_regs(GPIO, (MUX.0, 0x2C), 20), Err(GpioError::NoReg));
             assert_eq!(alloc::format!("{}", PinName(20)), "GPIOH_4");
-            assert_eq!(alloc::format!("{}", PinName(3)), "pin 3");
+            assert_eq!(alloc::format!("{}", PinName(30)), "pin 30");
         }
     );
 
@@ -610,9 +722,9 @@ mod tests {
             });
             assert_eq!(hog_of(&b), Err(GpioError::HogLines));
             let b = tree(|t| {
-                t.node_mut(HOG).unwrap().set_prop("gpios", &cells(&[5, 0]));
+                t.node_mut(HOG).unwrap().set_prop("gpios", &cells(&[30, 0]));
             });
-            assert_eq!(hog_of(&b), Err(GpioError::NoFacts(5)));
+            assert_eq!(hog_of(&b), Err(GpioError::NoFacts(30)));
         }
     );
 }

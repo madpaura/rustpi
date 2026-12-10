@@ -19,6 +19,8 @@
 //!   domain ([`meson_pwrc`]), resets ([`meson_reset`]) and the hub's GPIOs ([`meson_gpio`]).
 //! * [`mmc`] — SD cards and eMMC as block devices (the protocol is `vibe-mmc`): the Pi's
 //!   [`sdhost`] and the BPI-M5's [`meson_mmc`] (SD slot, eMMC) behind it.
+//! * [`dwmac`] — the BPI-M5's wired Ethernet (DesignWare GMAC + Amlogic glue + RTL8211F), a
+//!   [`net::NetDevice`] on the pure `vibe-gmac`.
 //! * [`rtc`] — wall-clock time from the PL031 real-time clock, when present.
 //! * [`pci`] — PCI host bridges (ECAM), enumeration, BAR assignment, INTx and MSI-X.
 //! * [`virtio`] — the virtio-mmio and virtio-pci transports, split virtqueues and the
@@ -42,6 +44,7 @@ pub mod bcm2835_wdt;
 pub mod block;
 pub mod display;
 pub mod dwc3;
+pub mod dwmac;
 pub mod edid;
 pub mod entropy;
 pub mod fw_cfg;

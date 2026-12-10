@@ -61,6 +61,13 @@ pub const USB: Gate = Gate::new(HHI_GCLK_MPEG1, 26);
 pub const SD_EMMC_B: Gate = Gate::new(HHI_GCLK_MPEG0, 25);
 pub const SD_EMMC_C: Gate = Gate::new(HHI_GCLK_MPEG0, 26);
 
+/// The Ethernet MAC's bus clock (Linux `CLKID_ETH`, `eth_core`; the `ethmac` node's
+/// `stmmaceth` clock, also the MDIO CSR clock).
+pub const ETH: Gate = Gate::new(HHI_GCLK_MPEG1, 3);
+
+/// The MDIO multiplexer's `pclk` (Linux `CLKID_ETH_PHY`, `eth_phy`).
+pub const ETH_PHY: Gate = Gate::new(HHI_GCLK_MPEG0, 4);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClkError {
     /// No enabled, mappable `amlogic,meson-gx-hhi-sysctrl` node (not an Amlogic board).

@@ -1123,7 +1123,7 @@ for this board and boot chain.
 | What | Network never started | After `dhcp` (as after a TFTP boot) |
 |---|---|---|
 | PRG_ETH0 / PRG_ETH1 (0xFF63_4540) | 0x0000_1601 / 0 | same |
-| ETH_PHY_CNTL0..2 (0xFF64_C080) | 0, 0, 0 (external bus; the internal PHY's PLL is not running) | same |
+| ETH_PHY_CNTL0..2 (0xFF64_C080) | 0, 0, 0 (external bus) | same |
 | HHI_MEM_PD_REG0 (0xFF63_C100) | 0xFFFC_00F3 (bits 3:2 clear) | |
 | HHI_GCLK_MPEG0 / MPEG1 (0xFF63_C140) | 0xFFFF_FFFF both (every gate on) | |
 | MAC Configuration (0x0000) | 0 | 0x0020_E800 (100 full, RE/TE off) |
@@ -1148,6 +1148,22 @@ for this board and boot chain.
   9 reading 0 again, nobody having written it: the PHY withdraws its gigabit advertisement by
   itself when gigabit cannot be established (a cable with two pairs, probably). A driver must
   wait that out and use the speed the status register reports.
+
+- **The driver on the board** (`kernel/src/drivers/dwmac/`, booted over TFTP, so after U-Boot
+  used the network): the tree's PHY node has address 0 (the RTL8211F's broadcast address; it
+  works). The multiplexer's ETH_PLL_CTL0 reads 0x59C0_040A: the internal PHY's PLL is configured
+  (by U-Boot's multiplexer driver; whether already before U-Boot used the network was not
+  read) and is left as it is. GPIOZ_14 (the PHY's interrupt line) reads low. The hardware feature register reads 0x100D_4F37 once the glue is
+  programmed (active PHY interface field 1, RGMII). After the reset on GPIOZ_15 (10 ms low, 1 s
+  wait: the pad reads high when released as an input, so the board has a pull-up) the PHY
+  identifies, TXCR reads 0x0109 and RXCR 0x0011 after set-up, the DMA software reset completes
+  in 10 ms, and the DMA runs with bus mode 0x0190_0800, operation mode 0x0220_2006, interrupt
+  enable 0x0001_A060. The link comes up 14 s later at 100 Mbit/s full duplex (PHYSR 0x301C,
+  register 9 back at 0 by itself, register 10 = 0x0800), MAC configuration 0x0061_C80C. DHCP,
+  DNS, NTP, HTTP and HTTPS work; 26 MiB received in 19062 frames without a drop, a CRC error or a
+  TCP retransmission (a 13 MiB gzip file fetched twice and checked by its CRC-32); ping to the
+  gateway 0.5 ms. With `rgmii-txid` the PHY adds the TX delay and nothing adds an RX delay: that
+  is enough at 100 Mbit/s; gigabit is not proven.
 
 ### SD and eMMC
 

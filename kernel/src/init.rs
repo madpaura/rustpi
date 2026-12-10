@@ -95,6 +95,12 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "rtc",
         run: crate::drivers::rtc::init,
     },
+    // The M5's wired Ethernet: registers eth0 (link down) before `net` picks its device; the
+    // slow part (PHY reset, autonegotiation) runs on its own thread. Silent elsewhere.
+    InitStage {
+        name: "dwmac",
+        run: crate::drivers::dwmac::init,
+    },
     InitStage {
         name: "net",
         run: crate::net::init,

@@ -17,8 +17,13 @@ board, read-only); the card image carries a data partition that becomes `/data` 
 (grown to the end of the card, then formatted: this writing path is proven on QEMU's Raspberry
 Pi card and has not run on the board yet). The rest of the card (boot chain, boot partition) and
 an eMMC without such a partition are never written.
-**Not yet:** Ethernet, WiFi, sound, video decoding, the real-time clock. Each of these needs a
-driver of its own.
+**Ethernet** (`eth0`, seen on the board at 100 Mbit/s): address by DHCP, name resolution, the
+clock from NTP, HTTP and HTTPS downloads. The link is reported one to two seconds after boot on
+a cable that carries gigabit; on one that does not (two pairs), the PHY tries gigabit first and
+falls back to 100 Mbit/s by itself, about 15 s after boot. Gigabit itself has not been seen on
+the board yet. `dwmac=off` leaves the port alone.
+**Not yet:** WiFi, sound, video decoding, the real-time clock (the time comes from the network).
+Each of these needs a driver of its own.
 
 Where this page says "expected", look and tell us what you see. The hardware and boot facts
 behind it (device-tree nodes, registers, U-Boot's behaviour, with their sources, and what the

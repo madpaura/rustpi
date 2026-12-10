@@ -9,8 +9,9 @@
 //! isolation bit. Linux considers a domain on when its sleep bit reads 0 and then leaves it
 //! alone, isolation included; so does [`Domain::power_on`] (the log shows all three).
 //!
-//! Only the domains whose register facts are in `docs/bpi-m5-usb.md` are known: the USB one.
-//! Any other id is refused rather than guessed.
+//! Only the domains whose register facts are in the fact sheets are known: USB
+//! (`docs/bpi-m5-usb.md`) and ETH, a memory-only domain (`docs/bpi-m5-net-mmc.md` A.2: no sleep or
+//! isolation bit; on when its memory bits are clear). Any other id is refused rather than guessed.
 
 use vibe_fdt::{Fdt, Node};
 
@@ -30,20 +31,31 @@ struct Facts {
     /// The device tree's domain id (Linux `dt-bindings/power/meson-sm1-power.h`).
     id: u32,
     name: &'static str,
-    /// Bit in SLEEP0 and ISO0 (Linux `SM1_EE_PD(bit)`).
-    bit: u32,
+    /// Bit in SLEEP0 and ISO0 (Linux `SM1_EE_PD(bit)`); `None` for a memory-only domain.
+    bit: Option<u32>,
     /// Bits of HHI_MEM_PD_REG0.
     mem_mask: u32,
 }
 
 /// `PWRC_SM1_USB_ID` = 2: domain "USB", `SM1_EE_PD(17)`, memory `{HHI_MEM_PD_REG0,
 /// GENMASK(31, 30)}`, no domain reset or clock.
-const SM1_DOMAINS: &[Facts] = &[Facts {
-    id: 2,
-    name: "USB",
-    bit: 17,
-    mem_mask: 0xC000_0000,
-}];
+/// `PWRC_SM1_ETH_ID` = 6: domain "ETH", `MEM_PD("ETH", meson_pwrc_mem_eth)`: memory
+/// `{HHI_MEM_PD_REG0, GENMASK(3, 2)}` only, no sleep or isolation bit (`docs/bpi-m5-net-mmc.md`
+/// A.2 step 1).
+const SM1_DOMAINS: &[Facts] = &[
+    Facts {
+        id: 2,
+        name: "USB",
+        bit: Some(17),
+        mem_mask: 0xC000_0000,
+    },
+    Facts {
+        id: 6,
+        name: "ETH",
+        bit: None,
+        mem_mask: 0x0000_000C,
+    },
+];
 
 /// One domain's registers, by physical address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +134,7 @@ pub fn resolve<'a>(fdt: &'a Fdt<'a>, consumer: &Node<'a>) -> Result<Domain, Pwrc
         id,
         sleep: ao.0 + AO_RTI_GEN_PWR_SLEEP0,
         iso: ao.0 + AO_RTI_GEN_PWR_ISO0,
-        mask: 1 << facts.bit,
+        mask: facts.bit.map_or(0, |b| 1 << b),
         mem: hhi.0 + HHI_MEM_PD_REG0,
         mem_mask: facts.mem_mask,
         windows: [ao, hhi],
@@ -138,8 +150,11 @@ impl Domain {
         }
     }
 
-    /// On as Linux judges it: the sleep bit clear.
+    /// On as Linux judges it: the sleep bit clear (a memory-only domain: its memory bits clear).
     pub fn is_on(&self, s: &State) -> bool {
+        if self.mask == 0 {
+            return s.mem & self.mem_mask == 0;
+        }
         s.sleep & self.mask == 0
     }
 
@@ -148,6 +163,17 @@ impl Domain {
         let before = self.state(io);
         if self.is_on(&before) {
             return Ok((before, before));
+        }
+        if self.mask == 0 {
+            // Memory-only (ETH): 20 us, memory bits cleared, 20 us.
+            io.delay_us(STEP_US);
+            update(io, self.mem, self.mem_mask, 0);
+            io.delay_us(STEP_US);
+            let after = self.state(io);
+            if after.mem & self.mem_mask != 0 {
+                return Err(PwrcError::Stuck(after));
+            }
+            return Ok((before, after));
         }
         update(io, self.sleep, self.mask, 0);
         io.delay_us(STEP_US);

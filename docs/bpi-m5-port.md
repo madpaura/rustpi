@@ -575,9 +575,11 @@ As of 2026-12-10, nothing below has run on the board yet.
 | Console | `console/meson.rs`: attach without FIFO reset or REG5 write, MISC thresholds TX 32 / RX 1, TX_INT_EN only while the drain thread waits with the FIFO full, a 20 ms timeout as a net for a transmit interrupt that never comes, the drain thread kicked by pending SPI 193 at the GIC. Early console: the UART page mapped right after the early map is narrowed |
 | Entropy | `drivers/meson_rng.rs`: gate HHI_GCLK_MPEG0 bit 12 set and read back; every 32 bytes = SHA-256 of 64 paced, health-checked words; not registered if the first sample fails. Its boot line says whether the gate was already on |
 | Card | `cargo xtask bpi-m5-sd`: `extlinux/extlinux.conf` + `rustpi/Image` + `rustpi/system.img` for a card with mainline U-Boot; U-Boot's own device tree |
-| Display | Expected to work through the existing `simple-framebuffer` driver if U-Boot filled the node (HDMI at power-on); untested |
+| Display | The existing `simple-framebuffer` driver on the picture U-Boot set up (HDMI at power-on): **seen working** (1280x720) |
 | USB | Platform bring-up (`drivers/dwc3.rs`, `meson_usb.rs`, `meson_pwrc.rs`, `meson_reset.rs`, `meson_gpio.rs`: power domain, clock, resets, glue, both USB2 PHYs, hub power and reset, DWC3 core in host mode) and the xHCI driver (`drivers/usb/xhci/`) **seen working on a BPI-M2 Pro**: the on-board hub, a full-speed keyboard and mouse receiver behind its transaction translator, the WiFi module. Storage, hot plug and external hubs are proven on QEMU's `qemu-xhci` only |
-| Not started | SD/eMMC, Ethernet, general GPIO/pinctrl, header buses, WiFi (RTL8821CU on USB, on the M2 Pro) |
+| SD and eMMC | `drivers/meson_mmc.rs` on `vibe-mmc`: **seen working on a BPI-M2 Pro, read-only** (the SD card 4-bit at 25 MHz, the eMMC 8-bit at 50 MHz, read self-check passed on both). Writing (the data partition's first-boot grow and format) has run on QEMU's Raspberry Pi card only. Details: `bpi-m5-net-mmc.md` |
+| Ethernet | `drivers/dwmac/` on `vibe-gmac`: **seen working on a BPI-M2 Pro at 100 Mbit/s** (DHCP, DNS, NTP, a 13 MiB HTTP download checked by gzip's CRC twice with no drop or retransmission, HTTPS). Gigabit not seen (the bench cable does not carry it). Details: `bpi-m5-net-mmc.md` |
+| Not started | general GPIO/pinctrl, header buses, sound, video decoding, the real-time clock, WiFi (RTL8821CU on USB, on the M2 Pro) |
 
 ### Seen on a BPI-M2 Pro (2026-12-10, U-Boot 2024.07 from Armbian's BPI-M5 image, M5 device tree)
 
