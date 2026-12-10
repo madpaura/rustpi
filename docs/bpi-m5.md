@@ -12,11 +12,11 @@ boot animation). **USB**: the on-board hub and, behind it, a wireless keyboard a
 receiver (a full-speed device through the hub's transaction translator) are found and
 registered as keyboard and mouse; external hubs, USB sticks and hot plugging are proven on QEMU's
 controller and not yet tried on the board. USB 2 speeds only.
-**Storage**: the SD slot (`mmc0`) and the on-board eMMC (`mmc1`) are found and read (seen on the
-board, read-only); the card image carries a data partition that becomes `/data` at first boot
-(grown to the end of the card, then formatted: this writing path is proven on QEMU's Raspberry
-Pi card and has not run on the board yet). The rest of the card (boot chain, boot partition) and
-an eMMC without such a partition are never written.
+**Storage** (seen on the board): the SD slot (`mmc0`) and the on-board eMMC (`mmc1`) are found
+and read; the card image carries a data partition that becomes `/data` at first boot (grown to
+the end of the card, then formatted: about a second on a 16 GB card), and what is written there
+is still there after a reboot. The rest of the card (boot chain, boot partition) and an eMMC
+without such a partition are never written.
 **Ethernet** (`eth0`, seen on the board at 100 Mbit/s): address by DHCP, name resolution, the
 clock from NTP, HTTP and HTTPS downloads. The link is reported one to two seconds after boot on
 a cable that carries gigabit; on one that does not (two pairs), the PHY tries gigabit first and

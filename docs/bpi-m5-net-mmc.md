@@ -1198,6 +1198,13 @@ for this board and boot chain.
   8-bit bus (checked by reading EXT_CSD again), ready in 63 ms. Both pass the read self-check
   (sector 0 twice, 32 blocks multi-block against single reads); the interrupt (INTID 222 / 223)
   arrives.
+- Writing, on the card image's first boot (after U-Boot loaded the kernel from the card: CLOCK
+  0x354, CFG 0x0080_4891 at hand-over): the data partition's entry was grown from 64 MiB to
+  14640 MiB (sector 0 rewritten and read back) and the partition formatted and mounted as
+  `/data` in 1.16 s. A 22-byte file, a 729144-byte copy of a program (same CRC as the original)
+  and a 13244943-byte download (gzip's CRC-32 good) were written; after `sync` and a reset the
+  card booted again (U-Boot reads the rewritten partition table), the partition was neither
+  grown nor formatted again, and all three files read back with the same checksums.
 
 ### Loading a test kernel without touching the card
 
