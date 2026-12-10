@@ -6,9 +6,13 @@ bootloader and device tree). The port is young: this page gets a build onto the 
 you what to expect.
 
 **What works** (seen on a BPI-M2 Pro): the kernel log and a shell on the serial console, all
-four cores and, with HDMI plugged in at power-on, the desktop on the screen (drawn into the
-picture U-Boot set up) with the Banana Pi's own look (the banana in the cog: wallpaper, logo,
-boot animation). **USB**: the on-board hub and, behind it, a wireless keyboard and mouse
+four cores and, with HDMI plugged in at power-on, the desktop on the screen with the Banana
+Pi's own look (the banana in the cog: wallpaper, logo, boot animation). The display driver
+takes over the picture U-Boot set up, in U-Boot's mode (no resolution switch yet), and shows
+each frame in the vertical blanking, so nothing tears; the pointer is drawn by the desktop.
+`vpu=off` on the command line goes back to drawing straight into U-Boot's framebuffer, and
+`vpu=test` shows a five-second flip test at start-up (the whole screen alternates dark red
+and dark blue: strong flicker). **USB**: the on-board hub and, behind it, a wireless keyboard and mouse
 receiver (a full-speed device through the hub's transaction translator) are found and
 registered as keyboard and mouse; external hubs, USB sticks and hot plugging are proven on QEMU's
 controller and not yet tried on the board. USB 2 speeds only.

@@ -55,6 +55,11 @@ libs/gmac/     vibe-gmac     Synopsys DesignWare GMAC 3.70a with Amlogic's glue 
                              register values, normal descriptors, ring bookkeeping, clause-22 and PHY set-up and
                              link decoding, tested against a simulated DMA and PHY; the kernel's `drivers/dwmac/`
                              drives the Banana Pi's wired Ethernet with it
+libs/vpu/      vibe-vpu      Amlogic G12A/SM1 video output unit (pure library): register map, canvas entries, OSD
+                             and encoder decoding, the hand-over check (adopt U-Boot's picture or refuse, naming
+                             the register and value), the OSD colour matrix, the page-flip state machine and
+                             vertical-sync statistics; host-tested against the BPI-M2 Pro's measured registers.
+                             The kernel's `drivers/meson_vpu.rs` is the Banana Pi's display with it
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
                              `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
@@ -135,7 +140,7 @@ firmware/amlogic/            the Amlogic video decoder's H.264 microcode (see ru
                              nothing loads it yet (the decoder driver is not written)
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `vpu`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -215,8 +220,14 @@ only on context switch between user threads.
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every
   virtio device works on either transport (`virtio/transport.rs`: virtio-mmio or modern virtio-pci).
-- Displays (`kernel/src/drivers/display.rs`): virtio-gpu, else a firmware `simple-framebuffer` node, else
-  QEMU `ramfb` (through `fw_cfg`), else headless; `display=virtio|simplefb|ramfb|none` forces one. The
+- Displays (`kernel/src/drivers/display.rs`): virtio-gpu, else on the Amlogic boards the VPU
+  (`drivers/meson_vpu.rs` on `vibe-vpu`: U-Boot's picture adopted without touching the mode, only after
+  the registers it left are checked; clients draw into a cacheable shadow, presents are copied to one of
+  two scan-out buffers and shown by rewriting the plane's canvas entry in the vertical-sync interrupt,
+  which is on only while a flip is in flight; no hardware cursor, fixed mode; on any mismatch it declines
+  and the next kind shows the picture; `vpu=off|test|w0|keepmatrix|late`), else a firmware
+  `simple-framebuffer` node, else QEMU `ramfb` (through `fw_cfg`), else headless;
+  `display=virtio|meson|simplefb|ramfb|none` forces one (`meson` still falls back to `simplefb`). The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
   firmware one has a fixed mode.
 - Two boot paths, one kernel entry (arm64 `Image` protocol: MMU off, `x0` = DTB, EL1 or EL2): QEMU

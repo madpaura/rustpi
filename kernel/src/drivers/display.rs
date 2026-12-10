@@ -19,10 +19,12 @@
 //! Pixels are `u32` `0xAARRGGBB` (little-endian B,G,R,A bytes). The scanout ignores alpha.
 //!
 //! Drivers, in order of preference ([`init`], late-init stage `display`, after virtio): virtio-gpu
-//! (registers itself while virtio devices are probed), a firmware `simple-framebuffer` from the
-//! device tree, a framebuffer from the Raspberry Pi firmware's mailbox ([`super::bcm2835_fb`]),
-//! QEMU `ramfb` (through fw_cfg), else headless. `display=virtio|simplefb|bcm2835|ramfb|none`
-//! on the kernel command line forces one (or none). The two framebuffer drivers
+//! (registers itself while virtio devices are probed), the Amlogic VPU taking over the picture its
+//! boot loader left ([`super::meson_vpu`], page flips; it declines to `simplefb` when anything does
+//! not fit), a firmware `simple-framebuffer` from the device tree, a framebuffer from the
+//! Raspberry Pi firmware's mailbox ([`super::bcm2835_fb`]), QEMU `ramfb` (through fw_cfg), else
+//! headless. `display=virtio|meson|simplefb|bcm2835|ramfb|none` on the kernel command line forces
+//! one (or none; `meson` still falls back to `simplefb`). The two framebuffer drivers
 //! ([`super::lfb`]) have no hardware cursor ([`DisplayDevice::has_hw_cursor`]) and the firmware
 //! one cannot change mode ([`DisplayDevice::fixed_mode`]).
 
@@ -535,7 +537,7 @@ pub(crate) fn update_screen_size(m: ModeInfo) {
 }
 
 /// Display drivers `display=` may name.
-const KINDS: [&str; 5] = ["virtio", "simplefb", "bcm2835", "ramfb", "none"];
+const KINDS: [&str; 6] = ["virtio", "meson", "simplefb", "bcm2835", "ramfb", "none"];
 
 /// May the driver of kind `kind` (`virtio`, `simplefb`, `ramfb`) take the display? Yes unless
 /// `display=` names another (an unknown value is ignored, with a warning from [`init`]).
@@ -554,11 +556,15 @@ pub fn init() {
         && !KINDS.contains(&k)
     {
         warn!(
-            "display: unknown display={} ignored (virtio, simplefb, bcm2835, ramfb or none)",
+            "display: unknown display={} ignored (virtio, meson, simplefb, bcm2835, ramfb or none)",
             k
         );
     }
-    if get().is_none() && wanted("simplefb") {
+    if get().is_none() && wanted("meson") {
+        super::meson_vpu::probe();
+    }
+    // `display=meson` that declined keeps today's picture: never less than the plain driver.
+    if get().is_none() && (wanted("simplefb") || bootargs::value("display") == Some("meson")) {
         super::lfb::probe_simplefb();
     }
     if get().is_none() && wanted("bcm2835") {

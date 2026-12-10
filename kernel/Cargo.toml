@@ -21,6 +21,7 @@ vibe-fdt = { workspace = true }
 vibe-usb = { workspace = true }
 vibe-mmc = { workspace = true }
 vibe-gmac = { workspace = true }
+vibe-vpu = { workspace = true }
 vibe-bt = { workspace = true }
 vibe-net = { workspace = true }
 vibe-crypto = { workspace = true }

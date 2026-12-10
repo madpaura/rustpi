@@ -1,0 +1,148 @@
+//! The registers the display driver touches, by block and byte offset.
+//!
+//! VPU registers are numbered in 32-bit words: register N is at byte offset 4 x N of the VPU
+//! block (Linux `_REG(N)`; section 0 of the fact sheet). HHI offsets are bytes. The canvas block
+//! is the DMC's three canvas registers (`canvas: video-lut@48`, A.4), offsets from its start.
+//! The block addresses come from the device tree; [`M5`] holds the ones the BPI-M5 / M2 Pro
+//! trees give (the fact sheet's), for tests and documentation.
+
+/// A register block, named as the device tree names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// `vpu` node, first `reg` ("vpu"): VIU, VPP, VENC, OSD blend.
+    Vpu,
+    /// `vpu` node, second `reg` ("hhi"): clock gates.
+    Hhi,
+    /// The canvas table's three registers (DMC_CAV_LUT_DATAL, DATAH, ADDR).
+    Canvas,
+}
+
+/// One register: its block, byte offset there, and the name the logs use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reg {
+    pub block: Block,
+    pub off: u32,
+    pub name: &'static str,
+}
+
+const fn vpu(n: u32, name: &'static str) -> Reg {
+    Reg {
+        block: Block::Vpu,
+        off: n * 4,
+        name,
+    }
+}
+
+// OSD1 (A.5).
+pub const VIU_OSD1_CTRL_STAT: Reg = vpu(0x1A10, "VIU_OSD1_CTRL_STAT");
+pub const VIU_OSD1_BLK0_CFG_W4: Reg = vpu(0x1A13, "VIU_OSD1_BLK0_CFG_W4");
+pub const VIU_OSD1_BLK0_CFG_W0: Reg = vpu(0x1A1B, "VIU_OSD1_BLK0_CFG_W0");
+pub const VIU_OSD1_BLK0_CFG_W1: Reg = vpu(0x1A1C, "VIU_OSD1_BLK0_CFG_W1");
+pub const VIU_OSD1_BLK0_CFG_W2: Reg = vpu(0x1A1D, "VIU_OSD1_BLK0_CFG_W2");
+pub const VIU_OSD1_BLK0_CFG_W3: Reg = vpu(0x1A1E, "VIU_OSD1_BLK0_CFG_W3");
+pub const VIU_OSD1_FIFO_CTRL_STAT: Reg = vpu(0x1A2B, "VIU_OSD1_FIFO_CTRL_STAT");
+pub const VIU_OSD1_CTRL_STAT2: Reg = vpu(0x1A2D, "VIU_OSD1_CTRL_STAT2");
+
+// Encoders and the vertical-sync interrupt (A.3 step 4, A.7, A.13).
+pub const ENCI_VIDEO_EN: Reg = vpu(0x1B57, "ENCI_VIDEO_EN");
+pub const VENC_INTCTRL: Reg = vpu(0x1B6E, "VENC_INTCTRL");
+pub const VENC_INTFLAG: Reg = vpu(0x1B6F, "VENC_INTFLAG");
+pub const ENCP_VIDEO_EN: Reg = vpu(0x1B80, "ENCP_VIDEO_EN");
+pub const ENCP_VIDEO_MAX_PXCNT: Reg = vpu(0x1B97, "ENCP_VIDEO_MAX_PXCNT");
+pub const ENCP_VIDEO_HAVON_END: Reg = vpu(0x1BA3, "ENCP_VIDEO_HAVON_END");
+pub const ENCP_VIDEO_HAVON_BEGIN: Reg = vpu(0x1BA4, "ENCP_VIDEO_HAVON_BEGIN");
+pub const ENCP_VIDEO_VAVON_BLINE: Reg = vpu(0x1BA6, "ENCP_VIDEO_VAVON_BLINE");
+pub const ENCP_VIDEO_MAX_LNCNT: Reg = vpu(0x1BAE, "ENCP_VIDEO_MAX_LNCNT");
+pub const ENCP_VIDEO_VAVON_ELINE: Reg = vpu(0x1BAF, "ENCP_VIDEO_VAVON_ELINE");
+pub const VPU_VIU_VENC_MUX_CTRL: Reg = vpu(0x271A, "VPU_VIU_VENC_MUX_CTRL");
+pub const VPU_HDMI_SETTING: Reg = vpu(0x271B, "VPU_HDMI_SETTING");
+/// The encoder's live scan position (measured on the bench): bits 28:16 line, 12:0 pixel.
+pub const ENCP_INFO_READ: Reg = vpu(0x271D, "ENCP_INFO_READ");
+
+// VPP and the G12A blend path (A.6).
+pub const VPP_POSTBLEND_H_SIZE: Reg = vpu(0x1D21, "VPP_POSTBLEND_H_SIZE");
+pub const VPP_OUT_H_V_SIZE: Reg = vpu(0x1DA5, "VPP_OUT_H_V_SIZE");
+pub const VPP_OSD1_BLD_H_SCOPE: Reg = vpu(0x1DF5, "VPP_OSD1_BLD_H_SCOPE");
+pub const VPP_OSD1_BLD_V_SCOPE: Reg = vpu(0x1DF6, "VPP_OSD1_BLD_V_SCOPE");
+pub const VD1_BLEND_SRC_CTRL: Reg = vpu(0x1DFB, "VD1_BLEND_SRC_CTRL");
+pub const OSD1_BLEND_SRC_CTRL: Reg = vpu(0x1DFD, "OSD1_BLEND_SRC_CTRL");
+pub const VIU_OSD_BLEND_CTRL: Reg = vpu(0x39B0, "VIU_OSD_BLEND_CTRL");
+
+// The OSD's RGB to YUV matrix (A.3 step 3, A.13, A.15, measured).
+pub const VPP_WRAP_OSD1_MATRIX_COEF00_01: Reg = vpu(0x3D60, "VPP_WRAP_OSD1_MATRIX_COEF00_01");
+pub const VPP_WRAP_OSD1_MATRIX_COEF02_10: Reg = vpu(0x3D61, "VPP_WRAP_OSD1_MATRIX_COEF02_10");
+pub const VPP_WRAP_OSD1_MATRIX_COEF11_12: Reg = vpu(0x3D62, "VPP_WRAP_OSD1_MATRIX_COEF11_12");
+pub const VPP_WRAP_OSD1_MATRIX_COEF20_21: Reg = vpu(0x3D63, "VPP_WRAP_OSD1_MATRIX_COEF20_21");
+pub const VPP_WRAP_OSD1_MATRIX_COEF22: Reg = vpu(0x3D64, "VPP_WRAP_OSD1_MATRIX_COEF22");
+pub const VPP_WRAP_OSD1_MATRIX_EN_CTRL: Reg = vpu(0x3D6D, "VPP_WRAP_OSD1_MATRIX_EN_CTRL");
+
+/// The five coefficient registers, in order.
+pub const MATRIX_COEFS: [Reg; 5] = [
+    VPP_WRAP_OSD1_MATRIX_COEF00_01,
+    VPP_WRAP_OSD1_MATRIX_COEF02_10,
+    VPP_WRAP_OSD1_MATRIX_COEF11_12,
+    VPP_WRAP_OSD1_MATRIX_COEF20_21,
+    VPP_WRAP_OSD1_MATRIX_COEF22,
+];
+
+/// HHI_GCLK_MPEG2: bit [`GCLK_VPU_INTR`] gates the vertical-sync interrupt (`vpu_intr`, A.7).
+pub const HHI_GCLK_MPEG2: Reg = Reg {
+    block: Block::Hhi,
+    off: 0x148,
+    name: "HHI_GCLK_MPEG2",
+};
+pub const GCLK_VPU_INTR: u32 = 25;
+
+// The canvas table's registers (A.4), from the start of the canvas block.
+pub const DMC_CAV_LUT_DATAL: Reg = Reg {
+    block: Block::Canvas,
+    off: 0,
+    name: "DMC_CAV_LUT_DATAL",
+};
+pub const DMC_CAV_LUT_DATAH: Reg = Reg {
+    block: Block::Canvas,
+    off: 4,
+    name: "DMC_CAV_LUT_DATAH",
+};
+pub const DMC_CAV_LUT_ADDR: Reg = Reg {
+    block: Block::Canvas,
+    off: 8,
+    name: "DMC_CAV_LUT_ADDR",
+};
+
+/// Bytes of each block the driver needs mapped (the highest offset used, plus one register).
+pub const VPU_SPAN: u64 = VPP_WRAP_OSD1_MATRIX_EN_CTRL.off as u64 + 4;
+pub const HHI_SPAN: u64 = HHI_GCLK_MPEG2.off as u64 + 4;
+pub const CANVAS_SPAN: u64 = DMC_CAV_LUT_ADDR.off as u64 + 4;
+
+/// VENC_INTCTRL value enabling the vertical-sync interrupt: the ENCI line-reset bit, which
+/// Linux uses for every output but MIPI-DSI (A.7).
+pub const VENC_INTCTRL_VSYNC: u32 = 1 << 1;
+
+/// Physical addresses of the three blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bases {
+    pub vpu: u64,
+    pub hhi: u64,
+    pub canvas: u64,
+}
+
+impl Bases {
+    /// The physical address of `r`.
+    pub const fn pa(&self, r: Reg) -> u64 {
+        let base = match r.block {
+            Block::Vpu => self.vpu,
+            Block::Hhi => self.hhi,
+            Block::Canvas => self.canvas,
+        };
+        base + r.off as u64
+    }
+}
+
+/// The blocks on the BPI-M5 / M2 Pro (section 0): VPU 0xFF90_0000, HHI 0xFF63_C000, canvas
+/// 0xFF63_8048.
+pub const M5: Bases = Bases {
+    vpu: 0xFF90_0000,
+    hhi: 0xFF63_C000,
+    canvas: 0xFF63_8048,
+};

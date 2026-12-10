@@ -129,7 +129,7 @@ pub fn parse_simplefb(n: &Node<'_>) -> Result<SimpleFb, SimpleFbError> {
 /// Whether `[base, base + len)` is RAM the direct map reaches: inside a RAM range and clear of
 /// `no-map` reserved memory (left unmapped by `mm::init`; a framebuffer there is mapped
 /// write-combining instead).
-fn in_ram(base: u64, len: u64) -> bool {
+pub(crate) fn in_ram(base: u64, len: u64) -> bool {
     let fdt = dtb::get();
     let end = base.saturating_add(len);
     let page = crate::mm::PAGE_SIZE as u64;

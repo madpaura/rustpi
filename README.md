@@ -124,7 +124,7 @@ loaded by U-Boot):
 | Area | Support |
 |---|---|
 | CPU | 4 × Cortex-A55, PSCI SMP, GICv2, the Amlogic UART as the serial console |
-| Display | the HDMI picture U-Boot set up (a fixed mode: plug the screen in before power-on), software cursor |
+| Display | the SoC's video output unit, taking over the HDMI picture U-Boot set up (a fixed mode: plug the screen in before power-on): tear-free page flips on the vertical-sync interrupt; software cursor |
 | USB | a new xHCI driver on the SoC's DWC3 controller, at USB 2 speeds: the on-board hub, keyboards and mice behind it; USB sticks, external hubs and hot plugging are proven on QEMU's xHCI and not yet tried on the board |
 | Wired network | the on-board Ethernet (DesignWare GMAC, RTL8211F PHY): DHCP, DNS, NTP, HTTP and HTTPS downloads; seen at 100 Mbit/s, gigabit not yet |
 | Storage | SD card: the persistent `/data` volume on the card's second partition, sized to the card at first boot; the on-board eMMC is found and read (it is only written if it carries a vibeOS data partition) |

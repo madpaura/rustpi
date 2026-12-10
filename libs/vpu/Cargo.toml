@@ -1,0 +1,6 @@
+[package]
+name = "vibe-vpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

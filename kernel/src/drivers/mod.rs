@@ -14,6 +14,8 @@
 //!   power off without PSCI).
 //! * [`meson_rng`] / [`meson_clk`] — Banana Pi BPI-M5 (Amlogic S905X3) hardware RNG (entropy) and
 //!   the peripheral clock gates its drivers switch on.
+//! * [`meson_vpu`] — the BPI-M5's display: U-Boot's picture taken over with vertical-sync page
+//!   flips (the pure half is `vibe-vpu`).
 //! * [`dwc3`] — the BPI-M5's USB host up to live xHCI registers ([`dwc3::host`]): the DWC3 core
 //!   in host mode, and in front of it the Amlogic glue and USB2 PHYs ([`meson_usb`]), the power
 //!   domain ([`meson_pwrc`]), resets ([`meson_reset`]) and the hub's GPIOs ([`meson_gpio`]).
@@ -60,6 +62,7 @@ pub mod meson_pwrc;
 pub mod meson_reset;
 pub mod meson_rng;
 pub mod meson_usb;
+pub mod meson_vpu;
 pub mod net;
 pub mod observer;
 pub mod partition;

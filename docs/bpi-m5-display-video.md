@@ -905,6 +905,30 @@ position register gives the line being scanned, which is what a driver needs to 
 vertical-sync interrupt fires and that its register writes land in blanking (lines 745..749 and
 0..24 of 750).
 
+## The display driver on the board (`kernel/src/drivers/meson_vpu.rs`, same day)
+
+- The hand-over snapshot validates and is adopted as computed: 1280x720, stride 5120, canvas
+  0x4E at 0x7FC6_C000, encoder 1650x750. The only write at start is the OSD matrix's last
+  coefficient, 0 -> **0x1FD8** (what Linux's rounding gives; its other eight values reproduce the
+  four words U-Boot wrote). The user saw a correct picture.
+- **The vertical-sync interrupt arrives** with VENC_INTCTRL = 2 (the "ENCI line reset" bit Linux
+  uses for every output but DSI works for HDMI here), on SPI 3, edge. Reading VENC_INTFLAG first,
+  as Linux does, is enough: no storm, no missing interrupt.
+- **Where it fires**: over 120 flips the handler was entered on line **0** every time
+  (`ENCP_INFO_READ`), and the canvas rewrite (three writes and a read-back: A.8's "six accesses"
+  is four) was over on line 0 too. The active picture starts at line 25, so the write has the
+  whole leading blanking (0.55 ms at 720p) in hand; none had to be deferred. A canvas entry
+  rewritten there shows the new buffer from the first visible line: the flip can be reported
+  complete at the writing interrupt, which is the driver's default (60 flips per second;
+  `vpu=late` reports at the following one).
+- **The frame period** is 16 698..16 700 us (59.880 Hz), not the 16 667 us of exactly 74.25 MHz:
+  the pixel clock U-Boot leaves is about 74.10 MHz (computed from the period and the 1650x750
+  total, against the kernel's 24 MHz timer).
+- An idle desktop takes no display interrupt (the interrupt is enabled only while a flip is in
+  flight): 120 flips took an hour of an untouched screen.
+- VIU_OSD1_CTRL_STAT2 reads differently from boot to boot in its upper bits (0x00EE_7FC0,
+  0x00F9_7FC0): status, not configuration.
+
 # Scope summary
 
 | Goal | Known precisely | Guesswork | Main risk without an emulator |
