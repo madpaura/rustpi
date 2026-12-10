@@ -212,7 +212,8 @@ line levels in 23:16), 0x4C IRQ_EN / IRQ status bits (RX CRC errors 7:0, TX CRC 
 error 9, response CRC 10, response timeout 11, descriptor timeout 12, end-of-chain 13,
 response-status 14, SDIO 15), 0x50 CMD_CFG, 0x54 CMD_ARG, 0x58 CMD_DAT (DMA address),
 0x5C..0x68 CMD_RSP0..3. Commands are 16-byte descriptors {cmd_cfg, cmd_arg, cmd_data, cmd_resp}
-that can be chained in DRAM or written straight into 0x50..0x5C (writing CMD_RSP/0x5C starts it).
+that can be chained in DRAM or written straight into 0x50..0x5C (writing CMD_ARG/0x54, last, starts it;
+driver-level detail in `bpi-m5-net-mmc.md`).
 CMD_CFG: 8:0 length, 9 block mode, 10 R1b, 11 end-of-chain, 15:12 timeout (log2 ms), 16 no-resp,
 17 no-cmd, 18 data I/O, 19 write, 20 resp-no-CRC, 21 136-bit resp, 22 resp to DDR, 23 data to
 internal SRAM, 29:24 command index, 30 error, 31 owner. Internal SRAM buffer at offset 0x200
