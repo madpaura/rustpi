@@ -101,5 +101,21 @@ Ethernet during the tests.
 
 | Board | What differs | Effort |
 |---|---|---|
-| Pi 3 Model B+ | Faster Ethernet (LAN7515), dual-band WiFi/Bluetooth (CYW43455, 5 GHz) | medium |
-| Pi 3 A+, Pi Zero 2 W | No Ethernet; the WiFi of the B+ or the B | small–medium |
+| Pi 3 Model B+ | Faster Ethernet (LAN7515), dual-band WiFi/Bluetooth (CYW43455, 5 GHz) | **written, untested**: see below |
+| Pi 3 A+, Pi Zero 2 W | No Ethernet; the WiFi of the B+ (A+) or a CYW43436 (Zero 2 W) | small–medium after the B+ |
+
+### Model B+: experimental (2026-12-10)
+
+Written without a board, from the chips' Linux drivers; the same card image boots both models.
+
+- Done: the B+'s device tree on the card and its WiFi/Bluetooth firmware in the image (pinned,
+  `firmware/rpi3`); the WiFi driver finds the chip's cores in its enumeration ROM (checked on the
+  Model B: same addresses as before, WiFi joins) and boots a Cortex-R4 chip (the 43455) as well
+  as the Cortex-M3 one; the Bluetooth patch and flow control by board; a LAN7800 Ethernet driver
+  (`kernel/src/drivers/usb/lan78xx.rs`, framing host-tested in `vibe_usb::lan78xx`); `hwinfo`
+  says `board.support experimental`; a tester's guide (`docs/rpi3-b-plus.md`).
+- Untested on hardware: all of the above on a B+. Cheapest real check without a B+: a LAN7800
+  USB adapter (`0424:7800`) on the Model B exercises the Ethernet driver.
+- Not done: 5 GHz channel lists (the firmware's defaults, from the CLM, apply), the 43455's
+  save/restore power states, PoE HAT fan, the B+'s 1.4 GHz thermal soft limit (the firmware
+  handles it).

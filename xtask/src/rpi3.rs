@@ -404,6 +404,9 @@ pub fn card_image(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copied from `--firmware` when there (the Model B+'s device tree, experimental).
+pub const FIRMWARE_OPTIONAL: [&str; 1] = ["bcm2710-rpi-3-b-plus.dtb"];
+
 /// Firmware files copied from `--firmware` (relative paths).
 pub const FIRMWARE: [&str; 5] = [
     "bootcode.bin",
@@ -457,6 +460,11 @@ pub fn write_sd(
     if let Some(fw) = firmware {
         for f in FIRMWARE {
             cp(&fw.join(f), &out.join(f))?;
+        }
+        for f in FIRMWARE_OPTIONAL {
+            if fw.join(f).is_file() {
+                cp(&fw.join(f), &out.join(f))?;
+            }
         }
     }
     Ok(())

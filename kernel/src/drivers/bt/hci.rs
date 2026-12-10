@@ -16,7 +16,14 @@ use crate::time::Instant;
 use crate::{info, sched, warn};
 
 /// The chip's patch file, installed by xtask when the build host has it.
-const FIRMWARE: &str = "/lib/firmware/brcm/BCM43430A1.hcd";
+/// The patch for the board's chip: the Model B's BCM43430A1, the B+'s BCM4345C0 (experimental).
+fn firmware() -> &'static str {
+    if super::is_b_plus() {
+        "/lib/firmware/brcm/BCM4345C0.hcd"
+    } else {
+        "/lib/firmware/brcm/BCM43430A1.hcd"
+    }
+}
 /// How long a command may take to be answered.
 const CMD_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Number Of Completed Packets.
@@ -93,7 +100,7 @@ impl Hci {
         // The patch comes with the system image, which may not be mounted yet (as WiFi).
         let mut fw = None;
         for _ in 0..100 {
-            fw = crate::fs::initrd::system_file(FIRMWARE);
+            fw = crate::fs::initrd::system_file(firmware());
             if fw.is_some() || crate::fs::initrd::system_file("/bin/init").is_some() {
                 break;
             }
@@ -115,7 +122,7 @@ impl Hci {
             }
             None => info!(
                 "bt: no {} in the system image: running the ROM firmware",
-                FIRMWARE
+                firmware()
             ),
         }
         // Launching a patch restarted the chip at its boot speed.
@@ -199,7 +206,12 @@ impl Hci {
             self.addr = addr;
             crate::hwinfo::set("bluetooth.address", &alloc::format!("{addr}"));
         }
-        crate::hwinfo::set("bluetooth.chip", "Broadcom BCM43430A1 (UART, H4)");
+        let chip = if super::is_b_plus() {
+            "Cypress CYW43455 / BCM4345C0 (UART, H4, experimental)"
+        } else {
+            "Broadcom BCM43430A1 (UART, H4)"
+        };
+        crate::hwinfo::set("bluetooth.chip", chip);
         crate::hwinfo::set("bluetooth.firmware", what);
     }
 
@@ -251,7 +263,7 @@ impl Hci {
     /// Downloads a `.hcd` patch, then resets into it.
     fn patch(&mut self, fw: &[u8]) -> Result<(), String> {
         let records = hcd::validate(fw)
-            .map_err(|at| alloc::format!("{}: truncated record at byte {}", FIRMWARE, at))?;
+            .map_err(|at| alloc::format!("{}: truncated record at byte {}", firmware(), at))?;
         let t = Instant::now();
         self.command(cmd::BCM_DOWNLOAD_MINIDRIVER, &[])
             .map_err(|e| alloc::format!("Download Minidriver: {e}"))?;

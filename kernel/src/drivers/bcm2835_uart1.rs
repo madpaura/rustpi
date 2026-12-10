@@ -109,7 +109,7 @@ pub fn get() -> Option<&'static MiniUart> {
     });
     let u = UART1.set(u).unwrap_or_else(|_| UART1.get().expect("set"));
     if let (Some(mu), Some(n)) = (u, node) {
-        match dtb::irq_spec(&fdt, &n, 0).map(|s| (s.intid, irq::register_spec(s, on_irq, mu as *const MiniUart as usize))) {
+        match dtb::irq_spec(fdt, &n, 0).map(|s| (s.intid, irq::register_spec(s, on_irq, mu as *const MiniUart as usize))) {
             Some((i, Ok(()))) => info!("uart1: mini UART, interrupt {}", i),
             Some((i, Err(_))) => warn!("uart1: interrupt {} already taken", i),
             None => warn!("uart1: no interrupt described"),

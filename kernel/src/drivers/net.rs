@@ -41,6 +41,16 @@ pub trait NetDevice: Send + Sync {
 
 static DEVICES: SpinLock<Vec<&'static dyn NetDevice>> = SpinLock::new(Vec::new());
 
+/// A name for one more wired device: `eth0`, then `eth1`... (a USB adapter beside the board's).
+pub fn next_wired_name() -> alloc::string::String {
+    let n = DEVICES
+        .lock()
+        .iter()
+        .filter(|d| d.name().starts_with("eth"))
+        .count();
+    alloc::format!("eth{n}")
+}
+
 pub fn register(dev: &'static dyn NetDevice) {
     DEVICES.lock().push(dev);
     // Registered after the network stack started (a USB adapter): attach it now.

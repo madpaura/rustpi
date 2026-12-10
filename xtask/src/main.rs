@@ -106,7 +106,8 @@ commands:
                         writes an existing image, `--yes` skips the question)
   rpi3-sd OUTDIR        build and write a Raspberry Pi 3 FAT boot partition directory: kernel8.img,
                         system.img, config.txt, cmdline.txt; `--firmware FWDIR` also copies bootcode.bin,
-                        start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo from FWDIR
+                        start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo (and
+                        bcm2710-rpi-3-b-plus.dtb for a B+, when there) from FWDIR
                         (nothing is downloaded); `--release` for the release profile; `--jtag` writes
                         the JTAG boot card instead (jtagstub.img parks core 0 for `rpi3-jtag boot`)
   disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`

@@ -1,4 +1,5 @@
-//! WiFi: the Raspberry Pi 3's Broadcom/Cypress BCM43430 (CYW43430), on SDIO behind the Arasan
+//! WiFi: the Raspberry Pi 3's Broadcom/Cypress BCM43430 (CYW43430; the Model B+'s CYW43455,
+//! experimental: see `chip`), on SDIO behind the Arasan
 //! SDHCI (GPIO 34-39), powered through the firmware's GPIO expander (WL_ON).
 //!
 //! The chip is "FullMAC": its own ARM core runs Broadcom's firmware, which does 802.11 and
@@ -22,9 +23,23 @@ use super::sdhci::Sdhci;
 use crate::dtb;
 use crate::{info, mm, sched, warn};
 
-const FIRMWARE: &str = "/lib/firmware/brcm/brcmfmac43430-sdio.bin";
-const NVRAM: &str = "/lib/firmware/brcm/brcmfmac43430-sdio.txt";
-const CLM: &str = "/lib/firmware/brcm/brcmfmac43430-sdio.clm_blob";
+/// A chip's files in the system image: firmware, radio calibration (NVRAM), regulatory data.
+struct Files {
+    firmware: &'static str,
+    nvram: &'static str,
+    clm: &'static str,
+}
+
+const FILES_43430: Files = Files {
+    firmware: "/lib/firmware/brcm/brcmfmac43430-sdio.bin",
+    nvram: "/lib/firmware/brcm/brcmfmac43430-sdio.txt",
+    clm: "/lib/firmware/brcm/brcmfmac43430-sdio.clm_blob",
+};
+const FILES_43455: Files = Files {
+    firmware: "/lib/firmware/brcm/brcmfmac43455-sdio.bin",
+    nvram: "/lib/firmware/brcm/brcmfmac43455-sdio.txt",
+    clm: "/lib/firmware/brcm/brcmfmac43455-sdio.clm_blob",
+};
 
 /// Firmware GPIO expander line of the WiFi chip's power/reset (Pi 3 Model B).
 const EXPANDER_WL_ON: u32 = 1;
@@ -167,11 +182,23 @@ fn bring_up(regs: crate::mm::mmio::MmioRegion) -> Result<(sdpcm::Bus, [u8; 6]), 
         Ok(c) => {
             info!(
                 "wifi: Broadcom chip {} rev {} (id {:#x})",
-                c.id, c.rev, c.raw_id
+                c.name(),
+                c.rev,
+                c.raw_id
             );
+            let experimental = if c.id == chip::ID_4345 {
+                ", experimental"
+            } else {
+                ""
+            };
             crate::hwinfo::set(
                 "wifi.chip",
-                &alloc::format!("Broadcom/Cypress BCM{} rev {} (SDIO)", c.id, c.rev),
+                &alloc::format!(
+                    "Broadcom/Cypress BCM{} rev {} (SDIO{})",
+                    c.name(),
+                    c.rev,
+                    experimental
+                ),
             );
             c
         }
@@ -180,21 +207,32 @@ fn bring_up(regs: crate::mm::mmio::MmioRegion) -> Result<(sdpcm::Bus, [u8; 6]), 
             return Err(Fatal::No);
         }
     };
-    if c.id != 43430 {
-        warn!("wifi: only the BCM43430 is supported");
-        return Err(Fatal::Yes);
-    }
+    let files = match (c.id, c.cpu) {
+        (chip::ID_43430, chip::Cpu::Cm3) => &FILES_43430,
+        (chip::ID_4345, chip::Cpu::Cr4) => {
+            warn!("wifi: CYW43455 (Raspberry Pi 3 B+): experimental support");
+            &FILES_43455
+        }
+        _ => {
+            warn!("wifi: BCM{} is not supported (BCM43430, CYW43455)", c.name());
+            return Err(Fatal::Yes);
+        }
+    };
     // The firmware files come with the system image (xtask installs them for the Pi).
     let mut fw = None;
     for _ in 0..100 {
-        fw = crate::fs::initrd::system_file(FIRMWARE).zip(crate::fs::initrd::system_file(NVRAM));
+        fw = crate::fs::initrd::system_file(files.firmware)
+            .zip(crate::fs::initrd::system_file(files.nvram));
         if fw.is_some() || crate::fs::initrd::system_file("/bin/init").is_some() {
             break;
         }
         sched::sleep(Duration::from_millis(50)); // the image is not mounted yet
     }
     let Some((firmware, nvram)) = fw else {
-        warn!("wifi: no {} / {} in the system image", FIRMWARE, NVRAM);
+        warn!(
+            "wifi: no {} / {} in the system image",
+            files.firmware, files.nvram
+        );
         return Err(Fatal::Yes);
     };
     let t = crate::time::Instant::now();
@@ -210,7 +248,7 @@ fn bring_up(regs: crate::mm::mmio::MmioRegion) -> Result<(sdpcm::Bus, [u8; 6]), 
         }
     }
     let mut bus = sdpcm::Bus::new(host, c);
-    match configure(&mut bus) {
+    match configure(&mut bus, files.clm) {
         Ok(m) => Ok((bus, m)),
         Err(e) => {
             warn!("wifi: firmware setup failed: {:?}", e);
@@ -236,7 +274,7 @@ pub fn get() -> Option<&'static Wlan> {
 }
 
 /// Asks the firmware who it is, loads the regulatory data, picks the events, brings it up.
-fn configure(bus: &mut sdpcm::Bus) -> Result<[u8; 6], sdpcm::BusError> {
+fn configure(bus: &mut sdpcm::Bus, clm_path: &str) -> Result<[u8; 6], sdpcm::BusError> {
     let mut ver = [0u8; 128];
     bus.get_var("ver", &mut ver)?;
     let end = ver
@@ -252,11 +290,11 @@ fn configure(bus: &mut sdpcm::Bus) -> Result<[u8; 6], sdpcm::BusError> {
         "wifi: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     );
-    match crate::fs::initrd::system_file(CLM) {
+    match crate::fs::initrd::system_file(clm_path) {
         Some(clm) => load_clm(bus, clm)?,
         None => warn!(
             "wifi: no {} (regulatory data): the firmware's defaults apply",
-            CLM
+            clm_path
         ),
     }
     use sdpcm::*;

@@ -253,6 +253,9 @@ pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// Also the Bluetooth half's patch, `BCM43430A1.hcd`: optional, the chip runs its ROM firmware
 /// without it, but that one shares the antenna badly with WiFi (LE links fail with 0x3e while
 /// WiFi is up).
+///
+/// And the same set for the Pi 3 Model B+'s CYW43455 (experimental: the kernel picks by chip
+/// and board), its calibration installed as `brcmfmac43455-sdio.txt`.
 fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
     let committed = crate::root().join("firmware").join("rpi3").join("brcm");
     let base = std::env::var_os("VIBEOS_WIFI_FIRMWARE")
@@ -272,6 +275,13 @@ fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
             "brcmfmac43430-sdio.txt",
         ),
         ("BCM43430A1.hcd", "BCM43430A1.hcd"),
+        ("brcmfmac43455-sdio.bin", "brcmfmac43455-sdio.bin"),
+        ("brcmfmac43455-sdio.clm_blob", "brcmfmac43455-sdio.clm_blob"),
+        (
+            "brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt",
+            "brcmfmac43455-sdio.txt",
+        ),
+        ("BCM4345C0.hcd", "BCM4345C0.hcd"),
     ];
     let mut got = Vec::new();
     for (src, dst) in wanted {
@@ -297,6 +307,11 @@ fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
                 got.push(format!("{dst} {} KiB", d.len().div_ceil(1024)));
                 files.push((format!("lib/firmware/brcm/{dst}"), d));
             }
+            _ if src.contains("4345") => eprintln!(
+                "xtask: warning: no {} under {} (the Pi 3 B+'s WiFi/Bluetooth will not work)",
+                src,
+                base.display()
+            ),
             _ if src.ends_with(".hcd") => eprintln!(
                 "xtask: warning: no {} under {} (Bluetooth runs its ROM firmware, which loses \
                  LE links while WiFi is up: install bluez-firmware)",

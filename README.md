@@ -92,7 +92,9 @@ Every driver below was written for this port, in Rust:
 
 ### What you need
 
-- A **Raspberry Pi 3 Model B** (the B+ and other models are not supported yet; Pi 4 and 5 are next)
+- A **Raspberry Pi 3 Model B** (the **B+** boots the same card with experimental drivers for its
+  WiFi, Bluetooth and Ethernet, not yet run on one: [docs/rpi3-b-plus.md](docs/rpi3-b-plus.md); other
+  models are not supported yet)
 - A microSD card of 1 GB or more (everything on it is erased)
 - An HDMI screen, and a USB keyboard and mouse (Bluetooth ones can be paired later)
 

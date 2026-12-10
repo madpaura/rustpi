@@ -39,7 +39,8 @@ libs/term/     vibe-term     terminal emulator core: VT parser, screen model, re
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standard/hub descriptors, port status, HID
-                             report descriptors and report decoding to evdev events, HID usage -> Linux key codes
+                             report descriptors and report decoding to evdev events, HID usage -> Linux key codes,
+                             the LAN7800 Ethernet chip's bulk framing (`lan78xx`)
                              (the kernel's DWC2 host stack in `kernel/src/drivers/usb/` uses it)
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
@@ -120,7 +121,10 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input,
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
-                             image's /lib/firmware/brcm
+                             image's /lib/firmware/brcm (Model B, and the B+'s: experimental, `docs/rpi3-b-plus.md`:
+                             the WiFi driver reads the chip's cores from its enumeration ROM and boots the B's
+                             Cortex-M3 43430 or the B+'s Cortex-R4 43455; `drivers/usb/lan78xx.rs` the B+'s Ethernet;
+                             the Bluetooth patch by board; `hwinfo` `board.support`)
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,

@@ -27,17 +27,20 @@ pub const DATA_MIB: u32 = 64;
 pub const CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=mmc0p2 bt=on";
 
 /// The boot firmware files, relative to `firmware/rpi3/boot`.
-pub const BOOT_FILES: [&str; 6] = [
+pub const BOOT_FILES: [&str; 7] = [
     "bootcode.bin",
     "start.elf",
     "fixup.dat",
     "bcm2710-rpi-3-b.dtb",
+    // The Model B+ (experimental): the firmware loads this one there by itself.
+    "bcm2710-rpi-3-b-plus.dtb",
     "overlays/disable-bt.dtbo",
     "LICENCE.broadcom",
 ];
 
 const README_TXT: &str = "\
 RustPi - an OS for the Raspberry Pi 3 Model B, written in Rust.
+(The Model B+ boots from this card too: experimental, see docs/rpi3-b-plus.md.)
 https://github.com/madpaura/rustpi
 
 This is the card's boot partition. cmdline.txt holds the kernel's options:
@@ -324,6 +327,10 @@ mod tests {
         assert_eq!(
             r.read("/bcm2710-rpi-3-b.dtb").unwrap(),
             b"bcm2710-rpi-3-b.dtb"
+        );
+        assert_eq!(
+            r.read("/bcm2710-rpi-3-b-plus.dtb").unwrap(),
+            b"bcm2710-rpi-3-b-plus.dtb"
         );
         let cmd = String::from_utf8(r.read("/cmdline.txt").unwrap()).unwrap();
         assert!(cmd.contains("data=mmc0p2"), "{cmd}");

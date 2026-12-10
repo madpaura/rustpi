@@ -80,7 +80,7 @@ pub fn get() -> Option<&'static Spi> {
     });
     let s = SPI0.set(spi).unwrap_or_else(|_| SPI0.get().expect("set"));
     if let (Some(spi), Some(n)) = (s, node) {
-        match dtb::irq_spec(&fdt, &n, 0).map(|sp| (sp.intid, irq::register_spec(sp, on_irq, spi as *const Spi as usize))) {
+        match dtb::irq_spec(fdt, &n, 0).map(|sp| (sp.intid, irq::register_spec(sp, on_irq, spi as *const Spi as usize))) {
             Some((i, Ok(()))) => info!("spi: SPI0, interrupt {}", i),
             Some((i, Err(_))) => warn!("spi: interrupt {} already taken", i),
             None => warn!("spi: no interrupt described"),

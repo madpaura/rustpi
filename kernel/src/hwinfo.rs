@@ -138,6 +138,14 @@ fn pi_revision(rev: u32, out: &mut String) {
     if !model.is_empty() {
         line(out, "board.type", format_args!("Raspberry Pi {model}"));
     }
+    // What RustPi was tested on, and what it was only written for (same SoC, other radios and
+    // Ethernet: docs/rpi3-b-plus.md).
+    let support = match ty {
+        0x08 => "supported",
+        0x0d | 0x0e | 0x12 => "experimental (not tested on this board: please report)",
+        _ => "not supported",
+    };
+    line(out, "board.support", support);
     line(out, "board.pcb_revision", format_args!("1.{}", rev & 0xf));
     let maker = match (rev >> 16) & 0xf {
         0 => "Sony UK",
