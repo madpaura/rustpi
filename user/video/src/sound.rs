@@ -146,6 +146,7 @@ pub fn run_wav(shared: Arc<Shared>, resource: Handle, path: String) {
     shared.state.lock().info = Some(Info {
         duration_us,
         video: false,
+        frame_us: 0,
         description: alloc::format!(
             "{} Hz {}, WAV",
             wav.rate,

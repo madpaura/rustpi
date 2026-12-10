@@ -1111,6 +1111,62 @@ boot, took 4.8 s with the comparisons; each session powers the decoder up and do
 (the largest packet, in 64 KiB steps), the motion vectors and the stream's reference count + 6 pictures (each luma +
 chroma in one block); 720p with one reference: about 30 MiB in all.
 
+## Films on the board (`kernel/src/object/vdec.rs`, `user/video`, same day)
+
+The decoder reaches userspace as a session handle (`VDEC_OPEN`..`VDEC_CONTROL`, `vibe_abi::vdec`):
+a kernel thread per session drives `meson_vdec` and turns it into two queues (access units in,
+events out: a buffer set, pictures with a ticket, the end, an error with a reason); the buffers
+are read-only contiguous VMOs over reference-counted media-pool blocks, so a buffer still mapped
+or on the video plane never goes back to the pool. The Video app feeds MP4 samples as Annex B
+access units with their presentation times, registers the set with the compositor once and shows
+pictures on VD1 zero-copy. Measured with `perfapp=video:/lib/video-test/film720.mp4
+videomeasure=/lib/video-test/film1080.mp4` (films made by `cargo xtask bpi-m5-sd --test-films`:
+`testsrc2`, libx264 High, 3 B pictures, a key frame every 2 s, 8 s at 30 pictures a second,
+2.5 / 5 Mbit/s; runs `target/bpi-m5/runs/vplay-124122.log`):
+
+| | 720p30 | 1080p30 |
+|---|---|---|
+| Decode pass (nothing waits for the pictures) | 3.3 ms per picture (303/s), first after 23 ms | 7.1 ms per picture (141/s), first after 51 ms |
+| Packet to picture (decode and reordering) | 71 ms average, 97 ms at most | 158 ms average, 211 ms at most |
+| Played (pause at 3 s for 1 s, seek from 5 s to 1 s, to the end) | 360 shown, 0 dropped, 0 late | 361 shown, 0 dropped, 0 late |
+| Rate held after the seek | 29.998/s | 29.998/s |
+| Seek to the first picture on screen | 119 ms | 249 ms |
+| CPU while playing (4 cores) | machine 1 %, app 0.4 %, compositor 0.3 % of a core | machine 1 %, app 0.5 %, compositor 0.3 % |
+| Flush (stop, power down and up, firmware, the set kept) | 5.1..5.7 ms | 5.2..5.6 ms |
+
+Without a video plane (`vpu=off`, simplefb) the app converts NV12 to I420 and draws: 720p held
+29.998/s with nothing dropped, 14 ms of drawing per picture, the app at 56 % of a core and the
+compositor at 19 % (run `vplay-124226.log`). `vdec=mem:24` (too small for 720p's pictures): the
+session reports `REASON_MEMORY`, the app says so, the decoder powers down (`vplay-124344.log`).
+
+What the board taught on the way:
+
+1. **The drain's configuration frees every picture** (as `vibe_vdec::sim` models it: after a second
+   configuration every picture is the firmware's). A client that holds pictures at the end of a
+   film (the one on screen, the queue) would get its buffer overwritten by the end-of-stream
+   sequence's 16x16 picture and the bookkeeping fails on the report. The drain's answer now points
+   the canvases of the pictures the firmware may use at a scratch block, and the end-of-stream
+   picture is recognised by its timestamp before the bookkeeping. Clean ends with pictures held, on
+   the board and in the simulator (`flush_after_the_end`).
+2. **A flush keeps the buffer set**: stop the firmware, power down and up, start again offering the
+   picture and motion-vector buffers (`Session::stop_keeping` / `start_with`); the next SRC_CHANGE
+   of the same size takes them, another size frees them (a new set). Two 1080p sets do not fit the
+   64 MiB pool, so a reopen with fresh buffers while the old ones are still registered with the
+   compositor would fail. After a flush the decoder may write any buffer of the set, the one on
+   screen included: the app hides the picture until the first one at the new place.
+3. **Timestamps**: the session keeps the last 64 packets' timestamps; the app feeds at most 24
+   packets ahead of the pictures out (the 16 MiB stream ring would take a whole film).
+4. **Buffers held**: the set is the stream's reference count + 6; the app holds at most four (two
+   queued, on screen, the one before), so the decoder always has its references and one to decode
+   into.
+5. **The clock** (no sound on this board) starts at the first picture after a start or a seek: from
+   the press of play the first pictures (decoder start-up, 20..50 ms) would be late, and from a
+   seek the first one was dropped as overtaken in the first runs.
+
+Not seen: the translucent desktop pixels over video (another change), fullscreen and the open
+dialog on the board (the code is the Pi's), streams with interlaced pictures, films longer than
+8 s.
+
 # Scope summary
 
 | Goal | Known precisely | Guesswork | Main risk without an emulator |

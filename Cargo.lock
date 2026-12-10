@@ -656,6 +656,7 @@ dependencies = [
  "vibe-gfx",
  "vibe-mmal",
  "vibe-mp4",
+ "vibe-proto",
  "vibe-rt",
  "vibe-ui",
 ]

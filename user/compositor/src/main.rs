@@ -195,6 +195,8 @@ struct Compositor {
     services: Option<Handle>,
     /// Capabilities `apps.conf` grants to launched commands.
     grants: Vec<options::Grant>,
+    /// `perfapp`: the command and argument to start once the first frame is on screen.
+    perf_app: Option<(alloc::string::String, alloc::string::String)>,
     clients: Vec<Client>,
     decoder: input::Decoder,
     in_flight: Option<InFlight>,
@@ -300,6 +302,7 @@ fn main() -> i32 {
     };
     let t_setup = Instant::now().as_nanos();
     let (apps, grants) = options::load_apps();
+    let perf_app = opts.perf_app.and_then(|v| options::perf_app(v, &apps));
     // The board's identity (raspberry, banana or none) and with it the default wallpaper.
     let identity = options::identity(process::args().skip(1));
     if let Some(i) = identity {
@@ -453,6 +456,7 @@ fn main() -> i32 {
         root,
         services,
         grants,
+        perf_app,
         clients: Vec::new(),
         decoder: input::Decoder::default(),
         in_flight: None,
@@ -1017,6 +1021,17 @@ impl Compositor {
                 if self.opts.perf_pointer {
                     let (w, h) = (self.fb.width() as i32, self.fb.height() as i32);
                     self.probe = Some(probe::Probe::new(done, w, h));
+                }
+                if let Some((command, arg)) = self.perf_app.take() {
+                    let hs = self.grant(&command);
+                    let line = if arg.is_empty() {
+                        command.clone()
+                    } else {
+                        alloc::format!("{command} {arg}")
+                    };
+                    if let Some(pid) = launch(&line, hs) {
+                        self.eng.app_launched(now, pid, &command);
+                    }
                 }
                 println!(
                     "compositor: ready, first frame on screen at {} ms uptime ({} ms after start)",

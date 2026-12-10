@@ -112,6 +112,32 @@ pub struct Picture {
     pub structure: u8,
 }
 
+/// The picture buffers (and their motion-vector buffer) of a stopped session, kept for the next
+/// session of the same stream: a flush for a seek stops the firmware and starts it again
+/// without freeing what the client has mapped or shows ([`Session::stop_keeping`],
+/// [`Session::start_with`]). Offered at the next session's first SRC_CHANGE, taken when the
+/// geometry is the same, else freed and new buffers allocated.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub geometry: Geometry,
+    pub mv: Block,
+    pub pictures: Vec<Block>,
+}
+
+impl Kept {
+    /// Gives the blocks back (when no session takes them).
+    pub fn free(self, io: &mut dyn Io) {
+        io.free(self.mv.pa, self.mv.size);
+        for b in self.pictures {
+            io.free(b.pa, b.size);
+        }
+    }
+}
+
+/// The timestamp the end-of-stream packet is fed with ([`crate::driver::EOS_STAMP`]; callers'
+/// timestamps must differ).
+pub const EOS_STAMP: u64 = u64::MAX;
+
 /// What [`Session::feed`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feed {
@@ -152,6 +178,10 @@ pub struct Session {
     pictures: Vec<Block>,
     packet: Option<Block>,
     geometry: Option<Geometry>,
+    /// Buffers of an earlier session offered for this one ([`Kept`]).
+    kept: Option<Kept>,
+    /// Where the end-of-stream sequence's pictures go (a drain's configuration).
+    eos_scratch: Option<Block>,
     book: Book,
     offsets: Offsets,
     stamps: Stamps,
@@ -195,7 +225,26 @@ impl Allocs {
 impl Session {
     /// Powers the decoder up, loads the firmware and starts the parser (B.3 steps 1..17).
     pub fn start(io: &mut dyn Io, firmware: &[u8], cfg: Config) -> Result<Session, Error> {
-        let fw = firmware::split(firmware).map_err(Error::Firmware)?;
+        Self::start_with(io, firmware, cfg, None)
+    }
+
+    /// [`Session::start`], offering the buffers `kept` from an earlier session of the stream
+    /// (freed here if the start fails).
+    pub fn start_with(
+        io: &mut dyn Io,
+        firmware: &[u8],
+        cfg: Config,
+        kept: Option<Kept>,
+    ) -> Result<Session, Error> {
+        let fw = match firmware::split(firmware) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(k) = kept {
+                    k.free(io);
+                }
+                return Err(Error::Firmware(e));
+            }
+        };
         let mut a = Allocs(Vec::new());
         let r = (|| {
             let fifo = a.take(io, cfg.fifo_size, 64 * 1024, "stream ring")?;
@@ -212,6 +261,9 @@ impl Session {
             Ok(v) => v,
             Err(e) => {
                 a.free_all(io);
+                if let Some(k) = kept {
+                    k.free(io);
+                }
                 return Err(e);
             }
         };
@@ -233,6 +285,8 @@ impl Session {
             pictures: Vec::new(),
             packet: None,
             geometry: None,
+            kept,
+            eos_scratch: None,
             book: Book::new(),
             offsets: Offsets::new(fifo.pa, cfg.fifo_size),
             stamps: Stamps::new(),
@@ -552,6 +606,29 @@ impl Session {
                 && g.mv_size() <= mv.size
             {
                 let count = (self.pictures.len() as u32).min(g.pictures());
+                // A new configuration makes every picture the firmware's again (B.3): its own
+                // 16x16 picture would land in one the client may still hold (on screen). The
+                // canvases of the pictures it may use point at a scratch block meanwhile; the
+                // pictures already decoded are only reported, not written again.
+                let size = g.picture_size();
+                let Some(pa) = io.alloc(size * count, PAGE) else {
+                    self.ended = true;
+                    return Ok(());
+                };
+                let scratch = Block {
+                    pa,
+                    size: size * count,
+                };
+                io.mem_fill(scratch.pa, scratch.size, 0);
+                for k in 0..count {
+                    let (y, uv) = canvas::picture(k as u8);
+                    let (ey, euv) = g.canvases(scratch.pa + k * size);
+                    io.canvas(y, ey);
+                    io.canvas(uv, euv);
+                }
+                if let Some(old) = self.eos_scratch.replace(scratch) {
+                    io.free(old.pa, old.size);
+                }
                 io.write(AV_SCRATCH_1, mv.pa);
                 io.write(AV_SCRATCH_4, mv.pa + g.mv_size());
                 io.write(AV_SCRATCH_0, g.config_word(count));
@@ -564,10 +641,31 @@ impl Session {
             Some(old) if old.same_as(&g) => self.answer(io, g),
             Some(_) => Err(Error::ResolutionChange),
             None => {
-                self.allocate(io, g)?;
+                match self.kept.take() {
+                    // The same stream after a flush: its buffers again (the client may still
+                    // have them mapped or on screen; their contents are left alone).
+                    Some(k) if k.geometry.same_as(&g) => {
+                        io.mem_fill(k.mv.pa, k.mv.size, 0);
+                        self.mv = Some(k.mv);
+                        self.pictures = k.pictures;
+                        self.geometry = Some(g);
+                    }
+                    other => {
+                        if let Some(k) = other {
+                            k.free(io);
+                        }
+                        self.allocate(io, g)?;
+                    }
+                }
                 self.answer(io, g)
             }
         }
+    }
+
+    /// The stream's geometry and its picture buffers (by picture index); `None` before the
+    /// first SRC_CHANGE was answered.
+    pub fn picture_blocks(&self) -> Option<(Geometry, &[Block])> {
+        Some((self.geometry?, &self.pictures))
     }
 
     fn allocate(&mut self, io: &mut dyn Io, g: Geometry) -> Result<(), Error> {
@@ -630,6 +728,12 @@ impl Session {
             let ts = self.stamps.find(f.offset);
             if ts.is_none() {
                 self.stats.unmatched_stamps += 1;
+            }
+            if self.draining && ts == Some(EOS_STAMP) {
+                // The end-of-stream sequence's own picture (in the scratch block, its index
+                // maybe one the client holds): everything of the stream is out.
+                self.ended = true;
+                continue;
             }
             self.book.decoded(f, ts).map_err(Error::Book)?;
             self.stats.pictures += 1;
@@ -714,6 +818,25 @@ impl Session {
         }
     }
 
+    /// [`Session::stop`], keeping the picture buffers and the motion-vector buffer for the next
+    /// session of the stream ([`Session::start_with`]); everything else is freed. `None` when
+    /// the stream's size was not known yet (and nothing was kept from before).
+    pub fn stop_keeping(&mut self, io: &mut dyn Io) -> Option<Kept> {
+        let k = match (self.geometry, self.mv.take()) {
+            (Some(geometry), Some(mv)) => Some(Kept {
+                geometry,
+                mv,
+                pictures: core::mem::take(&mut self.pictures),
+            }),
+            (_, mv) => {
+                self.mv = mv;
+                self.kept.take()
+            }
+        };
+        self.stop(io);
+        k
+    }
+
     /// Stops the processor, powers the decoder down and frees every buffer (B.3 "Stop").
     pub fn stop(&mut self, io: &mut dyn Io) {
         if self.powered {
@@ -746,11 +869,15 @@ impl Session {
         blocks[0].size = fifo_alloc;
         blocks.extend(self.mv.take());
         blocks.extend(self.packet.take());
+        blocks.extend(self.eos_scratch.take());
         blocks.append(&mut self.pictures);
         for b in blocks {
             if b.size != 0 {
                 io.free(b.pa, b.size);
             }
+        }
+        if let Some(k) = self.kept.take() {
+            k.free(io);
         }
         self.fifo.size = 0;
         self.workspace.size = 0;

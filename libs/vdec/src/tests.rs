@@ -615,3 +615,161 @@ fn slow_client_gets_every_picture() {
     assert_eq!(got, 12);
     d.close(&mut sim);
 }
+
+fn picture_hash(sim: &mut Sim, p: &crate::session::Picture) -> u64 {
+    let mut h = crate::hash::Fnv::new();
+    let mut row = vec![0u8; p.width as usize];
+    for y in 0..p.height {
+        sim.mem_read(p.pa + p.luma_offset + y * p.pitch, &mut row);
+        h.write(&row);
+    }
+    let mut row = vec![0u8; synth::nv12_chroma_bytes(p.width)];
+    for y in 0..p.height.div_ceil(2) {
+        sim.mem_read(p.pa + p.chroma_offset + y * p.pitch, &mut row);
+        h.write(&row);
+    }
+    h.finish()
+}
+
+/// A flush for a seek: the session stops keeping its picture buffers (one still held by the
+/// client), the next one starts with them, gets the same blocks back for the same stream and
+/// decodes it from the start exactly; at the end nothing is left. Kept buffers of another size
+/// are freed and new ones allocated.
+#[test]
+fn flush_keeps_the_pictures() {
+    let (mut sim, fw) = sim();
+    let spec = Spec::new(176, 144, 12, 4, 8);
+    let s = synth::stream(spec).unwrap();
+    let aus = annexb::access_units(&s);
+    let mut want = Vec::new();
+    let mut m = Model::new(spec).unwrap();
+    while m.advance() {
+        want.push(m.hash());
+    }
+    let mut d = Decoder::open(&mut sim, &fw, cfg()).unwrap();
+    for (i, &(b, e)) in aus[..6].iter().enumerate() {
+        assert!(d.feed(&mut sim, &s[b..e], i as u64, 1_000_000).unwrap());
+    }
+    let mut held = None;
+    while let Next::Picture(p) = d.next(&mut sim, 10_000).unwrap() {
+        if held.is_none() {
+            held = Some(p);
+        } else {
+            d.release(&mut sim, p.index).unwrap();
+        }
+    }
+    assert!(held.is_some());
+    let blocks: Vec<_> = d.session().picture_blocks().unwrap().1.to_vec();
+    let (_, kept) = d.stop_keeping(&mut sim);
+    let kept = kept.unwrap();
+    assert_eq!(kept.pictures, blocks);
+    assert!(!sim.powered());
+    let kept_bytes: u64 =
+        kept.pictures.iter().map(|b| b.size as u64).sum::<u64>() + kept.mv.size as u64;
+    assert_eq!(sim.allocated_bytes(), kept_bytes);
+    let mut d = Decoder::open_with(&mut sim, &fw, cfg(), Some(kept)).unwrap();
+    let mut got = 0;
+    for (i, &(b, e)) in aus.iter().enumerate() {
+        assert!(d.feed(&mut sim, &s[b..e], i as u64, 1_000_000).unwrap());
+        while let Next::Picture(p) = d.next(&mut sim, 0).unwrap() {
+            assert_eq!(
+                picture_hash(&mut sim, &p),
+                want[p.timestamp.unwrap() as usize]
+            );
+            d.release(&mut sim, p.index).unwrap();
+            got += 1;
+        }
+    }
+    assert!(d.drain(&mut sim, 1_000_000).unwrap());
+    loop {
+        match d.next(&mut sim, 200_000).unwrap() {
+            Next::Picture(p) => {
+                assert_eq!(
+                    picture_hash(&mut sim, &p),
+                    want[p.timestamp.unwrap() as usize]
+                );
+                d.release(&mut sim, p.index).unwrap();
+                got += 1;
+            }
+            Next::End => break,
+            Next::Pending => panic!("pending"),
+        }
+    }
+    assert_eq!(got, 12);
+    assert_eq!(d.session().picture_blocks().unwrap().1, &blocks[..]);
+    // Another size: the kept buffers go, new ones come.
+    let (_, kept) = d.stop_keeping(&mut sim);
+    let other = Spec::new(320, 176, 4, 4, 9);
+    let s2 = synth::stream(other).unwrap();
+    let mut d = Decoder::open_with(&mut sim, &fw, cfg(), kept).unwrap();
+    for (i, &(b, e)) in annexb::access_units(&s2).iter().enumerate() {
+        assert!(d.feed(&mut sim, &s2[b..e], i as u64, 1_000_000).unwrap());
+        while let Next::Picture(p) = d.next(&mut sim, 0).unwrap() {
+            d.release(&mut sim, p.index).unwrap();
+        }
+    }
+    let (g, _) = d.session().picture_blocks().unwrap();
+    assert_eq!((g.width(), g.height()), (320, 176));
+    d.close(&mut sim);
+    assert_eq!(sim.allocated_bytes(), 0);
+    // Stopped before the size was known: nothing to keep, nothing left.
+    let d = Decoder::open(&mut sim, &fw, cfg()).unwrap();
+    let (_, kept) = d.stop_keeping(&mut sim);
+    assert!(kept.is_none());
+    assert_eq!(sim.allocated_bytes(), 0);
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+/// A flush after a drained stream (the end reached, then a seek back): the kept buffers decode
+/// the stream again, one picture held by the client throughout.
+#[test]
+fn flush_after_the_end() {
+    let (mut sim, fw) = sim();
+    let spec = Spec::new(176, 144, 12, 4, 8);
+    let s = synth::stream(spec).unwrap();
+    let aus = annexb::access_units(&s);
+    let mut d = Decoder::open(&mut sim, &fw, cfg()).unwrap();
+    for (i, &(b, e)) in aus.iter().enumerate() {
+        assert!(d.feed(&mut sim, &s[b..e], i as u64, 1_000_000).unwrap());
+        while let Next::Picture(p) = d.next(&mut sim, 0).unwrap() {
+            d.release(&mut sim, p.index).unwrap();
+        }
+    }
+    assert!(d.drain(&mut sim, 1_000_000).unwrap());
+    loop {
+        match d.next(&mut sim, 200_000).unwrap() {
+            Next::Picture(p) => d.release(&mut sim, p.index).unwrap(),
+            Next::End => break,
+            Next::Pending => panic!("pending"),
+        }
+    }
+    let (_, kept) = d.stop_keeping(&mut sim);
+    let mut d = Decoder::open_with(&mut sim, &fw, cfg(), kept).unwrap();
+    let mut got = Vec::new();
+    for (i, &(b, e)) in aus[..4].iter().enumerate() {
+        assert!(
+            d.feed(&mut sim, &s[b..e], 100 + i as u64, 1_000_000)
+                .unwrap()
+        );
+        while let Next::Picture(p) = d.next(&mut sim, 0).unwrap() {
+            if !got.is_empty() {
+                d.release(&mut sim, p.index).unwrap();
+            }
+            got.push(p.timestamp);
+        }
+    }
+    assert!(d.drain(&mut sim, 1_000_000).unwrap());
+    loop {
+        match d.next(&mut sim, 200_000).unwrap() {
+            Next::Picture(p) => {
+                d.release(&mut sim, p.index).unwrap();
+                got.push(p.timestamp);
+            }
+            Next::End => break,
+            Next::Pending => panic!("pending"),
+        }
+    }
+    assert_eq!(got, [Some(100), Some(101), Some(102), Some(103)]);
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+    d.close(&mut sim);
+    assert_eq!(sim.allocated_bytes(), 0);
+}

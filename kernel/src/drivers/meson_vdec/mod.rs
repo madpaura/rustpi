@@ -42,6 +42,7 @@
 
 pub mod bench;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -238,6 +239,10 @@ pub fn device() -> Option<&'static Device> {
 /// The hardware behind [`Io`]: one session at a time holds it.
 pub struct Hw {
     d: &'static Device,
+    /// The media-pool blocks the decoder was given, by address. "Freeing" one drops this
+    /// reference only: a VMO made over it ([`Session::pictures`]) keeps it out of the pool
+    /// until the last handle, mapping and display reference is gone.
+    held: BTreeMap<u32, Arc<media::Block>>,
 }
 
 impl Hw {
@@ -328,11 +333,25 @@ impl Io for Hw {
     }
 
     fn alloc(&mut self, size: u32, align: u32) -> Option<u32> {
-        media::alloc(size as u64, align as u64).map(|pa| pa as u32)
+        let b = media::Block::alloc(size as u64, align as u64)?;
+        let pa = b.pa() as u32;
+        self.held.insert(pa, b);
+        Some(pa)
     }
 
     fn free(&mut self, pa: u32, size: u32) {
-        media::free(pa as u64, size as u64)
+        match self.held.remove(&pa) {
+            Some(b) if b.size() == size as u64 => {}
+            Some(b) => {
+                warn!(
+                    "vdec: free({:#x}, {:#x}) of a block of {:#x} bytes",
+                    pa,
+                    size,
+                    b.size()
+                );
+            }
+            None => warn!("vdec: free({:#x}, {:#x}) of a block not held", pa, size),
+        }
     }
 
     fn mem_write(&mut self, pa: u32, data: &[u8]) {
@@ -474,7 +493,10 @@ pub fn with_hardware<R>(f: impl FnOnce(&mut Hw, &[u8]) -> R) -> Result<R, OpenEr
         Ok(fw) => {
             d.irq.parser_seen.store(false, Ordering::Release);
             d.irq.mailbox.store(0, Ordering::Release);
-            let mut hw = Hw { d };
+            let mut hw = Hw {
+                d,
+                held: BTreeMap::new(),
+            };
             let r = f(&mut hw, &fw);
             d.irq.live.store(false, Ordering::Release);
             Ok(r)
@@ -490,6 +512,9 @@ pub fn with_hardware<R>(f: impl FnOnce(&mut Hw, &[u8]) -> R) -> Result<R, OpenEr
 pub struct Session {
     dec: Option<Decoder>,
     hw: Hw,
+    /// The session holds the device (`Device::busy`) until it is closed or dropped, a failed
+    /// [`Session::restart`] included.
+    holds: bool,
 }
 
 /// Opens a session (`OpenError::Busy` while another one is open).
@@ -498,23 +523,23 @@ pub fn open() -> Result<Session, OpenError> {
     if d.busy.swap(true, Ordering::AcqRel) {
         return Err(OpenError::Busy);
     }
-    let fw = match firmware(d) {
-        Ok(f) => f,
-        Err(e) => {
-            d.busy.store(false, Ordering::Release);
-            return Err(OpenError::Firmware(e));
-        }
+    let mut s = Session {
+        dec: None,
+        hw: Hw {
+            d,
+            held: BTreeMap::new(),
+        },
+        holds: true,
     };
-    d.irq.parser_seen.store(false, Ordering::Release);
-    d.irq.mailbox.store(0, Ordering::Release);
-    let mut hw = Hw { d };
-    match Decoder::open(&mut hw, &fw, Config::default()) {
-        Ok(dec) => Ok(Session { dec: Some(dec), hw }),
-        Err(e) => {
-            d.irq.live.store(false, Ordering::Release);
-            d.busy.store(false, Ordering::Release);
-            Err(OpenError::Decoder(e))
-        }
+    // On an error `s` is dropped: the device is free again.
+    s.start(None)?;
+    Ok(s)
+}
+
+/// Wakes the thread waiting in [`Session::wait`] (a client's request came).
+pub fn wake() {
+    if let Some(d) = device() {
+        d.irq.wq.wake_all();
     }
 }
 
@@ -523,8 +548,33 @@ fn us(t: Duration) -> u64 {
 }
 
 impl Session {
+    fn start(&mut self, kept: Option<vibe_vdec::session::Kept>) -> Result<(), OpenError> {
+        let d = self.hw.d;
+        let fw = match firmware(d) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(k) = kept {
+                    k.free(&mut self.hw);
+                }
+                return Err(OpenError::Firmware(e));
+            }
+        };
+        d.irq.parser_seen.store(false, Ordering::Release);
+        d.irq.mailbox.store(0, Ordering::Release);
+        match Decoder::open_with(&mut self.hw, &fw, Config::default(), kept) {
+            Ok(dec) => {
+                self.dec = Some(dec);
+                Ok(())
+            }
+            Err(e) => {
+                d.irq.live.store(false, Ordering::Release);
+                Err(OpenError::Decoder(e))
+            }
+        }
+    }
+
     fn parts(&mut self) -> Result<(&mut Decoder, &mut Hw), Error> {
-        let Session { dec, hw } = self;
+        let Session { dec, hw, .. } = self;
         Ok((dec.as_mut().ok_or(Error::Closed)?, hw))
     }
 
@@ -557,18 +607,84 @@ impl Session {
         let (dec, hw) = self.parts()?;
         dec.drain(hw, us(timeout))
     }
+
+    /// A flush (for a seek): the firmware is stopped, the decoder powered down and up again
+    /// and the firmware started anew, with the picture buffers of this stream kept (offered to
+    /// the new start: the same size takes them again). Every picture held is forgotten. On an
+    /// error the session is closed (the device stays held until it is dropped).
+    pub fn restart(&mut self) -> Result<(), OpenError> {
+        let kept = match self.dec.take() {
+            Some(dec) => dec.stop_keeping(&mut self.hw).1,
+            None => None,
+        };
+        self.hw.d.irq.live.store(false, Ordering::Release);
+        self.start(kept)
+    }
+
+    /// The stream's geometry and its picture buffers (by picture index), once the stream's
+    /// size is known: the blocks a kernel object makes VMOs over.
+    pub fn pictures(&self) -> Option<(vibe_vdec::layout::Geometry, Vec<Arc<media::Block>>)> {
+        let (g, blocks) = self.dec.as_ref()?.session().picture_blocks()?;
+        let v: Option<Vec<_>> = blocks
+            .iter()
+            .map(|b| self.hw.held.get(&b.pa).cloned())
+            .collect();
+        Some((g, v?))
+    }
+
+    /// Whether the session needs time to pass without an interrupt: a packet in the parser
+    /// (its timeout), a drain judged by quiet time, a full ring (no "room" interrupt).
+    pub fn needs_timer(&self) -> bool {
+        self.dec.as_ref().is_some_and(|d| {
+            let s = d.session();
+            s.in_flight() || (s.draining() && !s.ended())
+        })
+    }
+
+    /// Sleeps until an interrupt is pending, `kick` is set ([`wake`] after setting it), or
+    /// `timeout`. Consumes nothing: the next call to the session handles what came.
+    pub fn wait(&self, kick: &AtomicBool, timeout: Option<Duration>) {
+        let s = self.hw.d.irq;
+        let ready = || {
+            kick.load(Ordering::Acquire)
+                || s.parser_seen.load(Ordering::Acquire)
+                || s.mailbox.load(Ordering::Acquire) > 0
+        };
+        match timeout {
+            Some(t) => {
+                s.wq.wait_timeout(ready, t);
+            }
+            None => s.wq.wait_until(ready),
+        }
+    }
+
+    /// Makes picture `index` readable by the CPU through any cacheable mapping: its lines are
+    /// invalidated (cleaned first: nobody writes them but the decoder) after the decoder wrote
+    /// it.
+    pub fn invalidate_picture(&self, index: u8) {
+        let Some((_, blocks)) = self.dec.as_ref().and_then(|d| d.session().picture_blocks()) else {
+            return;
+        };
+        if let Some(b) = blocks.get(index as usize) {
+            cpu::dcache_clean_inval_poc(Hw::va(b.pa), b.size as usize);
+        }
+    }
+
     /// Powers the decoder down and frees everything (pictures still held included).
     pub fn close(mut self) -> Stats {
         self.shut().unwrap_or_default()
     }
 
     fn shut(&mut self) -> Option<Stats> {
-        let dec = self.dec.take()?;
         let d = self.hw.d;
-        let st = dec.close(&mut self.hw);
-        d.irq.live.store(false, Ordering::Release);
-        d.busy.store(false, Ordering::Release);
-        Some(st)
+        let st = self.dec.take().map(|dec| dec.close(&mut self.hw));
+        // The session's references to the blocks; VMOs keep theirs.
+        self.hw.held.clear();
+        if core::mem::take(&mut self.holds) {
+            d.irq.live.store(false, Ordering::Release);
+            d.busy.store(false, Ordering::Release);
+        }
+        st
     }
 }
 
@@ -577,7 +693,6 @@ impl Drop for Session {
         self.shut();
     }
 }
-
 /// Late-init stage `meson-vdec`.
 pub fn init() {
     let opts = match Options::parse(bootargs::value("vdec")) {

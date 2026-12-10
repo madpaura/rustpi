@@ -3,16 +3,28 @@ name = "video"
 version.workspace = true
 edition.workspace = true
 
+# What the board's decoder plays, NV12 to I420 and the measurement statistics are a `no_std`
+# library tested on the host with `cargo test -p video`; the window and the decoders are the
+# binary, built for vibeOS only.
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
 [[bin]]
 name = "video"
+path = "src/main.rs"
 test = false
 bench = false
 
 [dependencies]
+
+[target.'cfg(target_os = "none")'.dependencies]
 vibe-rt = { workspace = true }
 vibe-mp4 = { workspace = true }
 vibe-aac = { workspace = true }
 vibe-mmal = { workspace = true }
 vibe-app = { workspace = true }
+vibe-proto = { workspace = true }
 vibe-ui = { workspace = true }
 vibe-gfx = { workspace = true }

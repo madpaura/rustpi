@@ -165,6 +165,42 @@ pub fn free(pa: u64, size: u64) {
     p.free = merged;
 }
 
+/// A block of the pool owned by reference count: it goes back to the pool when the last `Arc`
+/// goes (the session that allocated it, and every VMO made over it: a picture a process still
+/// maps, or a display still shows, is never handed out again). Pages follow each other.
+#[derive(Debug)]
+pub struct Block {
+    pa: u64,
+    size: u64,
+}
+
+impl Block {
+    /// `size` bytes (whole pages) aligned to `align`, or `None` (see [`alloc`]).
+    pub fn alloc(size: u64, align: u64) -> Option<alloc::sync::Arc<Block>> {
+        let pa = alloc(size, align)?;
+        Some(alloc::sync::Arc::new(Block { pa, size }))
+    }
+
+    pub fn pa(&self) -> u64 {
+        self.pa
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The physical address of page `idx` (below `size / PAGE_SIZE`).
+    pub fn page(&self, idx: usize) -> PhysAddr {
+        PhysAddr::new(self.pa as usize + idx * crate::mm::PAGE_SIZE)
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        free(self.pa, self.size);
+    }
+}
+
 /// (total, free, largest free range) in bytes.
 pub fn stats() -> (u64, u64, u64) {
     match POOL.lock().as_ref() {

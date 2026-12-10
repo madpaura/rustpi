@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use vibe_mp4::{Codec, Limits, Movie, Source};
 use vibe_rt::Handle;
+use vibe_rt::channel::Channel;
 use vibe_rt::fs::File;
 use vibe_rt::sync::{Condvar, Mutex};
 use vibe_rt::time::{Duration, Instant};
@@ -38,6 +39,8 @@ pub struct Frame {
     pub data: Vec<u8>,
     /// Zero copy: the shared buffer holding it (give it back with [`State::released`]).
     pub buffer: Option<usize>,
+    /// The Amlogic decoder's ticket for that buffer (0 with the Pi's).
+    pub ticket: u32,
     /// The seek generation it belongs to.
     pub generation: u32,
 }
@@ -47,6 +50,8 @@ pub struct NewBuffer {
     pub index: u8,
     pub vmo: Handle,
     pub layout: vibe_app::VideoLayout,
+    /// `vibe_proto::VIDEO_I420` (the Pi's) or `VIDEO_NV12` (the Amlogic boards').
+    pub format: u8,
 }
 
 /// What the file holds.
@@ -56,6 +61,8 @@ pub struct Info {
     pub description: String,
     /// There are pictures (else sound only).
     pub video: bool,
+    /// The picture period (0: sound only).
+    pub frame_us: i64,
 }
 
 pub struct State {
@@ -71,9 +78,23 @@ pub struct State {
     pub info: Option<Info>,
     /// Whether to decode into shared buffers (the window says, once the compositor answered).
     pub zero_copy: Option<bool>,
-    /// Zero copy: buffers to register, and buffers the window no longer shows.
+    /// The formats the display's video plane takes (`vibe_proto::video_format_bit`; 0: no
+    /// plane), once the compositor answered.
+    pub video_formats: Option<u32>,
+    /// Zero copy: buffers to register, and buffers the window no longer shows (with their
+    /// tickets).
     pub new_buffers: Vec<NewBuffer>,
-    pub released: Vec<usize>,
+    pub released: Vec<(usize, u32)>,
+    /// After a seek the decoder may write any of its buffers, the one on screen included (the
+    /// Amlogic decoder's flush): the window hides the picture until the next one.
+    pub hide_on_seek: bool,
+    /// Without sound, the clock starts with the first picture shown after a start or a seek
+    /// (the decoder takes a moment to start: those pictures would be late).
+    pub clock_from_first: bool,
+    /// Pictures the decoder handed to the window (measurements).
+    pub decoded: u32,
+    /// `videomeasure`: the decode thread measures a decode pass first.
+    pub measure: bool,
     /// The window paused playback (the sound stops; pictures wait).
     pub paused: bool,
     /// The sound being heard: its position (microseconds) and when that was measured. The
@@ -96,8 +117,13 @@ impl Default for State {
             error: None,
             info: None,
             zero_copy: None,
+            video_formats: None,
             new_buffers: Vec::new(),
             released: Vec::new(),
+            hide_on_seek: false,
+            clock_from_first: false,
+            decoded: 0,
+            measure: false,
             paused: false,
             audio_clock: None,
             sound: (vibe_rt::audio::Dest::Auto, 0),
@@ -109,7 +135,7 @@ impl State {
     /// Gives a frame's buffer back (it will not be shown).
     pub fn release(&mut self, f: &Frame) {
         if let Some(b) = f.buffer {
-            self.released.push(b);
+            self.released.push((b, f.ticket));
         }
     }
 }
@@ -117,6 +143,9 @@ impl State {
 pub struct Shared {
     pub state: Mutex<State>,
     pub cv: Condvar,
+    /// A channel the window writes a byte into when the state changed: a decode thread that
+    /// waits on its decoder's handle waits on this too ([`Shared::notify`]).
+    pub wake: Option<(Channel, Channel)>,
 }
 
 impl Shared {
@@ -124,7 +153,17 @@ impl Shared {
         Arc::new(Shared {
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
+            wake: Channel::create().ok(),
         })
+    }
+
+    /// Wakes the threads: those on the condition variable and the one on the wake channel (a
+    /// queue already holding a byte is enough).
+    pub fn notify(&self) {
+        self.cv.notify_all();
+        if let Some((tx, _)) = &self.wake {
+            let _ = tx.write(&[1], &mut Vec::new());
+        }
     }
 
     /// Asks the thread to start over at `us`.
@@ -140,13 +179,13 @@ impl Shared {
         s.ended = false;
         let g = s.generation;
         drop(s);
-        self.cv.notify_all();
+        self.notify();
         g
     }
 
     pub fn stop(&self) {
         self.state.lock().quit = true;
-        self.cv.notify_all();
+        self.notify();
     }
 
     pub fn fail(&self, e: String) {
@@ -188,7 +227,9 @@ pub fn open(path: &str) -> Result<(FileSource, Movie), String> {
     Ok((src, movie))
 }
 
-/// The thread body: plays `path` until told to quit.
+/// The thread body: plays `path` until told to quit, on the machine's hardware decoder: the
+/// Amlogic boards' (`vibe_rt::vdec`, [`crate::hw`]) where there is one, else the Raspberry Pi
+/// firmware's (MMAL, below).
 pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
     let (mut src, movie) = match open(&path) {
         Ok(x) => x,
@@ -197,6 +238,31 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
     let Some(track) = movie.video() else {
         return shared.fail(String::from("no H.264 video in this file"));
     };
+    match vibe_rt::vdec::Decoder::open(&resource) {
+        Ok(dec) => return crate::hw::run(shared, dec, src, &movie),
+        // No such decoder: the Pi's firmware, as always.
+        Err(vibe_rt::Error::UNSUPPORTED) => {}
+        Err(vibe_rt::Error::BUSY) => {
+            return shared.fail(String::from(
+                "The hardware video decoder is playing another video: close it first",
+            ));
+        }
+        Err(vibe_rt::Error::NO_MEMORY) => {
+            return shared.fail(String::from(
+                "Not enough memory is set aside for video to start the decoder (the boot option vdec=mem:N sets it)",
+            ));
+        }
+        Err(vibe_rt::Error::ACCESS) => {
+            return shared.fail(String::from(
+                "Needs the media capability: start Video from the launcher",
+            ));
+        }
+        Err(e) => {
+            return shared.fail(alloc::format!(
+                "The hardware video decoder does not start ({e:?})"
+            ));
+        }
+    }
     let Codec::Avc(avc) = &track.codec else {
         return;
     };
@@ -221,6 +287,7 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
     shared.state.lock().info = Some(Info {
         duration_us,
         video: true,
+        frame_us,
         description: alloc::format!(
             "{}x{} H.264 {}, {} fps",
             avc.width,
@@ -320,7 +387,7 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
                     return;
                 }
                 // Buffers the window let go of: back to the decoder.
-                for i in core::mem::take(&mut s.released) {
+                for (i, _) in core::mem::take(&mut s.released) {
                     if i < POOL && out[i] {
                         out[i] = false;
                         let _ = dec.give(i);
@@ -421,6 +488,7 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
                     dec.pixels(&p).to_vec()
                 },
                 buffer,
+                ticket: 0,
                 generation,
             };
             let _ = dec.recycle(p);
@@ -503,6 +571,7 @@ fn make_pool(
             index: i as u8,
             vmo: vmo.into_handle(),
             layout,
+            format: vibe_proto::VIDEO_I420,
         });
         pool.push((keep, vc));
     }

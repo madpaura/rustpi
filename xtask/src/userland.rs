@@ -210,6 +210,9 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
     if AMLOGIC_FIRMWARE.load(std::sync::atomic::Ordering::Relaxed) {
         amlogic_firmware(&mut files)?;
     }
+    if TEST_FILMS.load(std::sync::atomic::Ordering::Relaxed) {
+        test_films(root, &mut files)?;
+    }
     let list = image_path(root, release).with_file_name(if crate::selftest() {
         "roots-selftest.txt"
     } else {
@@ -357,6 +360,68 @@ fn amlogic_firmware(files: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
             files.push((format!("lib/vdec-test/{name}.{ext}"), d));
         }
     }
+    Ok(())
+}
+
+/// `--test-films`: bench images only. The Video app's test films, made with the host's ffmpeg
+/// (libx264, AAC) at build time and kept under `target/video-test/` (never committed), installed
+/// at `/lib/video-test/`; the normal image is unchanged without the option.
+pub static TEST_FILMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The films: name, size, video bit rate (kbit/s), length (s). 30 pictures a second, H.264 High
+/// with three B pictures and a key frame every two seconds, a 440 Hz AAC track.
+const FILMS: &[(&str, u32, u32, u32, u32)] = &[
+    ("film720", 1280, 720, 2500, 8),
+    ("film1080", 1920, 1080, 5000, 8),
+];
+/// Bumped when the recipe changes (the cached files are made again).
+const FILMS_RECIPE: u32 = 1;
+
+fn test_films(root: &Path, files: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    let dir = root.join("target").join("video-test");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut got = Vec::new();
+    for &(name, w, h, kbps, secs) in FILMS {
+        let out = dir.join(format!("{name}-r{FILMS_RECIPE}.mp4"));
+        if !out.exists() {
+            let tmp = dir.join(format!("{name}.tmp.mp4"));
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                ])
+                .arg(format!("testsrc2=size={w}x{h}:rate=30"))
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+                .args(["-t", &secs.to_string(), "-map", "0:v", "-map", "1:a"])
+                .args([
+                    "-c:v",
+                    "libx264",
+                    "-profile:v",
+                    "high",
+                    "-preset",
+                    "veryfast",
+                ])
+                .args(["-bf", "3", "-g", "60", "-pix_fmt", "yuv420p"])
+                .args(["-b:v", &format!("{kbps}k")])
+                .args(["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
+                .arg(&tmp)
+                .status()
+                .map_err(|e| format!("--test-films needs ffmpeg on the host: {e}"))?;
+            if !status.success() {
+                return Err(format!("ffmpeg could not make {name} ({status})"));
+            }
+            std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
+        }
+        let d = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        got.push(format!("{name}.mp4 {} KiB", d.len().div_ceil(1024)));
+        files.push((format!("lib/video-test/{name}.mp4"), d));
+    }
+    eprintln!("xtask: test films in /lib/video-test: {}", got.join(", "));
     Ok(())
 }
 

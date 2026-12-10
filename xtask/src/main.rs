@@ -114,7 +114,10 @@ commands:
                         U-Boot (Armbian, ...): extlinux/extlinux.conf, rustpi/Image, rustpi/system.img,
                         README.txt, to copy to the boot filesystem's root or /boot/ (docs/bpi-m5.md);
                         `--release` for the release profile; --append and the desktop options add to
-                        the command line (work in progress: serial shell and a picture only)
+                        the command line (work in progress: serial shell and a picture only);
+                        `--test-films` (bench images) adds the Video app's test films, made with
+                        the host's ffmpeg, at /lib/video-test/ (720p30 and 1080p30, 8 s, H.264
+                        High with B pictures, AAC)
   bpi-m5-image --bootloader FILE
                         build a whole BPI-M5 microSD card image: target/vibeos/<profile>/
                         rustpi-bpi-m5.img and .img.gz (`-o FILE` elsewhere): the board's boot chain
@@ -301,6 +304,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--release" => o.release = true,
             "--selftest" => SELFTEST.store(true, Ordering::Relaxed),
             "--screencast" => userland::SCREENCAST.store(true, Ordering::Relaxed),
+            "--test-films" => userland::TEST_FILMS.store(true, Ordering::Relaxed),
             "--remote-input" => {
                 userland::SCREENCAST.store(true, Ordering::Relaxed);
                 userland::REMOTE_INPUT.store(true, Ordering::Relaxed);

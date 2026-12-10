@@ -74,6 +74,8 @@ pub struct Display {
 }
 
 static DISPLAY: Once<Arc<Display>> = Once::new();
+/// The video plane shows a picture (for the on/off log lines).
+static VIDEO_ON: AtomicBool = AtomicBool::new(false);
 
 /// The display object, created on first use (`None` on a headless machine).
 pub fn get() -> Option<Arc<Display>> {
@@ -501,7 +503,29 @@ impl Display {
         if pics.iter().any(|p| p.buffer.kind() != kind) {
             return Err(Error::WRONG_TYPE);
         }
-        self.dev.set_video(pics).map_err(dev_err)
+        // The plane going on and off is logged (once each way): what a test run judges by.
+        let top = pics.last().map(|p| (p.width, p.height, p.format, p.dst));
+        let r = self.dev.set_video(pics).map_err(dev_err);
+        if r.is_ok() && VIDEO_ON.swap(top.is_some(), Ordering::AcqRel) != top.is_some() {
+            match top {
+                Some((w, h, f, d)) => info!(
+                    "display: video plane on: {}x{} {} picture at {}x{}+{}+{}",
+                    w,
+                    h,
+                    if f == dabi::VIDEO_NV12 {
+                        "NV12"
+                    } else {
+                        "I420"
+                    },
+                    d.w,
+                    d.h,
+                    d.x,
+                    d.y
+                ),
+                None => info!("display: video plane off"),
+            }
+        }
+        r
     }
 
     pub fn set_mode(&self, width: u32, height: u32) -> KResult<ModeInfo> {

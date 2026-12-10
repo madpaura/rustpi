@@ -26,11 +26,13 @@ clock from NTP, HTTP and HTTPS downloads. The link is reported one to two second
 a cable that carries gigabit; on one that does not (two pairs), the PHY tries gigabit first and
 falls back to 100 Mbit/s by itself, about 15 s after boot. Gigabit itself has not been seen on
 the board yet. `dwmac=off` leaves the port alone.
-**Video decoding** (seen on the board, kernel only: no application uses it yet): the SoC's H.264
-decoder decodes bit-exactly from 320 pixels wide up (smaller pictures do not decode yet). It keeps
+**Videos** (seen on a BPI-M2 Pro, HDMI 1280x720): the launcher's **Video** plays H.264 MP4 films
+up to 1920x1080 on the SoC's hardware decoder, shown by the display's video plane: 720p30 and
+1080p30 at their rate with no picture dropped, with pause and seek, and almost no CPU (see
+[Playing a film](#playing-a-film)). No sound: the board has no sound driver yet. The decoder keeps
 64 MiB of memory aside from boot on (`vdec=off` frees it, `vdec=mem:N` sizes it in MiB);
 `vdec=test` runs a few seconds of decoding checks at start-up and logs `vdec: test PASS`.
-**Not yet:** WiFi, sound, playing videos, the real-time clock (the time comes from the network).
+**Not yet:** WiFi, sound, the real-time clock (the time comes from the network).
 Each of these needs a driver of its own.
 
 Where this page says "expected", look and tell us what you see. The hardware and boot facts
@@ -377,6 +379,36 @@ the path is from the partition's root) and falls back to its own tree if that fi
 fails the whole label. The card's DTB must carry the `/chosen` framebuffer nodes for a picture
 (recent Linux trees do; `fdt print /chosen` after loading it shows them, still `disabled` until
 U-Boot fills them in at `booti`). Remove the line to go back.
+
+## Playing a film
+
+Put the film on the card's data partition (`/data`, for instance `/data/videos/`; over the
+network: `wget` or `curl` from a shell, or SSH), then start **Video** from the launcher. It asks
+for a file (it opens in `/data/videos`); the film starts at once. `video FILE` from the terminal
+does not work: the app needs the launcher's `media` capability.
+
+- A click on the picture or Space plays and pauses; Left and Right go back and forward 10 s, the
+  slider anywhere; a double click or F fills the screen (the controls hide), Escape comes back;
+  the folder button opens another film (the picture pauses and hides while the dialog is up).
+- During a seek the picture area goes black for a moment (about 0.1 s at 720p, 0.25 s at 1080p):
+  the decoder restarts, and the buffer on screen could be written meanwhile.
+- The sound track is not played (no sound driver yet): the pictures follow the clock instead.
+
+What plays: H.264 (AVC) in MP4/MOV/M4V, Baseline, Main and High profile, 8-bit 4:2:0, from 258 to
+1920 pixels wide and up to 1088 lines, B pictures included (what phones, cameras and ffmpeg's
+`libx264` make by default). What does not, with the reason in the window's status line: H.265,
+VP9, AV1 and other codecs (not an H.264 film); High 10, 4:2:2 and 4:4:4 profiles; anything larger
+than 1920x1088 (4K, 1440p); pictures 256 pixels wide or less (the decoder does not decode them:
+an open problem); films whose picture size changes midway; a film whose pictures do not fit in
+the 64 MiB the decoder keeps (a 1080p film with many reference pictures: `vdec=mem:96` makes room).
+One film at a time on the whole machine: a second Video window says the decoder is in use.
+
+Measured on the BPI-M2 Pro (release build, HDMI 1280x720, the window 960x540): a 720p30 High
+profile film decodes at 300 pictures a second when nothing waits for it (3.3 ms each), a 1080p30
+one at 141 (7.1 ms); played, both hold 30.00 pictures a second, none dropped or late, a seek shows
+its first picture after 0.12 s (720p) or 0.25 s (1080p), and the whole machine is 1 % busy (the
+app 0.5 % of one core, the desktop 0.3 %). Without the video plane (`vpu=off`) the app converts
+and draws each picture itself: 720p still plays at its rate, at half a core.
 
 ## Back to the card's own system
 

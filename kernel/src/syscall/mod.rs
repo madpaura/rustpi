@@ -15,6 +15,7 @@ pub mod vc;
 mod bus;
 mod gpio;
 pub mod net;
+mod vdec;
 
 use crate::arch::TrapFrame;
 use crate::object::Error;
@@ -142,6 +143,12 @@ pub fn name(nr: u64) -> &'static str {
         sys::SPI_TRANSFER => "spi_transfer",
         sys::PWM_OPEN => "pwm_open",
         sys::PWM_SET => "pwm_set",
+        sys::VDEC_OPEN => "vdec_open",
+        sys::VDEC_FEED => "vdec_feed",
+        sys::VDEC_NEXT => "vdec_next",
+        sys::VDEC_RELEASE => "vdec_release",
+        sys::VDEC_BUFFER => "vdec_buffer",
+        sys::VDEC_CONTROL => "vdec_control",
         _ => "?",
     }
 }

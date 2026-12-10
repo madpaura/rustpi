@@ -20,6 +20,7 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 /// | `perf` | log frame / latency statistics every few seconds |
 /// | `perfpanel` | (measurement) offset every other CPU sample so each status period repaints the panel's gauges: with `perf`, one panel-tick frame per 2 s window |
 /// | `perfpointer` | (measurement) a few seconds after the first frame, move the pointer along a rectangle at 125 Hz through the input decoder (4 s), then again while the launcher opens and closes (4 s); one summary line per phase (pointer latency, frames per second, missed vertical syncs) |
+/// | `perfapp=NAME:ARG` | (measurement) once the first frame is on screen, start the apps-list entry NAME (its name or its program's file name) with the one argument ARG and the capabilities `apps.conf` gives it, as the launcher would (`perfapp=video:/lib/video-test/film720.mp4`) |
 /// | `nolatch` | (measurement) on a display whose presents complete at a vertical sync, start frames at once instead of just before the sync (the old pacing, for comparisons) |
 /// | `wmlog` | log the window list (geometry, state) whenever it changes (tests) |
 /// | `debugkeys` | Ctrl+Alt+Shift+F12 crashes the compositor on purpose (restart tests) |
@@ -34,6 +35,8 @@ pub struct Options {
     pub perf: bool,
     pub perf_panel: bool,
     pub perf_pointer: bool,
+    /// `perfapp=NAME:ARG`.
+    pub perf_app: Option<&'static str>,
     pub no_latch: bool,
     pub wmlog: bool,
     pub debug_keys: bool,
@@ -45,6 +48,11 @@ impl Options {
         for a in args {
             match a.split_once('=') {
                 Some(("cursor", "sw")) => o.sw_cursor = true,
+                Some(("perfapp", v)) if !v.is_empty() => {
+                    o.perf_app = Some(alloc::boxed::Box::leak(
+                        alloc::string::String::from(v).into_boxed_str(),
+                    ));
+                }
                 _ => match a {
                     "swcursor" => o.sw_cursor = true,
                     "bootanim" => o.boot_anim = true,
@@ -72,6 +80,32 @@ pub fn identity<'a>(args: impl Iterator<Item = &'a str>) -> Option<vibe_brand::I
 }
 
 pub use vibe_wm::apps::{Grant, caps};
+
+/// `perfapp=NAME:ARG`: the launch command of the apps-list entry named NAME (its name, any
+/// case, or its program's file name) and ARG; `None` (logged) without such an entry.
+pub fn perf_app(
+    v: &str,
+    apps: &[AppEntry],
+) -> Option<(alloc::string::String, alloc::string::String)> {
+    let (name, arg) = v.split_once(':').unwrap_or((v, ""));
+    let program = |a: &AppEntry| {
+        a.command
+            .split_whitespace()
+            .next()
+            .and_then(|p| p.rsplit('/').next())
+            .map(alloc::string::String::from)
+    };
+    match apps
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(name) || program(a).as_deref() == Some(name))
+    {
+        Some(a) => Some((a.command.clone(), arg.into())),
+        None => {
+            println!("compositor: perfapp: no app \"{}\" in {}", name, APPS_CONF);
+            None
+        }
+    }
+}
 
 /// Reads the launcher's app list (empty, with a log line, if the file is missing); problems
 /// are logged one line each.

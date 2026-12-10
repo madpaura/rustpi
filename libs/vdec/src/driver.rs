@@ -3,7 +3,7 @@
 //! [`Io::wait_irq`] (the decoder's two interrupts), never a loop on a register.
 
 use crate::io::Io;
-use crate::session::{Config, Error, Feed, Picture, Session};
+use crate::session::{Config, Error, Feed, Kept, Picture, Session};
 use crate::synth;
 
 /// What [`Decoder::next`] found.
@@ -29,7 +29,7 @@ pub fn eos_packet() -> alloc::vec::Vec<u8> {
 }
 
 /// The timestamp the end-of-stream packet is fed with (callers' timestamps must differ).
-pub const EOS_STAMP: u64 = u64::MAX;
+pub const EOS_STAMP: u64 = crate::session::EOS_STAMP;
 
 pub struct Decoder {
     s: Session,
@@ -39,10 +39,28 @@ pub struct Decoder {
 impl Decoder {
     /// Powers the decoder up with `firmware` (the whole `g12a_h264.bin`).
     pub fn open(io: &mut dyn Io, firmware: &[u8], cfg: Config) -> Result<Decoder, Error> {
+        Self::open_with(io, firmware, cfg, None)
+    }
+
+    /// [`Self::open`] offering the picture buffers of an earlier session of the same stream
+    /// ([`Self::stop_keeping`]): a flush that keeps what the client has mapped.
+    pub fn open_with(
+        io: &mut dyn Io,
+        firmware: &[u8],
+        cfg: Config,
+        kept: Option<Kept>,
+    ) -> Result<Decoder, Error> {
         Ok(Decoder {
-            s: Session::start(io, firmware, cfg)?,
+            s: Session::start_with(io, firmware, cfg, kept)?,
             eos: eos_packet(),
         })
+    }
+
+    /// Powers the decoder down like [`Self::close`] but keeps the picture buffers for
+    /// [`Self::open_with`] (pictures the client holds are forgotten: they are its to keep).
+    pub fn stop_keeping(mut self, io: &mut dyn Io) -> (crate::session::Stats, Option<Kept>) {
+        let k = self.s.stop_keeping(io);
+        (self.s.stats, k)
     }
 
     pub fn session(&self) -> &Session {
