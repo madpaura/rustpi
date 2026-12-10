@@ -33,9 +33,9 @@ type Entry = Box<dyn FnOnce() + Send + 'static>;
 /// A kernel thread. User threads (added by the process layer) are kernel threads that return
 /// to EL0 through a `TrapFrame` at the top of their kernel stack.
 pub struct Thread {
-    id: ThreadId,
-    name: [u8; 24],
-    name_len: u8,
+    pub(super) id: ThreadId,
+    pub(super) name: [u8; 24],
+    pub(super) name_len: u8,
     pub(super) ctx: UnsafeCell<Context>,
     /// Changed only under the run-queue lock of `cpu`.
     state: AtomicU8,

@@ -34,6 +34,7 @@ mod hw;
 mod measure;
 mod player;
 mod sound;
+mod stress;
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -68,6 +69,8 @@ enum Msg {
     Measure(u32),
     /// The desktop settings (sound output and volume).
     Settings(Settings),
+    /// `videostress`: the next random step.
+    Stress,
 }
 
 impl From<DialogMsg> for Msg {
@@ -108,6 +111,8 @@ struct Player {
     formats: Option<u32>,
     /// `videomeasure`: the script and its statistics.
     measure: Option<measure::Measure>,
+    /// `videostress`: random pauses and seeks.
+    stress: Option<stress::Stress>,
     shared: Option<Arc<Shared>>,
     /// The decode threads, pictures and sound (joined when they are replaced and when the
     /// window closes: they give the hardware back on their way out).
@@ -209,6 +214,7 @@ impl Player {
             zero_copy: None,
             formats: None,
             measure: measure::from_cmdline().map(measure::Measure::new),
+            stress: stress::from_cmdline(),
             shared: None,
             threads: Vec::new(),
             current: None,
@@ -237,6 +243,9 @@ impl Player {
         match process::args().nth(1) {
             Some(path) => p.start(ui, String::from(path)),
             None => p.ask(ui),
+        }
+        if let Some(st) = &mut p.stress {
+            ui.after(st.delay_ms(), Msg::Stress);
         }
         p
     }
@@ -611,6 +620,38 @@ impl Player {
         }
     }
 
+    /// `videostress`: one random step, then the next one scheduled.
+    fn stress_step(&mut self, ui: &mut Ui<Msg>) {
+        let now = Instant::now();
+        let ready = self.duration_us > 0 && self.shared.is_some();
+        let (playing, duration) = (self.playing, self.duration_us);
+        let Some(st) = &mut self.stress else { return };
+        st.log_due(now, false);
+        let delay = st.delay_ms();
+        if !ready {
+            // Nothing to do before the film's length is known.
+            ui.after(delay, Msg::Stress);
+            return;
+        }
+        match st.step(duration, playing, now) {
+            stress::Act::Done => {
+                st.log_due(now, true);
+                println!("video: stress: done, quitting");
+                self.cx.quit(0);
+                return;
+            }
+            stress::Act::Toggle => self.toggle(ui),
+            stress::Act::Wait => {}
+            stress::Act::Seek(us) => {
+                if !self.playing {
+                    self.toggle(ui);
+                }
+                self.seek_to(ui, us);
+            }
+        }
+        ui.after(delay, Msg::Stress);
+    }
+
     fn draw(&mut self, ui: &mut Ui<Msg>) {
         let Some(f) = &self.current else { return };
         let l = f.layout;
@@ -722,6 +763,7 @@ impl App for Player {
                     s.notify();
                 }
             }
+            Msg::Stress => self.stress_step(ui),
             Msg::Measure(MEASURE_RESUME) => {
                 if self.measure.as_mut().is_some_and(|m| m.resume()) && !self.playing {
                     self.toggle(ui);

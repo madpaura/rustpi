@@ -359,7 +359,7 @@ the memory at `reg` is outside `/memory`. If the kernel is booted with a DT file
 |---|---|
 | Reset | PSCI `SYSTEM_RESET` via SMC to BL31 (PSCI 1.0). Linux has no other restart handler in the M5 DT. |
 | Power-off | PSCI `SYSTEM_OFF`. What BL31/BL30 do on this board (true off vs. low-power halt; the 5 V input stays on) is **(unverified)**. |
-| Watchdog | `watchdog@f0d0`: `"amlogic,meson-gxbb-wdt"`, 0xFFD0_F0D0 size 0x10, `clocks = <&xtal>`, no interrupt; can be used as a fallback reset (**register layout not researched**). |
+| Watchdog | `watchdog@f0d0`: `"amlogic,meson-gxbb-wdt"`, 0xFFD0_F0D0 size 0x10, `clocks = <&xtal>`, no interrupt. Registers (Linux `meson_gxbb_wdt.c`, measured on the M2 Pro): CTRL +0 (bit 18 enable, 21 system reset, 24/25 clock and divider on, 17:0 divider = 24 MHz / 1000), TCNT +8 (15:0 expiry in ms, 31:16 the running count), RSET +0xC (any write restarts the count). Used by the kernel only with `wdt=` (below). |
 | Board | Reset, Power and "U-boot" buttons (Banana Pi spec); SW4 next to the 40-pin header held at power-on enters USB burning mode. |
 
 ## 9. Boot chain and kernel hand-off
@@ -610,6 +610,73 @@ reservations U-Boot passes; `CNTFRQ_EL0`; whether PSCI `CPU_ON` takes the device
 `reg` values (4 CPUs online); whether the UART's transmit interrupt comes (no "transmit interrupt
 did not come" warning) and input works; the RNG's "clock gate was on/off" line; the
 framebuffer address and whether the picture survives.
+
+## Watchdog and stall reports (`wdt=`, `kernel/src/stall.rs`, `drivers/meson_wdt.rs`)
+
+Off by default. `wdt=SECONDS[,limit=S][,report=MS][,test=S]` on the kernel command line:
+
+- The SoC watchdog (section 8) is armed for SECONDS (1..65: its count is 16 bits of milliseconds),
+  taking over whatever U-Boot armed. Every online CPU arms a one-shot timer of its own every 100 ms
+  and records a heartbeat in its callback; each callback services the watchdog (one write to RSET)
+  only while every CPU's heartbeat is younger than `report` (default 500 ms). A CPU that stops
+  taking interrupts (masked in a spin, stuck in a handler, stalled on a bus access that never
+  completes) stops the servicing: the board resets SECONDS later and comes back on its own.
+- `limit=S`: the servicing stops at S seconds of uptime (a bench run nobody reboots still ends).
+  `test=S`: at S seconds the last CPU masks interrupts and spins forever (the whole chain).
+- Without a watchdog in the tree (QEMU, the Raspberry Pi) the option gives the reports only.
+
+**The stall report.** The first CPU that sees another's heartbeat older than `report` writes it,
+straight to the UART (around the console's ring and lock, which the stopped CPU may hold) when the
+watchdog is armed, else through the log. Seen with `wdt=10,test=25` on the M2 Pro:
+
+```
+[  25.483763 W0] stall: cpu3 stopped: no heartbeat for more than 500 ms (seen by cpu0); the state of every CPU follows
+[  25.488521 W0] stall: cpu0 alive: heartbeat 0 ms ago; no lock or guard holds interrupts masked; in interrupt 27 for 0 ms; thread 'idle/0' (tid 1)
+[  25.501373 W0] stall: cpu0 last MMIO (physical, latest first): w 0xff803000 (0 us ago); r 0xff80300c (0 us ago); ...
+[  25.585894 W0] stall: cpu3 STOPPED: heartbeat 501 ms ago; interrupts masked 483 ms ago at kernel/src/stall.rs:439; not in an interrupt; thread 'wdt-test' (tid 10)
+[  25.600214 W0] stall: cpu3 last MMIO (physical, latest first): r 0xff80300c (483723 us ago); w 0xff803008 (483723 us ago); ...
+[  25.621426 W0] stall: the watchdog is not serviced while cpu3 stays stopped: the board resets within 10 s (count now 139 ms); black box at 0x83d4000
+```
+
+Per CPU: the heartbeat's age; where a lock or `IrqGuard` last masked interrupts on it and how
+long ago (`#[track_caller]` locations, recorded only while the option is on; sections masked by
+the scheduler's raw `irq_save` or by exception entry show as "no lock or guard"); the interrupt
+it is handling and since when; the thread it runs (read without a lock: a diagnostic); its last
+six MMIO accesses with their physical addresses (an access that hangs the bus is the newest one,
+or, for a posted write, one of the newest). A CPU that recovers is logged as "alive again" and
+the servicing resumes.
+
+**The black box.** The same facts are written as they change into 4400 bytes of the kernel image
+mapped Normal non-cacheable (stores reach DRAM at once). DRAM keeps them across the watchdog reset:
+after one, stop U-Boot's countdown and `md.q ADDR 0x226` (the address is in the `wdt:` boot line;
+0x083D_4000 for the current image, it moves with the image). Little-endian `u64` words, version 1:
+`magic` "RPSTALL1", `version`, counter `freq`, `kernel_va`/`kernel_pa` (the box's own addresses:
+file names are kernel virtual addresses into the image's read-only data), `maps_n` and 64 ioremap
+windows (virtual, physical, size), then 8 CPUs of 0x160 bytes: `beat`, `mask_ticks`, `mask_file`,
+`mask_file_len`, `mask_line` (0: unmasked since), `irq` (+1, 0 none), `irq_ticks`, `tid`, `name`
+(24 bytes), `mmio_n`, 16 MMIO entries (virtual address | 1 for a write, counter value). Counter
+values are the raw counter, which on the board starts at power-on (U-Boot's seconds included).
+Seen on the M2 Pro: the box read back intact after the reset, magic and all.
+
+**Cost.** Off: one load and branch where a lock or guard masks interrupts, where it unmasks them,
+per interrupt and per MMIO access; the flag read there sits alone in its cache line, so no write
+to a neighbour (a lock word) makes those reads miss; and size: the release kernel image for the
+board grew from 1 809 720 to 1 887 560 bytes (76 KiB, 4 %) with the hooks at every lock and MMIO
+access and the locations of the locks. On: about ten uncached stores per masking
+section and per interrupt and three per MMIO access, plus one timer interrupt per CPU every
+100 ms. Not measured on the board beyond this: in a 25-minute film stress with it on, the Video app
+counted no late picture among 26 232 shown.
+
+**The stopped CPU's program counter.** No interrupt reaches a CPU running with PSTATE.I set: the
+kernel masks with DAIF, the GIC-400 offers no priority-mask pseudo-NMI (that is GICv3), its FIQ
+group 0 belongs to the secure world, and EL2 keeps no vectors after the drop to EL1 (routing
+interrupts to an EL2 stub would put a trap on every interrupt and an emulated exception entry
+into EL1). The external debug logic beside each core could sample a running core's PC (`EDPCSR`,
+PC Sample-based Profiling) over the debug APB without interrupting it, and the M2 Pro allows
+non-secure non-invasive debug (`DBGAUTHSTATUS_EL1` = 0xAF), but `MDRAR_EL1` reads 0: the SoC does
+not say where its CoreSight ROM table is, the device tree has no CoreSight nodes, and probing guessed
+debug addresses could itself hang the bus. So the report gives where interrupts were masked, the
+interrupt and the MMIO ring instead of a PC (a measured attempt, taken out again).
 
 ## Sources
 

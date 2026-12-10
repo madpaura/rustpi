@@ -204,6 +204,10 @@ only on context switch between user threads.
   with U-Boot's own device tree; console, entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`),
   USB, the SD slot and eMMC and wired Ethernet so far. Facts with their sources and what the board showed:
   `docs/bpi-m5-port.md`, `docs/bpi-m5-usb.md`, `docs/bpi-m5-net-mmc.md`; user guide: `docs/bpi-m5.md`. The same image runs the BPI-M2 Pro (same SoC and USB wiring).
+  A block's power domain is never isolated while it may have memory transactions in flight: the
+  video decoder's stop waits for its DMA and closes its request port at the memory controller
+  (DMC_REQ_CTRL, `drivers/meson_dmc.rs`) first; isolating with a transaction in flight hung the
+  whole SoC (`docs/bpi-m5-display-video.md`, "The freeze").
 - USB host controllers (`kernel/src/drivers/usb/mod.rs` picks one per machine: a host-mode DWC2 in the
   tree, else the DWC3, else a PCI xHCI): the Pi's DWC2; xHCI (`usb/xhci/`) on PCI (QEMU `qemu-xhci`,
   `cargo xtask run --usb [--usb-disk FILE]`: hub, keyboard, tablet, optional mouse and stick in place of
@@ -274,6 +278,18 @@ only on context switch between user threads.
   "The decoder on the board"). `vdec=test` runs the board check (generated streams with known pictures, x264
   clips with ffmpeg's hashes from `/lib/vdec-test/`), `vdec=trace` records protocol events. Nothing on QEMU or
   the Pi (no node: silent).
+- Stall detection and the SoC watchdog (`kernel/src/stall.rs`, `drivers/meson_wdt.rs`), boot option
+  `wdt=SECONDS[,limit=S][,report=MS][,test=S]`, off by default: every CPU's own timer records a
+  heartbeat every 100 ms; while all online CPUs' are younger than `report` (500 ms) the Amlogic
+  watchdog (`amlogic,meson-gxbb-wdt`, armed for SECONDS, 1..65) is serviced, so a CPU stuck with
+  interrupts masked, in a handler or on a hung bus access resets the board by itself. The first CPU
+  that sees another stop writes a stall report (straight to the UART when the watchdog is armed):
+  per CPU the heartbeat's age, where a lock or `IrqGuard` last masked interrupts (`#[track_caller]`
+  in every build, recorded only with the option), the interrupt in progress, the thread, the last
+  MMIO accesses (physical). The same facts go to a black box in uncached RAM that survives the
+  watchdog reset for U-Boot's `md.q` (address in the boot line). `limit` ends the servicing at
+  that uptime, `test` stalls the last CPU on purpose. Without the watchdog (QEMU, the Pi): reports
+  only. Format and costs: `docs/bpi-m5-port.md` ("Watchdog and stall reports").
 - Two boot paths, one kernel entry (arm64 `Image` protocol: MMU off, `x0` = DTB, EL1 or EL2): QEMU
   `-kernel`/`-initrd` (default), or UEFI (`--uefi`): EDK2 runs `EFI/BOOT/BOOTAA64.EFI` from the GPT disk
   image, which loads `vibeos/kernel` + `vibeos/system.img` from the ESP and passes everything (bootargs from

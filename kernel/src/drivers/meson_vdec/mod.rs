@@ -62,12 +62,13 @@ use vibe_vdec::session::{Config, Error, Stats};
 
 use super::meson_canvas;
 use super::meson_clk;
+use super::meson_dmc;
 use super::meson_pwrc;
 use super::meson_reset;
 use crate::arch::cpu;
 use crate::dtb::{self, IrqSpec};
 use crate::mm::{self, PhysAddr, media, mmio::MmioRegion};
-use crate::sync::{Mutex, Once, WaitQueue};
+use crate::sync::{Mutex, Once, SpinLock, WaitQueue};
 use crate::time::Instant;
 use crate::{bootargs, debug, info, warn};
 
@@ -176,6 +177,11 @@ pub struct IrqState {
     parser: MmioRegion,
     /// A session holds the decoder powered: the handlers may touch its registers.
     live: AtomicBool,
+    /// Held by a handler from its look at `live` to the end of its register accesses, and
+    /// taken (empty) by [`IrqState::quiesce`] before the decoder is isolated or powered down:
+    /// the handlers run on the boot CPU while the session's thread runs anywhere, so without it
+    /// a handler that saw `live` set could still be writing when the power goes.
+    gate: SpinLock<()>,
     parser_seen: AtomicBool,
     mailbox: AtomicU32,
     pub parser_irqs: AtomicU64,
@@ -185,16 +191,29 @@ pub struct IrqState {
     wq: WaitQueue,
 }
 
+impl IrqState {
+    /// After this returns, no handler touches the decoder's registers until `live` is set
+    /// again: `live` is cleared, then the gate taken once, so a handler that saw it set has
+    /// finished its accesses.
+    fn quiesce(&self) {
+        self.live.store(false, Ordering::Release);
+        drop(self.gate.lock());
+    }
+}
+
 fn on_mailbox(_intid: u32, ctx: usize) {
     // SAFETY: `ctx` is the address of the `IrqState` leaked at probe (never freed).
     let s = unsafe { &*(ctx as *const IrqState) };
     s.mailbox_irqs.fetch_add(1, Ordering::Relaxed);
     s.last_mailbox_ns
         .store(Instant::now().as_nanos(), Ordering::Relaxed);
-    if !s.live.load(Ordering::Acquire) {
-        return;
+    {
+        let _g = s.gate.lock_irqs_off();
+        if !s.live.load(Ordering::Acquire) {
+            return;
+        }
+        s.dos.write32(regs::ASSIST_MBOX1_CLR_REG.off as usize, 1);
     }
-    s.dos.write32(regs::ASSIST_MBOX1_CLR_REG.off as usize, 1);
     s.mailbox.fetch_add(1, Ordering::AcqRel);
     s.wq.wake_all();
 }
@@ -203,12 +222,16 @@ fn on_parser(_intid: u32, ctx: usize) {
     // SAFETY: as in `on_mailbox`.
     let s = unsafe { &*(ctx as *const IrqState) };
     s.parser_irqs.fetch_add(1, Ordering::Relaxed);
-    if !s.live.load(Ordering::Acquire) {
-        return;
-    }
-    let off = regs::PARSER_INT_STATUS.off as usize;
-    let st = s.parser.read32(off);
-    s.parser.write32(off, st);
+    let st = {
+        let _g = s.gate.lock_irqs_off();
+        if !s.live.load(Ordering::Acquire) {
+            return;
+        }
+        let off = regs::PARSER_INT_STATUS.off as usize;
+        let st = s.parser.read32(off);
+        s.parser.write32(off, st);
+        st
+    };
     if st & regs::PARSER_INT_SC_FOUND != 0 {
         s.parser_seen.store(true, Ordering::Release);
         s.wq.wake_all();
@@ -251,7 +274,7 @@ impl Hw {
             Block::Dos => Some(&self.d.dos),
             Block::Parser => Some(&self.d.parser),
             Block::Ao => Some(&self.d.ao),
-            Block::Hhi => None,
+            Block::Hhi | Block::Dmc => None,
         }
     }
 
@@ -264,6 +287,7 @@ impl Io for Hw {
     fn read(&mut self, r: Reg) -> u32 {
         match self.region(r.block) {
             Some(m) => m.read32(r.off as usize),
+            None if r.block == Block::Dmc => meson_dmc::read(r.off as usize).unwrap_or(0),
             None => meson_clk::read(r.off as usize).unwrap_or(0),
         }
     }
@@ -271,6 +295,9 @@ impl Io for Hw {
     fn write(&mut self, r: Reg, v: u32) {
         match self.region(r.block) {
             Some(m) => m.write32(r.off as usize, v),
+            None if r.block == Block::Dmc => {
+                let _ = meson_dmc::update(r.off as usize, u32::MAX, v);
+            }
             None => {
                 let _ = meson_clk::update(r.off as usize, u32::MAX, v);
             }
@@ -280,6 +307,7 @@ impl Io for Hw {
     fn modify(&mut self, r: Reg, clear: u32, set: u32) -> u32 {
         match r.block {
             Block::Hhi => meson_clk::update(r.off as usize, clear, set).unwrap_or(0),
+            Block::Dmc => meson_dmc::update(r.off as usize, clear, set).unwrap_or(0),
             Block::Ao => {
                 let _g = meson_pwrc::AO_LOCK.lock();
                 let m = &self.d.ao;
@@ -287,8 +315,9 @@ impl Io for Hw {
                 // The handlers may touch the decoder's registers exactly while it is powered.
                 let sleep = r == regs::AO_RTI_GEN_PWR_SLEEP0;
                 let on = v & regs::PWR_VDEC_1 == 0;
-                if sleep && !on {
-                    self.d.irq.live.store(false, Ordering::Release);
+                // Isolating or powering down: no handler may be inside the registers then.
+                if (sleep || r == regs::AO_RTI_GEN_PWR_ISO0) && !on {
+                    self.d.irq.quiesce();
                 }
                 m.write32(r.off as usize, v);
                 if sleep && on {
@@ -715,8 +744,8 @@ pub fn init() {
         info!("vdec: off (vdec=off): no media pool, no decoder");
         return;
     }
-    if !meson_clk::available() || !meson_canvas::available() {
-        warn!("vdec: not used: no HHI clock block or no canvas table in the tree");
+    if !meson_clk::available() || !meson_canvas::available() || !meson_dmc::available() {
+        warn!("vdec: not used: no HHI clock block, canvas table or memory controller in the tree");
         return;
     }
     let mib = opts.mem_mib.unwrap_or(POOL_MIB);
@@ -762,6 +791,7 @@ pub fn init() {
         dos,
         parser,
         live: AtomicBool::new(false),
+        gate: SpinLock::new(()),
         parser_seen: AtomicBool::new(false),
         mailbox: AtomicU32::new(0),
         parser_irqs: AtomicU64::new(0),
@@ -796,11 +826,12 @@ pub fn init() {
         found,
     });
     info!(
-        "vdec: H.264 decoder at {:#x} (parser {:#x}), interrupts {} and {}, powered down until a session opens{}",
+        "vdec: H.264 decoder at {:#x} (parser {:#x}), interrupts {} and {}, memory port DMC_REQ_CTRL {:#x}, powered down until a session opens{}",
         found.dos.0,
         found.parser.0,
         found.irq_vdec.intid,
         found.irq_parser.intid,
+        meson_dmc::read(0).unwrap_or(0),
         if opts.test {
             "; vdec=test: the board check runs"
         } else {

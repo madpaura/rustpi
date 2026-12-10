@@ -18,6 +18,7 @@
 //!   flips (the pure half is `vibe-vpu`).
 //! * [`meson_vdec`] — the BPI-M5's H.264 hardware decoder (the pure half is `vibe-vdec`), with
 //!   [`meson_canvas`], the one owner of the SoC's canvas table, and `mm::media`'s pool.
+//! * [`meson_wdt`] — the BPI-M5's SoC watchdog, armed and serviced by `crate::stall` with `wdt=`.
 //! * [`dwc3`] — the BPI-M5's USB host up to live xHCI registers ([`dwc3::host`]): the DWC3 core
 //!   in host mode, and in front of it the Amlogic glue and USB2 PHYs ([`meson_usb`]), the power
 //!   domain ([`meson_pwrc`]), resets ([`meson_reset`]) and the hub's GPIOs ([`meson_gpio`]).
@@ -59,6 +60,7 @@ pub mod lfb;
 pub mod mmc;
 pub mod meson_canvas;
 pub mod meson_clk;
+pub mod meson_dmc;
 pub mod meson_gpio;
 pub mod meson_mmc;
 pub mod meson_pwrc;
@@ -67,6 +69,7 @@ pub mod meson_rng;
 pub mod meson_usb;
 pub mod meson_vdec;
 pub mod meson_vpu;
+pub mod meson_wdt;
 pub mod net;
 pub mod observer;
 pub mod partition;

@@ -145,6 +145,9 @@ impl Sim {
         regs.insert((Block::Ao, AO_RTI_GEN_PWR_SLEEP0.off), 0xFFFF_FEFF);
         regs.insert((Block::Ao, AO_RTI_GEN_PWR_ISO0.off), 0xFFFF_FEFF);
         regs.insert((Block::Dos, DOS_MEM_PD_VDEC.off), 0xFFFF_FFFF);
+        // Every memory-controller port open, as U-Boot leaves them (decoding works without
+        // touching it).
+        regs.insert((Block::Dmc, DMC_REQ_CTRL.off), 0xFFFF_FFFF);
         Sim {
             base,
             mem: vec![0; size as usize],
@@ -251,7 +254,24 @@ impl Sim {
         }
     }
 
+    /// The memory-controller port rules (checked before the write takes effect).
+    fn check_port(&mut self, r: Reg, v: u32) {
+        let open = self.reg(DMC_REQ_CTRL) & DMC_REQ_VDEC != 0;
+        if r == AO_RTI_GEN_PWR_ISO0
+            && v & PWR_VDEC_1 != 0
+            && self.reg(AO_RTI_GEN_PWR_ISO0) & PWR_VDEC_1 == 0
+            && open
+        {
+            // On the board this hung the memory controller with a transaction in flight.
+            self.violation("VDEC_1 isolated with its memory port open".into());
+        }
+        if r == MPSR && v & 1 != 0 && !open {
+            self.violation("the firmware started with the decoder's memory port closed".into());
+        }
+    }
+
     fn on_write(&mut self, r: Reg, v: u32) {
+        self.check_port(r, v);
         match (r.block, r.off) {
             (Block::Dos, o) if o == IMEM_DMA_CTRL.off => {
                 if v & IMEM_DMA_BUSY != 0 {

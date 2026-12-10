@@ -174,6 +174,16 @@ pub fn run(shared: Arc<Shared>, dec: Decoder, mut src: FileSource, movie: &Movie
         33_333
     };
     let duration_us = movie.duration_us() as i64;
+    // The last picture's time. A seek aims no later: pictures before the target are decoded
+    // only to reach it, so a target past the last one (the end of the film, where the slider
+    // and the right arrow can land) would discard them all and leave the window black.
+    let last_us = track
+        .samples
+        .iter()
+        .map(|s| track.to_us(s.pts))
+        .max()
+        .unwrap_or(0)
+        .max(0);
     {
         let mut s = shared.state.lock();
         s.info = Some(Info {
@@ -249,7 +259,7 @@ pub fn run(shared: Arc<Shared>, dec: Decoder, mut src: FileSource, movie: &Movie
             if let Some(us) = s.seek.take() {
                 generation = s.generation;
                 drop(s);
-                start_us = us.clamp(0, duration_us.max(0));
+                start_us = us.clamp(0, last_us);
                 if dec.flush().is_err() {
                     return shared.fail(String::from("the decoder did not restart"));
                 }

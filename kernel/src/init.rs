@@ -20,6 +20,11 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "smp",
         run: crate::smp::init,
     },
+    // `wdt=`: heartbeats on every CPU (so after `smp`) and the SoC watchdog. Silent without it.
+    InitStage {
+        name: "stall",
+        run: crate::stall::init,
+    },
     InitStage {
         name: "pci",
         run: crate::drivers::pci::init,

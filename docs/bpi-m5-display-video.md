@@ -1302,6 +1302,57 @@ Not seen: the translucent desktop pixels over video (another change), fullscreen
 dialog on the board (the code is the Pi's), streams with interlaced pictures, films longer than
 8 s.
 
+### The freeze: the stop isolated the decoder with memory transactions in flight
+
+**What was seen.** Once, a film restarted by a click froze the whole board about a second later:
+no serial output, no network, no panic, the picture still. Rare: the stress below (`videostress=`,
+random pauses, seeks to random places, past the end and to the start every 30..730 ms) ran 30
+minutes (2 218 seeks, one run with a UDP flood from the PC) without it. It came with the app as it
+was at the freeze (a seek past the last picture decoded the rest of the film and threw every
+picture away), a UDP flood (2000 packets/s), the compositor's debug server answering mouse moves and
+a ping: 2 freezes in 2 runs, after 293 seeks (4 min) and 524 seeks (7 min).
+
+**How it was caught.** With `wdt=` (`docs/bpi-m5-port.md`, "Watchdog and stall reports") the
+watchdog reset the board 10 s after the freeze, with no stall report: no CPU was left to write
+one. The black box, dumped by U-Boot after the reset, had all four CPUs stop within the same
+microseconds; CPU 0 had masked interrupts in `meson_vdec`'s AO power read-modify-write and its
+MMIO ring ended (oldest to newest) with the stop sequence: `PARSER_INT_ENABLE` = 0,
+`PARSER_INT_STATUS`, `MPSR` = 0, `CPSR` = 0, `ASSIST_MBOX1_MASK` = 0, `DOS_SW_RESET0` twice and
+its read-back, a read of `AO_RTI_GEN_PWR_ISO0`, and the write of `AO_RTI_GEN_PWR_ISO0` that sets
+VDEC_1's isolation bit: nothing after it on any CPU. Just before, the decoder thread had returned
+pictures (`AV_SCRATCH_7`/`8`: the firmware was decoding) and, on another CPU 3 ms earlier,
+started a parser fetch.
+
+**Cause.** Isolating VDEC_1 cuts its interface to the memory controller. The B.3 stop (Linux's
+`vdec_1_stop`) stops the processors and resets two cores, then isolates at once: when a memory
+transaction of the decoder is still in flight (a picture being written, references read), the
+DDR controller waits forever for its other half, and every CPU's next DRAM access waits with it:
+the whole SoC stops. Fuchsia's `amlogic_decoder` (`Vdec1::PowerOff`) and the vendor driver
+(`dec_dmc_port_ctrl`) close the decoder's request port at the memory controller first:
+DMC_REQ_CTRL (DMC block + 0, the `vpu` node's "dmc" `reg`) bit 21 on G12A and later (13 before),
+cleared, then 10 us, then the isolation; set again after the isolation is lifted at power-up.
+The vendor driver also waits for a channel status bit there (not done here: its offset is not in
+any open source found).
+
+**Fix** (`vibe_vdec::session::Session::stop`, `power_up`; kernel `drivers/meson_dmc.rs`): after
+`MPSR`/`CPSR` = 0 the stop waits (sleeping, bounded) for the firmware's IMEM and LMEM DMA
+(`IMEM_DMA_CTRL`, `LMEM_DMA_CTRL` bit 15) as Fuchsia's `StopDecoding` does, and for the local
+memory's outstanding write responses (`WRRSP_LMEM` bits 11:0) as Amlogic's V4L2 driver does; after the core
+resets it closes the port, waits 70 us, then isolates; the power-up opens it right after the
+isolation is lifted. The simulator refuses an isolation with the port open and a firmware start
+with it closed (`memory_port_closed_around_isolation`). The boot line now reports DMC_REQ_CTRL as
+found. Under the stress that froze the board twice in 817 seeks: with the first form of the fix (port closed, 10 us, the IMEM/LMEM waits) one more freeze after 906 seeks (12
+min; its black box was lost to U-Boot's countdown, so where it stopped is unknown) and a clean 20
+min (1 530 seeks); then the waits of Amlogic's own V4L2 driver were added (`WRRSP_LMEM`, the local
+memory's outstanding write responses, bits 11:0, polled to zero) and the drain made 70 us (that
+driver's 60..70 us): two runs of 25 min, 1 926 and 1 824 seeks, no freeze, no late picture.
+
+**Also fixed in passing** (the same class, not the cause): the decoder's interrupt handlers run on
+CPU 0 while the session thread runs anywhere; a handler that had read `live` (the decoder
+powered) could still be writing `ASSIST_MBOX1_CLR_REG` when the thread powered the block down.
+`IrqState::gate` (a spinlock) now covers each handler's look at `live` and its register
+accesses, and the thread takes it once after clearing `live`, before isolating or powering down.
+
 # Scope summary
 
 | Goal | Known precisely | Guesswork | Main risk without an emulator |

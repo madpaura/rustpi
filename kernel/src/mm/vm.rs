@@ -49,6 +49,7 @@ pub fn ioremap(pa: usize, len: usize) -> Result<MmioRegion, MapError> {
         size,
         MapFlags::RW | MapFlags::DEVICE,
     )?;
+    crate::stall::note_ioremap(va, pa - off, size);
     // SAFETY: just mapped as device memory, never unmapped.
     Ok(unsafe { MmioRegion::from_raw(va + off, len) })
 }

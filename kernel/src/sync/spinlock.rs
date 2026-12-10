@@ -53,7 +53,7 @@ impl<T> SpinLock<T> {
 impl<T: ?Sized> SpinLock<T> {
     /// Acquires the lock with local IRQs masked until the guard is dropped.
     #[inline]
-    #[cfg_attr(feature = "selftest", track_caller)]
+    #[track_caller]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let saved = cpu::irq_save();
         let mark = Mark::now(saved);
@@ -77,7 +77,7 @@ impl<T: ?Sized> SpinLock<T> {
         }
     }
 
-    #[cfg_attr(feature = "selftest", track_caller)]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let saved = cpu::irq_save();
         let mark = Mark::now(saved);
@@ -97,7 +97,7 @@ impl<T: ?Sized> SpinLock<T> {
                 irq: Some((saved, mark)),
             })
         } else {
-            irq::restore(saved);
+            irq::restore_marked(saved, mark);
             None
         }
     }

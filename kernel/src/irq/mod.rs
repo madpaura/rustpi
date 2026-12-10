@@ -140,6 +140,9 @@ pub fn dispatch() {
     while let Some(ack) = g.ack() {
         let slot = &HANDLERS[ack.intid as usize];
         let h = slot.handler.load(Ordering::Acquire);
+        if crate::stall::hooks() {
+            crate::stall::irq(Some(ack.intid));
+        }
         if h != 0 {
             // SAFETY: non-zero slots only ever hold a `Handler` stored by `register`.
             let f: Handler = unsafe { core::mem::transmute::<usize, Handler>(h) };
@@ -149,6 +152,9 @@ pub fn dispatch() {
             g.disable(ack.intid);
         }
         g.eoi(ack);
+    }
+    if crate::stall::hooks() {
+        crate::stall::irq(None);
     }
     crate::sched::irq_exit();
 }

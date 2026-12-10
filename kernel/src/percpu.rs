@@ -36,6 +36,8 @@ pub struct PerCpu {
     pub timers: CpuTimers,
     /// This CPU's kernel heap caches (touched only by this CPU, with IRQs masked).
     pub heap: HeapCache,
+    /// Heartbeat and last-known state for stall detection (`crate::stall`, `wdt=`).
+    pub stall: crate::stall::CpuWatch,
 }
 
 #[repr(C, align(16))]
@@ -64,6 +66,7 @@ impl PerCpu {
             sched: CpuSched::new(),
             timers: CpuTimers::new(),
             heap: HeapCache::new(),
+            stall: crate::stall::CpuWatch::new(),
         }
     }
 

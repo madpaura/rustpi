@@ -13,6 +13,11 @@ use crate::protocol::{self, Command};
 use crate::regs::*;
 use crate::stream::{self, Offsets, Stamps};
 
+/// How long the decoder's memory port stays closed before the isolation, for the transactions
+/// already granted to complete (Fuchsia's `PowerOff` waits 10 us, Amlogic's V4L2 driver 60..70
+/// us around its core reset).
+pub const DMC_DRAIN_US: u32 = 70;
+
 /// Tunables (defaults: Linux's values).
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -335,6 +340,9 @@ impl Session {
         if sleep & PWR_VDEC_1 != 0 || iso & PWR_VDEC_1 != 0 {
             return Err(Error::Power(sleep, iso));
         }
+        // The request port at the memory controller (closed by every stop) opens again only now
+        // that the interface is out of isolation.
+        io.modify(DMC_REQ_CTRL, 0, DMC_REQ_VDEC);
         if self.cfg.reset_after_power {
             io.write(DOS_SW_RESET0, 0xFFFF_FFFC);
             io.write(DOS_SW_RESET0, 0);
@@ -837,6 +845,24 @@ impl Session {
         k
     }
 
+    /// Waits (sleeping, at most `dma_timeout_us`) until the bits `busy` of `r` read clear. What
+    /// does not finish is traced and the stop goes on: the port is closed before the isolation
+    /// in any case.
+    fn wait_idle(&self, io: &mut dyn Io, r: Reg, busy: u32) {
+        let t0 = io.now_us();
+        loop {
+            let v = io.read(r);
+            if v & busy == 0 {
+                return;
+            }
+            if io.now_us() - t0 > self.cfg.dma_timeout_us {
+                io.trace("stop: DMA still busy", r.off, v);
+                return;
+            }
+            io.sleep_us(20);
+        }
+    }
+
     /// Stops the processor, powers the decoder down and frees every buffer (B.3 "Stop").
     pub fn stop(&mut self, io: &mut dyn Io) {
         if self.powered {
@@ -847,10 +873,23 @@ impl Session {
             io.write(PARSER_INT_STATUS, 0xFFFF);
             io.write(MPSR, 0);
             io.write(CPSR, 0);
+            // Not Linux's (Fuchsia's `StopDecoding` and the vendor driver's): the processors'
+            // own DMA engines finish before anything is reset.
+            self.wait_idle(io, IMEM_DMA_CTRL, IMEM_DMA_BUSY);
+            self.wait_idle(io, LMEM_DMA_CTRL, IMEM_DMA_BUSY);
+            // And the local memory's outstanding write responses (Amlogic's own V4L2 driver).
+            self.wait_idle(io, WRRSP_LMEM, WRRSP_PENDING);
             io.write(ASSIST_MBOX1_MASK, 0);
             io.write(DOS_SW_RESET0, 1 << 12 | 1 << 11);
             io.write(DOS_SW_RESET0, 0);
             let _ = io.read(DOS_SW_RESET0);
+            // Not Linux's either (Fuchsia's `PowerOff`, the vendor's `dec_dmc_port_ctrl`): the
+            // decoder's request port at the memory controller is closed, and transactions already
+            // granted get a moment to complete, before the isolation cuts the interface. Isolating
+            // with a transaction in flight hung the memory controller, and with it every CPU, on
+            // the board (`docs/bpi-m5-display-video.md`, "The freeze").
+            io.modify(DMC_REQ_CTRL, DMC_REQ_VDEC, 0);
+            io.sleep_us(DMC_DRAIN_US);
             io.modify(AO_RTI_GEN_PWR_ISO0, 0, PWR_VDEC_1);
             io.write(DOS_MEM_PD_VDEC, 0xFFFF_FFFF);
             io.modify(AO_RTI_GEN_PWR_SLEEP0, 0, PWR_VDEC_1);

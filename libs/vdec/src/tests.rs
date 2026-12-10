@@ -318,6 +318,48 @@ fn start_sequence_order() {
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
 }
 
+/// The freeze seen on the board: the stop isolated VDEC_1 while the decoder still had memory
+/// transactions in flight, which hung the memory controller. The decoder's memory port is
+/// closed (after the processors and their DMA stopped) before the isolation, and opened again
+/// only once the isolation is off; a flush does both.
+#[test]
+fn memory_port_closed_around_isolation() {
+    let (mut sim, fw) = sim();
+    let d = Decoder::open(&mut sim, &fw, cfg()).unwrap();
+    let after_open = sim.writes.len();
+    assert_eq!(sim.reg(DMC_REQ_CTRL) & DMC_REQ_VDEC, DMC_REQ_VDEC);
+    let (_, kept) = d.stop_keeping(&mut sim);
+    let w = sim.writes[after_open..].to_vec();
+    let at = |pred: &dyn Fn(&(Reg, u32)) -> bool, what: &str| {
+        w.iter()
+            .position(|x| pred(x))
+            .unwrap_or_else(|| panic!("{what} not written"))
+    };
+    let mpsr = at(&|&(r, v)| r == MPSR && v == 0, "MPSR = 0");
+    let port = at(&|&(r, v)| r == DMC_REQ_CTRL && v & DMC_REQ_VDEC == 0, "port closed");
+    let iso = at(&|&(r, v)| r == AO_RTI_GEN_PWR_ISO0 && v & PWR_VDEC_1 != 0, "isolation");
+    let sleep = at(&|&(r, v)| r == AO_RTI_GEN_PWR_SLEEP0 && v & PWR_VDEC_1 != 0, "sleep");
+    assert!(mpsr < port && port < iso && iso < sleep);
+    // Only the decoder's bit changed.
+    assert_eq!(sim.reg(DMC_REQ_CTRL), !DMC_REQ_VDEC);
+    let restart = sim.writes.len();
+    let d = Decoder::open_with(&mut sim, &fw, cfg(), kept).unwrap();
+    let w = sim.writes[restart..].to_vec();
+    let iso_off = w
+        .iter()
+        .position(|&(r, v)| r == AO_RTI_GEN_PWR_ISO0 && v & PWR_VDEC_1 == 0)
+        .unwrap();
+    let open = w
+        .iter()
+        .position(|&(r, v)| r == DMC_REQ_CTRL && v & DMC_REQ_VDEC != 0)
+        .unwrap();
+    let run = w.iter().position(|&(r, v)| r == MPSR && v == 1).unwrap();
+    assert!(iso_off < open && open < run);
+    d.close(&mut sim);
+    assert_eq!(sim.reg(DMC_REQ_CTRL), !DMC_REQ_VDEC);
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
 #[test]
 fn truncated_stream_ends_cleanly() {
     let (mut sim, fw) = sim();

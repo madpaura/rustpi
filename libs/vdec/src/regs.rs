@@ -14,6 +14,9 @@ pub enum Block {
     Ao,
     /// The HHI system controller (0xFF63_C000): the decoder's clock.
     Hhi,
+    /// The DDR memory controller (0xFF63_8000, the `vpu` node's "dmc" block): the decoder's
+    /// request port.
+    Dmc,
 }
 
 /// One register: its block and byte offset, and its name for logs.
@@ -61,6 +64,12 @@ pub const HHI_SPAN: u32 = 0x1E8;
 pub const MPSR: Reg = dos(0x0C04, "MPSR");
 pub const CPSR: Reg = dos(0x0C84, "CPSR");
 pub const IMEM_DMA_CTRL: Reg = dos(0x0D00, "IMEM_DMA_CTRL");
+/// The firmware's local-memory DMA (Fuchsia `LmemDmaCtrl`, word 0x350): bit 15 busy.
+pub const LMEM_DMA_CTRL: Reg = dos(0x0D40, "LMEM_DMA_CTRL");
+/// Write responses the local memory still waits for, bits 11:0 (Amlogic's V4L2 H.264 driver,
+/// `reg_defines.h` word 0x353, polled to zero in `aml_stop_vdec_hw`).
+pub const WRRSP_LMEM: Reg = dos(0x0D4C, "WRRSP_LMEM");
+pub const WRRSP_PENDING: u32 = 0xFFF;
 pub const IMEM_DMA_ADR: Reg = dos(0x0D04, "IMEM_DMA_ADR");
 pub const IMEM_DMA_COUNT: Reg = dos(0x0D08, "IMEM_DMA_COUNT");
 /// IMEM_DMA_CTRL: start, and busy while it reads 1.
@@ -168,6 +177,17 @@ pub const AO_RTI_GEN_PWR_ISO0: Reg = Reg {
 };
 /// The VDEC_1 bit of SLEEP0 and ISO0 on SM1 (G12A uses other bits: not supported).
 pub const PWR_VDEC_1: u32 = 1 << 1;
+
+/// The memory controller's request enables (DMC_REQ_CTRL at the DMC block's start: Fuchsia's
+/// `amlogic_decoder` `DmcReqCtrl`, the Amlogic vendor driver's `dec_dmc_port_ctrl`). One bit per
+/// client port; the decoder's (the DOS VDEC interface) is bit 21 on G12A and later (bit 13
+/// before). Shared with every other client: read-modify-write under the kernel's lock.
+pub const DMC_REQ_CTRL: Reg = Reg {
+    block: Block::Dmc,
+    off: 0x0,
+    name: "DMC_REQ_CTRL",
+};
+pub const DMC_REQ_VDEC: u32 = 1 << 21;
 
 /// The decoder's clock: VDEC_1 in bits 11:0 (mux 11:9, gate 8, divider 6:0).
 pub const HHI_VDEC_CLK_CNTL: Reg = Reg {
