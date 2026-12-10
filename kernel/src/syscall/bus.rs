@@ -186,10 +186,16 @@ fn pwm_set(h: u32, period_ns: u64, duty_ns: u64) -> SysResult {
 // ---- UART -----------------------------------------------------------------------------------------
 
 fn uart_open(port: u64) -> SysResult {
-    let dev = uart::get().ok_or(Error::UNSUPPORTED)?;
     if port != 0 {
-        return Err(Error::INVALID);
+        // A USB serial adapter.
+        room()?;
+        let n = usize::try_from(port).map_err(|_| Error::INVALID)?;
+        let dev = crate::drivers::usb::serial::take(n).map_err(|busy| if busy { Error::BUSY } else { Error::NOT_FOUND })?;
+        let o = UartPort::new(dev, false);
+        crate::drivers::serial::SerialPort::start(dev, 115_200, &o.signals);
+        return proc::current().add_handle(o, RIGHTS).map(u64::from);
     }
+    let dev = uart::get().ok_or(Error::UNSUPPORTED)?;
     room()?;
     if !uart::take() {
         return Err(Error::BUSY);
@@ -199,24 +205,33 @@ fn uart_open(port: u64) -> SysResult {
         dev.release_unstarted();
         return Err(pin_error(e));
     }
-    let o = UartPort::new();
+    let o = UartPort::new(dev, true);
     dev.start(115_200, &o.signals);
     proc::current().add_handle(o, RIGHTS).map(u64::from)
 }
 
+/// The port behind handle `h`, unless its device went away.
+fn port(h: u32, need: u32) -> Result<Arc<UartPort>, Error> {
+    let o = get::<UartPort>(h, need)?;
+    if o.port.gone() {
+        return Err(Error::PEER_CLOSED);
+    }
+    Ok(o)
+}
+
 fn uart_config(h: u32, baud: u64) -> SysResult {
-    get::<UartPort>(h, rights::WRITE)?;
+    let o = port(h, rights::WRITE)?;
     if !(vibe_abi::uart::MIN_BAUD..=vibe_abi::uart::MAX_BAUD).contains(&baud) {
         return Err(Error::INVALID);
     }
-    Ok(u64::from(uart::get().ok_or(Error::UNSUPPORTED)?.set_baud(baud as u32)))
+    Ok(u64::from(o.port.set_baud(baud as u32)))
 }
 
 fn uart_read(h: u32, buf: u64, cap: u64) -> SysResult {
-    get::<UartPort>(h, rights::READ)?;
+    let o = port(h, rights::READ)?;
     let cap = (cap as usize).min(vibe_abi::uart::QUEUE);
     let mut tmp = alloc::vec![0u8; cap];
-    let n = uart::get().ok_or(Error::UNSUPPORTED)?.read(&mut tmp);
+    let n = o.port.read(&mut tmp);
     if n == 0 && cap > 0 {
         return Err(Error::SHOULD_WAIT);
     }
@@ -225,10 +240,10 @@ fn uart_read(h: u32, buf: u64, cap: u64) -> SysResult {
 }
 
 fn uart_write(h: u32, buf: u64, len: u64) -> SysResult {
-    get::<UartPort>(h, rights::WRITE)?;
+    let o = port(h, rights::WRITE)?;
     let len = (len as usize).min(vibe_abi::uart::QUEUE);
     let data = usercopy::copy_vec_from_user(buf as usize, len, vibe_abi::uart::QUEUE)?;
-    let n = uart::get().ok_or(Error::UNSUPPORTED)?.write(&data);
+    let n = o.port.write(&data);
     if n == 0 && len > 0 {
         return Err(Error::SHOULD_WAIT);
     }
@@ -236,6 +251,6 @@ fn uart_write(h: u32, buf: u64, len: u64) -> SysResult {
 }
 
 fn uart_pending(h: u32) -> SysResult {
-    get::<UartPort>(h, rights::READ)?;
-    Ok(uart::get().ok_or(Error::UNSUPPORTED)?.pending() as u64)
+    let o = port(h, rights::READ)?;
+    Ok(o.port.pending() as u64)
 }

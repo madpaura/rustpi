@@ -595,6 +595,7 @@ dependencies = [
  "vibe-abi",
  "vibe-crypto",
  "vibe-http",
+ "vibe-mmal",
  "vibe-tls",
 ]
 

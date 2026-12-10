@@ -96,7 +96,9 @@ libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII hand
                              (`version!`: the release number and the git commit xtask passes in
                              `VIBEOS_GIT`; `VIBEOS`: the upstream vibeOS release, credited in About), service control with init
                              (`initctl`: client, sshd's reporter, and the manager init runs), sound output on the
-                             Pi (`audio`: the firmware's `AUDS` VCHIQ service, paced by its completions)
+                             Pi (`audio`: the firmware's `AUDS` VCHIQ service, paced by its completions), the
+                             VideoCore's codecs through MMAL (`vcodec`: H.264/JPEG encoders, `decode_jpeg`; needs
+                             `MEDIA`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
@@ -104,10 +106,11 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
                              gpio (the Pi's header pins: info, get, set, toggle, blink, wait, watch, test),
                              pwm, i2c, spi (the header's PWM channels and buses: set, scan, get, xfer, test),
-                             uart, rtc (the header's serial port; an I2C clock chip, set at boot), vcenc (the
-                             VideoCore's H.264 and JPEG encoders through MMAL: `user/vcenc/src/codec.rs` is the
-                             Video app's decoder plumbing with an encoder's setup; launcher "Hardware encoder",
-                             capability `media`, which `/bin/terminal` hands to the one program it runs),
+                             uart, rtc (a serial port: the header's, or with `-p N` a USB serial adapter; an I2C
+                             clock chip, set at boot), vcenc (the VideoCore's H.264 and JPEG encoders and JPEG
+                             decoder through `vibe_rt::vcodec`, the Video app's decoder plumbing with other
+                             setups; launcher "Hardware encoder", capability `media`, which `/bin/terminal` hands
+                             to the one program it runs),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
@@ -143,8 +146,8 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              that one right); `services` asks init to apply service settings now —
                              Settings -> Remote Login (a write-only duplicate of init's
                              service-control channel, `vibe_rt::initctl`); `media` opens the VideoCore's media
-                             services (hardware video decode, audio) — the Video entry (a resource handle with
-                             `MEDIA`); `secrets` uses the
+                             services (hardware video decode, audio, JPEG) — the Video, Hardware encoder and
+                             Settings entries (a resource handle with `MEDIA`); `secrets` uses the
                              protected secret store — the Agent entry only (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
                              program it starts, `vibe_rt::secret::take_for_launch`))
@@ -228,6 +231,19 @@ userspace).
   work, no wake-ups while idle; `armclk=max|keep`). `SYS_INFO` `info::POWER` (`PowerInfo`): the firmware's
   throttled/under-voltage bits, which the panel shows as a lightning bolt. `/bin/rtc` (an I2C DS3231/DS1307:
   init runs `rtc --boot` before ntp, which then writes each sync back, `--rtc`). `vibe_rt::uart`, `/bin/uart`.
+  `UART_OPEN` ports 1 and up are USB serial adapters (`drivers/usb/serial.rs` behind the `drivers::serial::
+  SerialPort` trait the mini UART implements too; FTDI, CP210x, CH340/CH341, CDC-ACM; the chips' numbers in
+  `vibe_usb::serial`, host-tested), numbered as plugged in, `PEER_CLOSED` once unplugged; QEMU `raspi3b` gets a
+  looped-back FTDI (`xtask/src/qemu.rs`: an echo server on 127.0.0.1) and `gpio::usb_serial` tests it (QEMU's
+  model loses the packet ending an IN's NAK wait: the test allows one leading packet, cause not isolated).
+  DMA (`drivers/bcm2835_dma.rs`): channels from `brcm,dma-channel-mask` (`claim`), one control block per
+  `run`, its interrupt ends the wait; errors judged by `CS.ERROR` (QEMU's `DEBUG` keeps what is written). The
+  SD card (`drivers/sdhost.rs`) reads by DMA through a 64 KiB bounce buffer (a multi-block read's last three
+  words by the CPU, as Linux), writes by the CPU unless `sddmawrite` (DMA writes are checked on QEMU
+  `raspi3b` only); `sdpio` forces the CPU, `sdbench` compares the two on 32 MiB of reads. Its clock is divided
+  from the core clock's *maximum* (`bcm2835_clk::core_clock_max_hz`) and the core clock is held there while
+  blocks move (`hold_max`): exactly 25 MHz, never above (the old nominal divider reached 40 MHz under load).
+  High speed (CMD6, 50 MHz) is not done: the switch's status read failed with a CRC error on the test card.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied
@@ -359,16 +375,18 @@ userspace).
   buffers), since a video plane would cover a dialog drawn in the window.
 - **Wallpaper** (`Settings::wallpaper`/`wallpaper_minutes`, keys `wallpaper`/`wallpaper_minutes` in
   desktop.conf; the board's `wallpaper=` boot option is the default below the file): a built-in one
-  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember; drawn by `vibe_brand::wallpapers`) or a PNG picture
-  in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`; nothing else, so a client
-  cannot point the compositor at other files). Pictures are decoded by a compositor thread
+  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember; drawn by `vibe_brand::wallpapers`) or a picture
+  in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`, `.jpg` or `.jpeg`; nothing
+  else, so a client cannot point the compositor at other files; JPEGs are decoded by the VideoCore,
+  `vibe_rt::vcodec::decode_jpeg` then `vibe_brand::wallpapers::picture_i420`, so only on a Raspberry Pi: the
+  compositor and Settings, given `media`, hold resources reduced to `MEDIA`). Pictures are decoded by a compositor thread
   (`user/compositor/src/wallload.rs`, waited on in the loop; seconds for a 4K photo on the Pi) straight into
   `vibe_gfx::resample` (cover: scaled by the larger ratio, centred crop; triangle filter, premultiplied),
   then the engine (`libs/wm/src/wallpaper.rs`) fades to it (400 ms; at once with reduce motion). Until the
   first picture arrives a plain colour shows; one that cannot be read gives way to the built-in default,
   reported but not saved. The slideshow (`wallpaper_minutes` > 0) moves through the pictures by name
   (without any, the built-in ones) and saves nothing. Settings -> Appearance: thumbnails (made on a worker
-  thread, cached in `/data/wallpapers/.thumbs`), "Add picture…" (copies a PNG in), "Remove", the interval.
+  thread, cached in `/data/wallpapers/.thumbs`), "Add picture…" (copies a PNG or JPEG in), "Remove", the interval.
 - **Calendar**: clicking the panel clock opens a month calendar (`libs/wm/src/calendar.rs`; weeks from
   Monday, today from the wall clock, "the date is not set" without one); the arrows, the wheel, Left/Right
   (month), Up/Down (year) page it, the month's title or Home go back to today; it follows midnight.

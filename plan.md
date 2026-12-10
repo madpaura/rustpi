@@ -22,8 +22,8 @@ SPI.
 | Feature | What it gives | Effort |
 |---|---|---|
 | Camera (CSI-2 port, Pi Camera v1/v2) | Photos and live preview; a Camera app | medium |
-| Hardware H.264 encode | Screen or camera recording to MP4 at little CPU | medium |
-| Hardware JPEG decode/encode | Fast photo viewing, thumbnails, camera stills | small–medium |
+| Hardware H.264 encode | Screen or camera recording to MP4 at little CPU | **done** (`vcenc`) |
+| Hardware JPEG decode/encode | Fast photo viewing, thumbnails, camera stills | **done**: `vibe_rt::vcodec`, JPEG wallpapers and thumbnails |
 | HDMI CEC | The TV remote drives the desktop and the Video app; the TV switches input at boot | small–medium |
 | Composite video out (3.5 mm jack) | Old TVs | small |
 
@@ -60,12 +60,12 @@ Ethernet during the tests.
 
 | Feature | What it gives | Effort |
 |---|---|---|
-| UART for programs (GPIO 14/15 or the mini UART) | GPS modules, microcontrollers, serial sensors | small–medium |
+| UART for programs (GPIO 14/15 or the mini UART) | GPS modules, microcontrollers, serial sensors | **done** |
 | HAT EEPROM (ID pins, GPIO 0/1) | Recognise a plugged-in HAT and set it up | small |
-| I2C real-time clock (DS3231 and similar) | The right time without a network | small |
+| I2C real-time clock (DS3231 and similar) | The right time without a network | **done** (`rtc`) |
 | I2S/PCM audio | DAC HATs (HiFiBerry and others), I2S microphones | medium |
 | 1-Wire | DS18B20 temperature sensors | small |
-| DMA engine | SPI/I2C without CPU per byte, faster SD card, fast memory copies | medium |
+| DMA engine | SPI/I2C without CPU per byte, faster SD card, fast memory copies | **started**: the driver, SD card reads (writes behind `sddmawrite` until checked on a card); SPI and 50 MHz SD high speed to do |
 | SPI TFT displays (ILI9341 and similar) | Small screens on the header | small–medium |
 | I2C repeated start | Devices that refuse a stop between a write and a read | small |
 
@@ -73,7 +73,7 @@ Ethernet during the tests.
 
 | Feature | What it gives | Effort |
 |---|---|---|
-| USB serial (FTDI, CP210x, CH340, CDC-ACM) | Arduinos, 3D printers, serial consoles | small–medium |
+| USB serial (FTDI, CP210x, CH340, CDC-ACM) | Arduinos, 3D printers, serial consoles | **done** (`uart -p N`; real adapters untested) |
 | USB gamepads (HID) | Games, robot control | small |
 | USB touchscreens (HID digitizer) | Touch displays over USB | small–medium |
 | Isochronous transfers in the DWC2 host driver | Needed by USB audio and webcams | large |
@@ -91,8 +91,8 @@ Ethernet during the tests.
 
 | Feature | What it gives | Effort |
 |---|---|---|
-| CPU frequency scaling (lower when idle) | Cooler and less power; today the CPU stays at 1.2 GHz | small |
-| Undervoltage and throttling warnings on screen | Know when the power supply is weak (the data is in `hwinfo` already) | small |
+| CPU frequency scaling (lower when idle) | Cooler and less power | **done** |
+| Undervoltage and throttling warnings on screen | Know when the power supply is weak | **done** |
 | ACT/PWR LED control | The green LED as disk activity or a heartbeat | small |
 | Shutdown button on a GPIO | A clean power-off from a button | small |
 | USB boot and network boot | Boot without an SD card (the Pi 3 B supports both) | medium |

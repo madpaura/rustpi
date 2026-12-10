@@ -34,7 +34,15 @@ impl Uart {
     /// Opens the port at `baud` (300 ..= 1 000 000). Errors: `UNSUPPORTED`, `BUSY` (open
     /// elsewhere, or GPIO 14/15 opened as GPIO), `ACCESS` (the pins are the serial console).
     pub fn open(baud: u32) -> Result<Uart> {
-        let h = sys::uart_open(0)?;
+        Self::open_port(0, baud)
+    }
+
+    /// Opens serial port `port`: 0 the header's mini UART (as [`open`](Self::open)), 1 and up
+    /// the USB serial adapters (FTDI, CP210x, CH340/CH341, CDC-ACM boards such as an Arduino or
+    /// a Pico) in the order they were plugged in. Errors as `open`, and `NOT_FOUND` (no adapter
+    /// with that number); `PEER_CLOSED` from any call once the adapter is unplugged.
+    pub fn open_port(port: u32, baud: u32) -> Result<Uart> {
+        let h = sys::uart_open(port)?;
         // SAFETY: a fresh handle owned by us.
         let mut u = Uart { h: unsafe { Handle::from_raw(h as u32) }, baud: 115_200 };
         u.set_baud(baud)?;

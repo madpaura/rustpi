@@ -273,6 +273,14 @@ impl QemuConfig {
         if self.mouse {
             c.args(["-device", "usb-mouse,port=1.3"]);
         }
+        // A USB serial adapter (QEMU's is an FTDI FT232) whose line loops back: its chardev
+        // connects to an echo server here, so what the guest sends comes back (`uart -p 1`, the
+        // tests' USB serial check). QEMU plugs the adapter in once the connection is up.
+        if let Some(port) = echo_server() {
+            c.arg("-chardev")
+                .arg(format!("socket,id=userial,host=127.0.0.1,port={port}"));
+            c.args(["-device", "usb-serial,chardev=userial,port=1.4"]);
+        }
         c.arg("-kernel").arg(&self.kernel);
         if let Some(initrd) = &self.initrd {
             c.arg("-initrd").arg(initrd);
@@ -357,4 +365,23 @@ impl QemuConfig {
         c.args(&self.extra);
         c
     }
+}
+
+/// A TCP echo server on 127.0.0.1 for the raspi3b USB serial adapter's line (a thread of this
+/// process, for as long as it runs): its port.
+fn echo_server() -> Option<u16> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = l.local_addr().ok()?.port();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = match c.try_clone() {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                let _ = std::io::copy(&mut r, &mut c);
+            });
+        }
+    });
+    Some(port)
 }

@@ -14,7 +14,7 @@ Pi, and how it all works underneath.
 - [PWM](#pwm)
 - [I2C](#i2c)
 - [SPI](#spi)
-- [UART](#uart)
+- [UART](#uart) (and [USB serial adapters](#usb-serial-adapters))
 - [A real-time clock](#a-real-time-clock)
 - [Building and running your program](#building-and-running-your-program)
 - [Errors](#errors)
@@ -458,6 +458,28 @@ changes with the CPU's speed, so **while a port is open the CPU stays at full sp
 and the rate holds. The full UART belongs to Bluetooth, which is on by default; with Bluetooth
 off (`bt=off`) GPIO 14/15 carry the serial console instead and the port refuses to open
 (`ACCESS`).
+
+### USB serial adapters
+
+A USB serial cable or board is a serial port too, with the same commands and library: **port
+1** is the first one plugged in, **2** the next, and so on (`hwinfo` lists them as
+`serial.usb1`...). Supported: FTDI cables (FT232R, FT2232, FT232H, FT-X), Silicon Labs CP210x,
+WCH CH340/CH341, and CDC-ACM boards (Arduino Uno/Leonardo/Mega, Raspberry Pi Pico, most
+microcontroller boards). No wiring to the header, no level shifter: the adapter does that.
+
+```sh
+uart -p 1 -b 9600 listen     # an Arduino's Serial.println at 9600
+uart -p 1 send hello
+```
+
+```rust
+let port = Uart::open_port(1, 115_200)?;    // NOT_FOUND: no adapter with that number
+```
+
+Opening a CDC-ACM board raises DTR, which resets an Arduino Uno: wait about two seconds before
+expecting its first line. An adapter unplugged while open makes every call fail with
+`PEER_CLOSED`. Rates: FTDI and CH340 give the closest their dividers can (within 3 % up to
+460800 baud), CP210x and CDC-ACM the rate asked.
 
 ## A real-time clock
 

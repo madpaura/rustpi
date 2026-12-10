@@ -78,6 +78,7 @@ extern crate std;
 pub mod audio;
 pub mod bt;
 pub mod vc;
+pub mod vcodec;
 pub mod channel;
 pub mod cli;
 pub mod display;

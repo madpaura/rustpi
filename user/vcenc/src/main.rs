@@ -7,6 +7,7 @@
 //!                                            (`--wait`: until Enter, for the launcher's terminal)
 //! vcenc h264 OUT [W H FRAMES FPS BITRATE]    a test-pattern clip (Annex B .h264)
 //! vcenc jpeg OUT [W H]                       a test-pattern still
+//! vcenc decode IN.jpg                        decodes a JPEG (its size and the time taken)
 //! ```
 
 #![no_std]
@@ -103,6 +104,11 @@ fn encode(res: &Handle, component: &str, enc: u32, w: u32, h: u32, frames: u32, 
     Ok(out)
 }
 
+/// Decodes a JPEG file with the VideoCore (up to 64 Mpixels).
+fn decode_jpeg(res: &Handle, data: &[u8]) -> Result<(codec::Layout, Vec<u8>), codec::CodecError> {
+    codec::decode_jpeg(res, data, 64 << 20)
+}
+
 fn save(io: &mut Io, path: &str, data: &[u8]) -> bool {
     match File::create(path).and_then(|f| f.write_all(data)) {
         Ok(()) => true,
@@ -162,8 +168,28 @@ fn main() -> i32 {
                 }
             }
         }
+        ["decode", input] => {
+            let data = match vibe_rt::fs::read(input) {
+                Ok(d) => d,
+                Err(e) => {
+                    say!(io, "vcenc: {input}: {e:?}");
+                    return 1;
+                }
+            };
+            let t = Instant::now();
+            match decode_jpeg(&res, &data) {
+                Ok((l, px)) => {
+                    say!(io, "vcenc: {input}: {}x{} in {} ms ({} bytes of I420, stride {})", l.width, l.height, t.elapsed().as_millis(), px.len(), l.stride);
+                    0
+                }
+                Err(e) => {
+                    say!(io, "vcenc: {input}: {e:?}");
+                    1
+                }
+            }
+        }
         _ => {
-            say!(io, "usage: vcenc test | h264 OUT [W H FRAMES FPS BITRATE] | jpeg OUT [W H]");
+            say!(io, "usage: vcenc test | h264 OUT [W H FRAMES FPS BITRATE] | jpeg OUT [W H] | decode IN.jpg");
             2
         }
     }
@@ -195,6 +221,32 @@ fn test(io: &mut Io, res: &Handle) -> i32 {
             failed |= !ok;
             say!(io, "{} JPEG: 1280x720 in {} ms, {} bytes", if ok { "ok  " } else { "FAIL" }, ms, d.len());
             save(io, "/data/vcenc-test.jpg", &d);
+            // Back through the decoder: the size, and the brightness close to the pattern's
+            // (JPEG is lossy: the mean difference stays small).
+            let t = Instant::now();
+            match decode_jpeg(res, &d) {
+                Ok((l, px)) => {
+                    let ms = t.elapsed().as_millis();
+                    let (stride, rows) = (l.stride, l.rows);
+                    let mut want = alloc::vec![0u8; (stride * rows * 3 / 2) as usize];
+                    pattern(&mut want, 1280, 720, stride, rows, 0);
+                    let mut diff = 0u64;
+                    for y in 0..720usize {
+                        for x in 0..1280usize {
+                            let i = y * stride as usize + x;
+                            diff += (px.get(i).copied().unwrap_or(0) as i32 - want[i] as i32).unsigned_abs() as u64;
+                        }
+                    }
+                    let mean = diff / (1280 * 720);
+                    let ok = l.width == 1280 && l.height == 720 && mean <= 6;
+                    failed |= !ok;
+                    say!(io, "{} JPEG decode: {}x{} in {} ms, mean luma difference {}", if ok { "ok  " } else { "FAIL" }, l.width, l.height, ms, mean);
+                }
+                Err(e) => {
+                    failed = true;
+                    say!(io, "FAIL JPEG decode: {e:?}");
+                }
+            }
         }
         Err(e) => {
             failed = true;

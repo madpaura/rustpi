@@ -1,11 +1,12 @@
-//! uart: the header's serial port from the shell (`vibe_rt::uart`; TXD GPIO 14 = header pin 8,
-//! RXD GPIO 15 = pin 10, 8N1, 3.3 V).
+//! uart: a serial port from the shell (`vibe_rt::uart`): the header's (TXD GPIO 14 = header pin
+//! 8, RXD GPIO 15 = pin 10, 8N1, 3.3 V), or with `-p N` USB serial adapter N (an FTDI, CP210x or
+//! CH340 cable, an Arduino, a Pico...).
 //!
 //! ```text
-//! uart [-b BAUD] send TEXT...   sends the text and a newline (115200 by default)
-//! uart [-b BAUD] listen         prints what arrives until Ctrl-C
-//! uart [-b BAUD] test           the baud rate from the time bytes take to leave, and with a
-//!                               wire from TXD (pin 8) to RXD (pin 10): the data
+//! uart [-p N] [-b BAUD] send TEXT...   sends the text and a newline (115200 by default)
+//! uart [-p N] [-b BAUD] listen         prints what arrives until Ctrl-C
+//! uart [-p N] [-b BAUD] test           the baud rate from the time bytes take to leave, and with
+//!                                      TXD wired to RXD: the data
 //! ```
 
 #![no_std]
@@ -24,7 +25,7 @@ use vibe_rt::uart::Uart;
 
 vibe_rt::entry!(main);
 
-const USAGE: &str = "usage: uart [-b BAUD] send TEXT... | listen | test   (TXD GPIO 14, RXD GPIO 15)\n";
+const USAGE: &str = "usage: uart [-p PORT] [-b BAUD] send TEXT... | listen | test\n  port 0: TXD GPIO 14, RXD GPIO 15 (default); 1, 2...: USB serial adapters (hwinfo lists them)\n";
 
 fn why(e: Error) -> &'static str {
     match e {
@@ -32,6 +33,8 @@ fn why(e: Error) -> &'static str {
         Error::BUSY => "in use (another program, or GPIO 14/15 opened as GPIO)",
         Error::ACCESS => "GPIO 14/15 are the serial console (Bluetooth is off)",
         Error::INVALID => "invalid baud rate (300 to 1000000)",
+        Error::NOT_FOUND => "no USB serial adapter with that number",
+        Error::PEER_CLOSED => "the adapter was unplugged",
         _ => "error",
     }
 }
@@ -39,18 +42,25 @@ fn why(e: Error) -> &'static str {
 fn main() -> i32 {
     let mut io = Io::take();
     let all: Vec<&str> = process::args().skip(1).collect();
-    let (baud, args) = match all.as_slice() {
-        ["-b", b, rest @ ..] => match b.parse() {
-            Ok(b) => (b, rest),
-            Err(_) => return usage(&mut io),
-        },
-        rest => (115_200u32, rest),
-    };
+    let (mut baud, mut port_no, mut args) = (115_200u32, 0u32, all.as_slice());
+    loop {
+        match args {
+            ["-b", b, rest @ ..] => match b.parse() {
+                Ok(b) => (baud, args) = (b, rest),
+                Err(_) => return usage(&mut io),
+            },
+            ["-p" | "--port", p, rest @ ..] => match p.parse() {
+                Ok(p) => (port_no, args) = (p, rest),
+                Err(_) => return usage(&mut io),
+            },
+            _ => break,
+        }
+    }
     if matches!(args, [] | ["-h" | "--help" | "help"]) {
         let _ = io.out.write_str(USAGE);
         return if args.is_empty() { 2 } else { 0 };
     }
-    let port = match Uart::open(baud) {
+    let port = match Uart::open_port(port_no, baud) {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(io.err(), "uart: {}", why(e));

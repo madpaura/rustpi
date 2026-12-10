@@ -22,6 +22,7 @@ pub const SPIN_BASE: u64 = 0xd8;
 
 const PH_LOCAL_INTC: u32 = 1;
 const PH_INTC: u32 = 2;
+const PH_DMA: u32 = 3;
 
 /// A string-list property value: strings, each NUL-terminated.
 fn strs(list: &[&str]) -> Vec<u8> {
@@ -191,6 +192,25 @@ pub fn tree() -> Tree {
         &[(0x7e20_2000, 0x100)],
     );
     sd.set_prop("interrupts", &cells(&[2, 24]));
+    sd.set_prop("dmas", &cells(&[PH_DMA, 13]));
+    sd.set_prop("dma-names", &strs(&["rx-tx"]));
+
+    // The DMA controller, as the firmware's tree has it: channels 0..=14 on GPU interrupts
+    // 16..=27 (11..=14 share 27), the channels the VideoCore leaves to the ARM.
+    let dma = dev(
+        soc,
+        "dma-controller@7e007000",
+        &["brcm,bcm2835-dma"],
+        &[(0x7e00_7000, 0xf00)],
+    );
+    let mut irqs = Vec::new();
+    for ch in 0..15u32 {
+        irqs.extend_from_slice(&[1, 16 + ch.min(11)]);
+    }
+    dma.set_prop("interrupts", &cells(&irqs));
+    dma.set_u32("#dma-cells", 1);
+    dma.set_u32("brcm,dma-channel-mask", 0x7f35);
+    dma.set_u32("phandle", PH_DMA);
 
     let w = dev(
         soc,

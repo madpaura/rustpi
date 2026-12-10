@@ -23,6 +23,7 @@
 //! absent.
 
 pub mod bcm2835_clk;
+pub mod bcm2835_dma;
 pub mod bcm2835_fb;
 pub mod bcm2835_gpio;
 pub mod bcm2835_i2c;
@@ -49,6 +50,7 @@ pub mod pci;
 pub mod rtc;
 pub mod sdhci;
 pub mod sdhost;
+pub mod serial;
 pub mod usb;
 pub mod vchiq;
 pub mod vcsm;

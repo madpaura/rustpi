@@ -297,6 +297,20 @@ impl Session {
         }
     }
 
+    /// Waits for every line of `texts`, in any order (lines two processes print about the same
+    /// event race each other); the cursor ends after the last of them.
+    pub fn wait_serial_all(&mut self, texts: &[&str], timeout: Duration) -> Result<(), String> {
+        let start = self.cursor;
+        let mut end = start;
+        for t in texts {
+            self.cursor = start;
+            self.wait_serial(t, timeout)?;
+            end = end.max(self.cursor);
+        }
+        self.cursor = end;
+        Ok(())
+    }
+
     pub fn qmp(&mut self, cmd: &str, args: Option<&str>) -> Result<(), String> {
         self.qmp.execute(cmd, args).map(|_| ())
     }

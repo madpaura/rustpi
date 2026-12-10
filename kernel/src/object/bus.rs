@@ -111,21 +111,25 @@ pub const UART_PINS: [u32; 2] = [14, 15];
 pub struct UartPort {
     koid: u64,
     pub signals: SignalState,
+    /// The mini UART (port 0) or a USB serial adapter.
+    pub port: &'static dyn crate::drivers::serial::SerialPort,
+    /// GPIO 14/15 are ours (the mini UART): given back at the end.
+    pins: bool,
 }
 
 impl UartPort {
-    /// The caller has taken the port (`bcm2835_uart1::take`) and its pins; it starts it.
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self { koid: new_koid(), signals: SignalState::new(0) })
+    /// The caller has taken `port` (and, for the mini UART, its pins: `pins`); it starts it.
+    pub fn new(port: &'static dyn crate::drivers::serial::SerialPort, pins: bool) -> Arc<Self> {
+        Arc::new(Self { koid: new_koid(), signals: SignalState::new(0), port, pins })
     }
 }
 
 impl Drop for UartPort {
     fn drop(&mut self) {
-        if let Some(u) = crate::drivers::bcm2835_uart1::get() {
-            u.stop();
+        self.port.stop();
+        if self.pins {
+            gpio::give_back(&UART_PINS);
         }
-        gpio::give_back(&UART_PINS);
     }
 }
 

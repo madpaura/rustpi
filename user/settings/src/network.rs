@@ -264,6 +264,13 @@ fn bytes_text(b: u64) -> String {
 }
 
 impl NetPage {
+    /// The launcher's resource reduced to `MEDIA` (the VideoCore's JPEG decoder, for the
+    /// wallpaper page's pictures), if Settings was given that right.
+    pub fn media(&self) -> Option<vibe_rt::Handle> {
+        let rights = vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA;
+        self.resource.as_ref().and_then(|r| r.duplicate(rights).ok())
+    }
+
     pub fn new(mut ids: NetIds, cx: &Context<Msg>) -> NetPage {
         let watch = net::Watch::new().ok();
         if let Some(w) = &watch {

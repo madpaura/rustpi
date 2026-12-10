@@ -61,9 +61,76 @@ pub fn picture(png: &[u8], size: Size) -> Result<Surface<'static>, vibe_png::Err
     Ok(s)
 }
 
+/// Whether `data` is a JPEG file (its start-of-image marker and a first segment).
+pub fn is_jpeg(data: &[u8]) -> bool {
+    data.starts_with(&[0xff, 0xd8, 0xff])
+}
+
+/// A decoded JPEG (the VideoCore's I420: `stride` bytes a luma row, `rows` rows, then Cb and Cr
+/// at half size each way) of `width` × `height` scaled to cover `size`, opaque. JPEG's colours
+/// are full-range BT.601 (JFIF). `None`: the planes are shorter than the layout says.
+pub fn picture_i420(px: &[u8], width: u32, height: u32, stride: u32, rows: u32, size: Size) -> Option<Surface<'static>> {
+    let (w, h, s, r) = (width as usize, height as usize, stride as usize, rows as usize);
+    let (cs, cr) = (s / 2, r / 2);
+    if w == 0 || h == 0 || w > s || h > r || px.len() < s * r + 2 * cs * cr {
+        return None;
+    }
+    let (y_plane, u_plane, v_plane) = (&px[..s * r], &px[s * r..s * r + cs * cr], &px[s * r + cs * cr..]);
+    let mut rs = Resampler::cover(Size::new(w.min(16384) as i32, h.min(16384) as i32), size);
+    let mut row = alloc::vec![0u32; w];
+    for y in 0..h {
+        for (x, out) in row.iter_mut().enumerate() {
+            *out = ycbcr_to_argb(y_plane[y * s + x], u_plane[(y / 2) * cs + x / 2], v_plane[(y / 2) * cs + x / 2]);
+        }
+        rs.push_row(&row);
+    }
+    Some(rs.finish())
+}
+
+/// Full-range BT.601 (JFIF) to opaque ARGB, in 16.16 fixed point.
+fn ycbcr_to_argb(y: u8, cb: u8, cr: u8) -> u32 {
+    let (y, cb, cr) = (y as i32, cb as i32 - 128, cr as i32 - 128);
+    let c = |v: i32| (v >> 16).clamp(0, 255) as u32;
+    let r = c((y << 16) + 91_881 * cr + 32_768);
+    let g = c((y << 16) - 22_554 * cb - 46_802 * cr + 32_768);
+    let b = c((y << 16) + 116_130 * cb + 32_768);
+    0xff00_0000 | r << 16 | g << 8 | b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_colours_convert_as_jfif_says() {
+        // Grey stays grey; the primaries come back within a step of JFIF's values.
+        assert_eq!(ycbcr_to_argb(128, 128, 128), 0xff80_8080);
+        assert_eq!(ycbcr_to_argb(0, 128, 128), 0xff00_0000);
+        assert_eq!(ycbcr_to_argb(255, 128, 128), 0xffff_ffff);
+        // Pure red is Y 76, Cb 85, Cr 255 in JFIF.
+        let red = ycbcr_to_argb(76, 85, 255);
+        assert!((red >> 16 & 0xff) >= 253 && (red >> 8 & 0xff) <= 2 && (red & 0xff) <= 2, "{red:08x}");
+    }
+
+    #[test]
+    fn i420_pictures_scale_and_check_their_planes() {
+        // 4 × 2 picture in a 32 × 16 layout: left half black, right half white.
+        let (s, r) = (32usize, 16usize);
+        let mut px = alloc::vec![128u8; s * r * 3 / 2];
+        for y in 0..r {
+            for x in 0..s {
+                px[y * s + x] = if x < 2 { 0 } else { 255 };
+            }
+        }
+        let pic = picture_i420(&px, 4, 2, 32, 16, Size::new(4, 2)).unwrap();
+        assert_eq!(pic.size(), Size::new(4, 2));
+        assert_eq!(pic.pixels()[0], 0xff00_0000);
+        assert_eq!(pic.pixels()[3], 0xffff_ffff);
+        // Planes shorter than the layout: refused, no panic.
+        assert!(picture_i420(&px[..100], 4, 2, 32, 16, Size::new(4, 2)).is_none());
+        assert!(picture_i420(&px, 40, 2, 32, 16, Size::new(4, 2)).is_none());
+        assert!(is_jpeg(&[0xff, 0xd8, 0xff, 0xe0]) && !is_jpeg(b"\x89PNG"));
+    }
 
     #[test]
     fn every_builtin_has_a_title() {

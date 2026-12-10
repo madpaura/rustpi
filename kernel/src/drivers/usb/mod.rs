@@ -9,6 +9,7 @@ pub mod bus;
 pub mod dwc2;
 pub mod hid;
 pub mod lan78xx;
+pub mod serial;
 pub mod smsc95xx;
 pub mod storage;
 

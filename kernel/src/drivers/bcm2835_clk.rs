@@ -50,6 +50,18 @@ pub fn core_clock_measured_hz() -> Option<u32> {
         .or_else(core_clock_hz)
 }
 
+/// The highest the core clock goes (it follows ARM turbo: 400 MHz with `disable-bt`): a
+/// divider computed from it never runs a bus above its target, whatever the governor does.
+pub fn core_clock_max_hz() -> Option<u32> {
+    if !mbox::available() {
+        return None;
+    }
+    get_clock(TAG_GET_MAX_CLOCK_RATE, CLOCK_CORE)
+        .ok()
+        .filter(|&hz| hz > 0)
+        .or_else(core_clock_hz)
+}
+
 /// The UART clock in Hz (the PL011's reference, from which it divides the baud rate), if the
 /// firmware says.
 pub fn uart_clock_hz() -> Option<u32> {

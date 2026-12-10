@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 
 use super::dwc2::{Dwc2, EpType, Pid, Target, XferError};
-use super::{hid, lan78xx, smsc95xx, storage};
+use super::{hid, lan78xx, serial, smsc95xx, storage};
 use crate::sync::{Event, Mutex};
 use crate::{info, sched, warn};
 use vibe_usb::desc::{
@@ -60,6 +60,7 @@ struct Device {
     hids: Vec<hid::Handle>,
     storage: Vec<storage::Handle>,
     eth: Option<Eth>,
+    serial: Option<serial::Handle>,
 }
 
 /// The board's (or an adapter's) Ethernet chip.
@@ -276,6 +277,7 @@ impl Manager {
             hids: Vec::new(),
             storage: Vec::new(),
             eth: None,
+            serial: None,
         };
         t = dev.control_target();
         let dd = match control(
@@ -358,6 +360,8 @@ impl Manager {
             if let Some(iface) = cfg.interfaces.iter().flatten().next() {
                 dev.eth = smsc95xx::attach(hc, &dev.control_target(), iface).map(Eth::Smsc);
             }
+        } else if let Some(kind) = vibe_usb::serial::identify(dd.vendor, dd.product, &cfg) {
+            dev.serial = serial::attach(hc, &dev.control_target(), &cfg, kind);
         } else if lan78xx::matches(dd.vendor, dd.product) {
             if let Some(iface) = cfg.interfaces.iter().flatten().next() {
                 dev.eth = lan78xx::attach(hc, &dev.control_target(), iface).map(Eth::Lan78xx);
@@ -580,6 +584,9 @@ impl Manager {
         }
         for h in d.storage {
             storage::detach(h);
+        }
+        if let Some(h) = d.serial {
+            serial::detach(h);
         }
         match d.eth {
             Some(Eth::Smsc(h)) => smsc95xx::detach(h),

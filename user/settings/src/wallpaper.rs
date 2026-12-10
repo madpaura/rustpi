@@ -1,5 +1,5 @@
 //! The Appearance page's Wallpaper card: the built-in wallpapers and the pictures in
-//! [`vibe_proto::WALLPAPER_DIR`] as thumbnails (click one to use it), "Add picture…" (a PNG copied
+//! [`vibe_proto::WALLPAPER_DIR`] as thumbnails (click one to use it), "Add picture…" (a PNG or JPEG copied
 //! into that folder), "Remove" (a picture, after asking) and the slideshow interval. Like every
 //! other control here it only shows what the compositor reports and sends `SetSetting`.
 //!
@@ -181,6 +181,8 @@ pub struct WallPage {
     job: Option<(String, JoinHandle<Option<Surface<'static>>>)>,
     /// The built-in wallpaper shown when the current one is removed.
     default: &'static str,
+    /// A resource reduced to `MEDIA`: JPEG pictures' thumbnails come from the VideoCore.
+    media: Option<vibe_rt::Handle>,
 }
 
 /// The cache file of picture `file`.
@@ -223,12 +225,17 @@ fn write_thumb(file: &str, size: u64, mtime: u64, s: &Surface<'_>) {
 }
 
 /// Worker: a picture's thumbnail, written to the cache.
-fn make_thumb(path: String, size: u64, mtime: u64) -> Option<Surface<'static>> {
+fn make_thumb(path: String, size: u64, mtime: u64, media: Option<vibe_rt::Handle>) -> Option<Surface<'static>> {
     if size > MAX_FILE {
         return None;
     }
     let data = fs::read(&path).ok()?;
-    let s = vibe_brand::wallpapers::picture(&data, THUMB).ok()?;
+    let s = if vibe_brand::wallpapers::is_jpeg(&data) {
+        let (l, px) = vibe_rt::vcodec::decode_jpeg(&media?, &data, vibe_brand::wallpapers::MAX_PICTURE_PIXELS).ok()?;
+        vibe_brand::wallpapers::picture_i420(&px, l.width, l.height, l.stride, l.rows, THUMB)?
+    } else {
+        vibe_brand::wallpapers::picture(&data, THUMB).ok()?
+    };
     if let Some(file) = vibe_proto::wallpaper_picture(&path) {
         write_thumb(file, size, mtime, &s);
     }
@@ -261,8 +268,9 @@ fn short(text: &str, max: usize) -> String {
 }
 
 impl WallPage {
-    pub fn new(ids: WallIds, pi: bool) -> WallPage {
+    pub fn new(ids: WallIds, pi: bool, media: Option<vibe_rt::Handle>) -> WallPage {
         WallPage {
+            media,
             ids,
             entries: Vec::new(),
             hidden: 0,
@@ -381,7 +389,8 @@ impl WallPage {
         let Some(e) = self.entries.iter().find(|e| e.thumb.is_none() && !e.broken) else { return };
         let (path, size, mtime) = (e.name.clone(), e.size, e.mtime);
         let p = path.clone();
-        let Ok(j) = thread::Builder::new().spawn(move || make_thumb(p, size, mtime)) else {
+        let media = self.media.as_ref().and_then(|h| h.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok());
+        let Ok(j) = thread::Builder::new().spawn(move || make_thumb(p, size, mtime, media)) else {
             return;
         };
         if cx.watch_once(&j, vibe_rt::abi::signals::TERMINATED, |_| Msg::Wall(WallMsg::ThumbDone)).is_ok() {
@@ -562,7 +571,7 @@ impl WallPage {
             }
             WallMsg::Add => dialogs.file(
                 ui,
-                FileDialog::open().title("Add a wallpaper picture").filter("PNG pictures", &["png"]),
+                FileDialog::open().title("Add a wallpaper picture").filter("Pictures (PNG, JPEG)", &["png", "jpg", "jpeg"]),
                 added,
             ),
             WallMsg::Added(None) => {}
@@ -623,7 +632,7 @@ impl WallPage {
     }
 }
 
-/// Copies the PNG at `src` into the wallpaper folder (if it is not there already): checked
+/// Copies the PNG or JPEG at `src` into the wallpaper folder (if it is not there already): checked
 /// first, written whole under a temporary name, then renamed. Returns its new path.
 fn add_picture(src: &str) -> Result<String, String> {
     if vibe_proto::wallpaper_picture(src).is_some() {
@@ -634,24 +643,34 @@ fn add_picture(src: &str) -> Result<String, String> {
         return Err(format!("It is {} MiB; pictures up to {} MiB can be used.", len >> 20, MAX_FILE >> 20));
     }
     let data = fs::read(src).map_err(|e| format!("It cannot be read ({}).", vibe_app::dialogs::describe(e)))?;
-    let info = vibe_png::read_info(&data).map_err(|e| format!("It is not a picture this system can show: {e}."))?;
-    if info.width as u64 * info.height as u64 > vibe_brand::wallpapers::MAX_PICTURE_PIXELS {
-        return Err(format!("It is {} \u{d7} {} pixels, larger than wallpapers can be.", info.width, info.height));
+    // JPEG pictures are decoded by the Raspberry Pi's VideoCore (checked here by their header:
+    // the size); PNG ones by us.
+    let (w, h, ext) = if vibe_brand::wallpapers::is_jpeg(&data) {
+        let (w, h) = vibe_rt::vcodec::jpeg_size(&data).ok_or_else(|| String::from("It is not a picture this system can show: a damaged JPEG."))?;
+        (w, h, "jpg")
+    } else {
+        let info = vibe_png::read_info(&data).map_err(|e| format!("It is not a picture this system can show: {e}."))?;
+        (info.width, info.height, "png")
+    };
+    if w as u64 * h as u64 > vibe_brand::wallpapers::MAX_PICTURE_PIXELS {
+        return Err(format!("It is {} \u{d7} {} pixels, larger than wallpapers can be.", w, h));
     }
     // Its file name, made into a valid wallpaper name.
-    let base = src.rsplit('/').next().unwrap_or("picture.png");
-    let stem = base.get(..base.len().saturating_sub(4)).filter(|_| base.to_ascii_lowercase().ends_with(".png")).unwrap_or(base);
+    let base = src.rsplit('/').next().unwrap_or("picture");
+    let lower = base.to_ascii_lowercase();
+    let cut = [".png", ".jpg", ".jpeg"].iter().find(|e| lower.ends_with(*e)).map_or(0, |e| e.len());
+    let stem = base.get(..base.len() - cut).unwrap_or(base);
     let mut stem: String = stem.trim_start_matches('.').chars().filter(|c| !c.is_control() && *c != '/').collect();
     if stem.is_empty() {
         stem = String::from("picture");
     }
-    let max_stem = vibe_proto::MAX_WALLPAPER_NAME - WALLPAPER_DIR.len() - 1 - 4 - 4;
+    let max_stem = vibe_proto::MAX_WALLPAPER_NAME - WALLPAPER_DIR.len() - 1 - 4 - 5;
     while stem.len() > max_stem {
         stem.pop();
     }
     let _ = fs::create_dir(WALLPAPER_DIR);
     for n in 1..100 {
-        let dest = if n == 1 { format!("{WALLPAPER_DIR}/{stem}.png") } else { format!("{WALLPAPER_DIR}/{stem} {n}.png") };
+        let dest = if n == 1 { format!("{WALLPAPER_DIR}/{stem}.{ext}") } else { format!("{WALLPAPER_DIR}/{stem} {n}.{ext}") };
         if !vibe_proto::wallpaper_ok(&dest) {
             return Err(String::from("Its name cannot be used."));
         }
@@ -660,7 +679,7 @@ fn add_picture(src: &str) -> Result<String, String> {
             Ok(_) => continue,
             Err(_) => {}
         }
-        let tmp = format!("{WALLPAPER_DIR}/.adding.png");
+        let tmp = format!("{WALLPAPER_DIR}/.adding.{ext}");
         fs::write(&tmp, &data).map_err(|e| format!("It cannot be copied ({}).", vibe_app::dialogs::describe(e)))?;
         if let Err(e) = fs::rename(&tmp, &dest) {
             let _ = fs::remove_file(&tmp);

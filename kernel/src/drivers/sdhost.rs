@@ -5,13 +5,17 @@
 //! (CMD8), power-up with ACMD41 until the card is ready (and says whether it is SDHC/SDXC: block
 //! addressing), card ID (CMD2), relative address (CMD3), capacity from the CSD (CMD9), select
 //! (CMD7), 4-bit bus (ACMD6), then 512-byte block reads (CMD17/18) and writes (CMD24/25), multi-
-//! block transfers ended with CMD12. Data moves through the controller's 16-word FIFO by the CPU
-//! (programmed I/O).
+//! block transfers ended with CMD12. Data moves between the controller's 16-word FIFO and RAM by
+//! the DMA controller ([`super::bcm2835_dma`], paced by the controller's DREQ 13) through a
+//! 64 KiB bounce buffer, the transfer's end taken as the channel's interrupt: the CPU sleeps
+//! while blocks move. Without a free DMA channel the CPU moves them (programmed I/O). A
+//! multi-block read leaves its last three words to the CPU, as Linux's driver does: the
+//! controller does not raise DREQ for the FIFO's tail.
 //!
-//! Waiting: the controller's handshakes (command accepted, FIFO data, write busy) are polled —
-//! a spin of at most 200 us, then 1 ms sleeps — rather than taken as interrupts: a command takes
-//! microseconds at 25 MHz and a FIFO refill a few, so the spin almost always wins, and a slow
-//! card costs sleeps, never a spinning CPU.
+//! Waiting: the controller's handshakes (command accepted, write busy) are polled — a spin of
+//! at most 200 us, then 1 ms sleeps — rather than taken as interrupts: a command takes
+//! microseconds at 25 MHz, so the spin almost always wins, and a slow card costs sleeps, never
+//! a spinning CPU.
 //!
 //! Safety of the card's contents: the whole card is registered **read-only** (`mmc0`), so
 //! nothing generic (the data-disk probe, which formats blank devices) can write it. Only MBR
@@ -121,7 +125,22 @@ struct Host {
     regs: MmioRegion,
     core_hz: u32,
     hcfg: u32,
+    dma: Option<Dma>,
 }
+
+/// The data path through the DMA controller.
+struct Dma {
+    ch: &'static super::bcm2835_dma::Channel,
+    /// Contiguous, `MAX_BLOCKS` blocks.
+    bounce: crate::drivers::virtio::dma::DmaBuf,
+    /// `SDDATA`'s bus address, and the controller's DREQ line.
+    data_bus: u32,
+    dreq: u32,
+}
+
+/// Words of a multi-block read the CPU takes after the DMA (the FIFO's read threshold less
+/// one, as Linux's `bcm2835` driver).
+const DRAIN_WORDS: usize = 3;
 
 /// Waits for `cond`: spins up to 200 us, then sleeps 1 ms between looks, up to `timeout`.
 fn wait(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -227,6 +246,65 @@ impl Host {
         self.cmd(idx, arg, rsp, 0)
     }
 
+    /// Moves `buf.len()` bytes after a read or write command of `blocks` blocks: by DMA when
+    /// there is a channel, else by the CPU.
+    fn data(&self, buf: &mut [u8], write: bool, blocks: usize) -> Result<(), SdError> {
+        // Writes stay with the CPU until DMA writes have been checked on a card with a vibeOS
+        // data partition (`sddmawrite` turns them on for that check).
+        let Some(d) = self.dma.as_ref().filter(|_| !write || dma_writes()) else {
+            return self.pio(buf, write);
+        };
+        use super::bcm2835_dma::{Transfer, ti};
+        let len = buf.len();
+        let va = d.bounce.va(0);
+        let bus = d.ch.bus(d.bounce.pa(0).as_u64());
+        let r = if write {
+            d.bounce.write_bytes(0, buf);
+            crate::arch::cpu::dcache_clean_poc(va, len);
+            d.ch.run(
+                Transfer {
+                    ti: ti::SRC_INC | ti::DEST_DREQ | ti::WAIT_RESP | ti::permap(d.dreq),
+                    src: bus,
+                    dst: d.data_bus,
+                    len: len as u32,
+                },
+                DATA_TIMEOUT,
+            )
+        } else {
+            let drain = if blocks > 1 { (DRAIN_WORDS * 4).min(len) } else { 0 };
+            // No dirty line of ours may be written back over what the controller puts there.
+            crate::arch::cpu::dcache_clean_inval_poc(va, len);
+            let r = d.ch.run(
+                Transfer {
+                    ti: ti::SRC_DREQ | ti::DEST_INC | ti::WAIT_RESP | ti::permap(d.dreq),
+                    src: d.data_bus,
+                    dst: bus,
+                    len: (len - drain) as u32,
+                },
+                DATA_TIMEOUT,
+            );
+            if r.is_ok() {
+                // Lines the CPU may have fetched speculatively meanwhile: drop them.
+                crate::arch::cpu::dcache_clean_inval_poc(va, len);
+                d.bounce.read_bytes(0, &mut buf[..len - drain]);
+                if drain > 0 {
+                    return self.pio(&mut buf[len - drain..], false);
+                }
+            }
+            r
+        };
+        r.map_err(|e| {
+            let st = self.regs.read32(SDHSTS);
+            self.regs.write32(SDHSTS, HSTS_CLEAR);
+            if st & HSTS_ERRORS != 0 {
+                SdError::Transfer(st)
+            } else {
+                warn!("sd: DMA {:?}", e);
+                SdError::Timeout
+            }
+        })
+    }
+
     /// Moves `buf.len()` bytes through the FIFO after a read or write command.
     fn pio(&self, buf: &mut [u8], write: bool) -> Result<(), SdError> {
         let r = &self.regs;
@@ -282,6 +360,14 @@ pub struct SdCard {
 
 impl SdCard {
     fn transfer(&self, lba: u64, buf: &mut [u8], write: bool) -> Result<(), BlockError> {
+        // The core clock at its highest while blocks move: the SD clock is divided from it.
+        super::bcm2835_clk::hold_max();
+        let r = self.transfer_held(lba, buf, write);
+        super::bcm2835_clk::release_max();
+        r
+    }
+
+    fn transfer_held(&self, lba: u64, buf: &mut [u8], write: bool) -> Result<(), BlockError> {
         let host = self.host.lock();
         for (k, chunk) in buf.chunks_mut(MAX_BLOCKS * BLOCK).enumerate() {
             let at = lba + (k * MAX_BLOCKS) as u64;
@@ -303,7 +389,7 @@ impl SdCard {
             };
             let mut res = host
                 .cmd(idx, arg, Rsp::Short { crc: true }, dir)
-                .and_then(|_| host.pio(chunk, write));
+                .and_then(|_| host.data(chunk, write, n));
             // A multi-block write: the FIFO filled is not the blocks sent. The stop must wait
             // until the controller has sent the last block (its FIFO empty, the card's CRC
             // status in, the state machine waiting for a next block, or idle), as Linux's
@@ -563,6 +649,77 @@ fn grow_data_partition(card: &SdCard, mbr: &mut [u8], blocks: u64) {
 
 /// Finds the controller, brings up the card and registers it (late init, after the mailbox:
 /// the clock divider needs the core clock). Thread context.
+fn dma_writes() -> bool {
+    crate::bootargs::has("sddmawrite")
+}
+
+impl SdCard {
+    /// `sdbench`: reads the same 32 MiB of the card by DMA and by the CPU, and logs both
+    /// speeds and whether the data matched (read-only: safe on any card).
+    fn bench(&self, at: u64) {
+        let mut buf = vec![0u8; MAX_BLOCKS * BLOCK];
+        let chunks = (32usize << 20) / buf.len();
+        let mut run = |dma: bool| -> Option<(u64, u64)> {
+            let saved = if dma { None } else { self.host.lock().dma.take() };
+            let t = Instant::now();
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut ok = true;
+            for k in 0..chunks {
+                if self.transfer(at + (k * MAX_BLOCKS) as u64, &mut buf, false).is_err() {
+                    ok = false;
+                    break;
+                }
+                for &b in buf.iter() {
+                    h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            let us = t.elapsed().as_micros() as u64;
+            if let Some(d) = saved {
+                self.host.lock().dma = Some(d);
+            }
+            ok.then_some((us, h))
+        };
+        let dma = run(true);
+        let pio = run(false);
+        let rate = |r: Option<(u64, u64)>| r.map_or(0, |(us, _)| (32u64 << 20) / us.max(1));
+        info!(
+            "sd: bench 32 MiB at block {}: DMA {} MB/s, CPU {} MB/s (both with checksum), data {}",
+            at,
+            rate(dma),
+            rate(pio),
+            match (dma, pio) {
+                (Some((_, a)), Some((_, b))) if a == b => "identical",
+                (Some(_), Some(_)) => "DIFFERENT",
+                _ => "unread (an error)",
+            }
+        );
+    }
+}
+
+/// A DMA channel and bounce buffer for the controller described by `node` (its `reg` is the
+/// bus address the DMA controller uses; `dmas` names its DREQ line).
+fn dma_path(node: &crate::dtb::Node<'_>) -> Option<Dma> {
+    if crate::bootargs::has("sdpio") {
+        info!("sd: programmed I/O (sdpio)");
+        return None;
+    }
+    let (bus, _) = node.reg().next()?;
+    let dreq = node
+        .prop("dmas")
+        .and_then(|d| d.get(4..8))
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) & 0x1f)
+        .unwrap_or(13);
+    let bounce = crate::drivers::virtio::dma::DmaBuf::new(MAX_BLOCKS * BLOCK)?;
+    let ch = super::bcm2835_dma::claim("the SD card")?;
+    info!("sd: blocks by DMA (channel {}, DREQ {})", ch.number, dreq);
+    Some(Dma {
+        ch,
+        bounce,
+        data_bus: (bus + SDDATA as u64) as u32,
+        dreq,
+    })
+}
+
 pub fn init() {
     let fdt = dtb::get();
     let Some(node) = fdt.find_compatible("brcm,bcm2835-sdhost").next() else {
@@ -580,11 +737,15 @@ pub fn init() {
     if !bcm2835_gpio::set_function(48..=53, Function::Alt0) {
         warn!("sd: no GPIO controller to route the card's pins");
     }
-    let core_hz = super::bcm2835_clk::core_clock_hz().unwrap_or(250_000_000);
+    // The SD clock divides the core clock, which follows ARM turbo: divide its highest rate,
+    // so the card never sees more than asked, and hold that rate while blocks move
+    // (`SdCard::transfer`).
+    let core_hz = super::bcm2835_clk::core_clock_max_hz().unwrap_or(250_000_000);
     let mut host = Host {
         regs,
         core_hz,
         hcfg: 0,
+        dma: None,
     };
     let t = Instant::now();
     let (rca, block_addressed, blocks) = match init_card(&mut host) {
@@ -598,6 +759,8 @@ pub fn init() {
             return;
         }
     };
+    // Blocks by DMA from here on (the card's setup above moves no data).
+    host.dma = dma_path(&node);
     let card = Arc::new(SdCard {
         host: Mutex::new(host),
         rca,
@@ -619,6 +782,14 @@ pub fn init() {
         t.elapsed().as_millis()
     );
     block::register(Arc::new(Whole(card.clone())));
+    if crate::bootargs::has("sdbench") {
+        let c = card.clone();
+        let _ = sched::spawn("sd-bench", move || {
+            let at = 1 << 20; // 512 MiB in: past the boot partition's start on most cards
+            let at = if at + (64 << 11) < c.blocks { at } else { 0 };
+            c.bench(at);
+        });
+    }
     let mut mbr = vec![0u8; BLOCK];
     if card.transfer(0, &mut mbr, false).is_err() || mbr[510..512] != [0x55, 0xaa] {
         info!("sd: no MBR partition table");

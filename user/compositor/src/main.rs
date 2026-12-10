@@ -416,6 +416,10 @@ fn main() -> i32 {
         net: vibe_rt::net::Watch::new().ok(),
         net_item: None,
     };
+    // JPEG wallpapers: the VideoCore's decoder, through a resource reduced to `MEDIA`.
+    c.wall.media = c.root.as_ref().and_then(|r| {
+        r.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok()
+    });
     c.net_changed();
     c.setup_cursor();
     c.run()

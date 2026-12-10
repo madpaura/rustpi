@@ -252,3 +252,24 @@ fn on_irq(_intid: u32, ctx: usize) {
     u.pump(&mut s);
     u.refresh(&s);
 }
+
+impl crate::drivers::serial::SerialPort for MiniUart {
+    fn start(&self, baud: u32, watcher: &SignalState) -> u32 {
+        MiniUart::start(self, baud, watcher)
+    }
+    fn set_baud(&self, baud: u32) -> u32 {
+        MiniUart::set_baud(self, baud)
+    }
+    fn read(&self, out: &mut [u8]) -> usize {
+        MiniUart::read(self, out)
+    }
+    fn write(&self, data: &[u8]) -> usize {
+        MiniUart::write(self, data)
+    }
+    fn pending(&self) -> usize {
+        MiniUart::pending(self)
+    }
+    fn stop(&self) {
+        MiniUart::stop(self)
+    }
+}

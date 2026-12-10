@@ -614,8 +614,10 @@ pub mod sys {
     /// 15 (RXD, pin 10), 115200 8N1. Free while Bluetooth has the full UART (the default); with
     /// Bluetooth off those pins are the serial console (`ACCESS`). While a port is open the CPU
     /// clock stays at its maximum (the mini UART's baud rate is divided from the core clock,
-    /// which follows it). `READABLE` while received bytes wait, `WRITABLE` while the send queue
-    /// has room. Errors as `I2C_OPEN`.
+    /// which follows it). Ports 1 and up: USB serial adapters (FTDI, CP210x, CH340/CH341,
+    /// CDC-ACM), in the order they were plugged in (`NOT_FOUND`: none with that number; calls on
+    /// an unplugged one fail with `PEER_CLOSED`, which is also signalled). `READABLE` while
+    /// received bytes wait, `WRITABLE` while the send queue has room. Errors as `I2C_OPEN`.
     pub const UART_OPEN: u64 = 181;
     /// `uart_config(h, baud) -> actual baud`. Needs `WRITE`. `uart::MIN_BAUD..=MAX_BAUD`.
     pub const UART_CONFIG: u64 = 182;
