@@ -1014,6 +1014,103 @@ in stages 1..6 but stage 7 shows the picture, VD1 works and OSD1's per-pixel alp
 if stage 7 is black too, VD1 does not reach the screen (next suspects: VD2_IF0_GEN_REG, which
 Linux writes with VD1's value, and VPP_MISC).
 
+## The decoder on the board (`kernel/src/drivers/meson_vdec/`, `libs/vdec`, same day)
+
+Measured on the BPI-M2 Pro with `vdec=test` (the board check: `kernel/src/drivers/meson_vdec/bench.rs`)
+and U-Boot 2024.07's own device tree. Where this disagrees with B.1..B.9, this is right for the board.
+
+**U-Boot's tree** (`fdt print /soc/video-decoder@ff620000`): the node is there and enabled (no
+`status`): `compatible = "amlogic,sm1-vdec"`, `reg` 0xFF62_0000/0x1_0000 "dos" and 0xFFD0_E180/0xE4
+"esparser", interrupts SPI 44 "vdec" and SPI 32 "esparser", both flags 1 (edge rising: GIC INTIDs 76
+and 64), `amlogic,ao-sysctrl` and `amlogic,canvas` phandles, five clocks ("dos_parser", "dos",
+"vdec_1", "vdec_hevc", "vdec_hevcf"), `resets` = reset id 40 "esparser". No `power-domains`. So
+nothing had to be assumed: the driver takes every address from the node.
+
+**Hand-over** (at the U-Boot prompt): AO_RTI_GEN_PWR_SLEEP0 / ISO0 = 0xFFFF_FEFF (VDEC_1 and HEVC
+asleep and isolated); HHI_GCLK_MPEG0..2 = 0xFFFF_FFFF (the parser and DOS gates already on);
+HHI_VDEC_CLK_CNTL = HHI_VDEC2_CLK_CNTL = 0; the reset level registers 0xFFFF_FFFF (all released);
+PARSER_CONTROL = PARSER_INT_STATUS = 0 (the parser registers read fine with VDEC_1 off).
+
+**What works** (every picture compared, luma and chroma, with what it must be):
+
+| Stream | Pictures | Result | Time per picture |
+|---|---|---|---|
+| x264 Constrained Baseline, 320x180 (cropped from 192 lines), 30 pictures | 30 x 2 sessions | bit-exact against ffmpeg | 1.65 ms |
+| x264 High (CABAC, 3 B pictures), 320x180, 30 pictures | 30 x 2 | bit-exact, timestamps of every packet back once (out of order) | 1.57 ms |
+| generated, 328x184 (cropped by 8 right and bottom), 30 pictures, IDR every 10 | 30 x 3 | bit-exact | 1.56 ms |
+| generated, 640x480, 24 pictures | 24 x 2 | bit-exact | 1.50 ms |
+| generated, 1280x720, 16 pictures | 16 x 2 | bit-exact | 1.49 ms |
+| generated 328x184 cut in the middle of the second IDR picture | 10 right, then the cut picture (firmware error count 1, not flagged) | clean end, no hang; the next session decodes normally | |
+
+Time per picture: from the first packet to the last picture, less the CPU's comparison (debug
+kernel). It is bounded by the one-packet-at-a-time protocol (a parser interrupt per packet, a
+mailbox round trip per picture), not by decoding: 720p of raw samples (1.4 MB per IDR picture)
+goes at the same pace as 320x180. Twelve sessions, opened and closed one after the other in one
+boot, took 4.8 s with the comparisons; each session powers the decoder up and down.
+
+**Corrections and additions to Part B**:
+
+1. **A second DOS reset is needed** (B.3 steps 5..8). With Linux's order (reset, then memories
+   on, then isolation off), every picture that uses the decoder's inverse transform, prediction or
+   filter comes out wrong: an x264 stream decodes to plausible but wrong pictures, different on every
+   run (as if the decoder's on-chip tables held their power-on contents), while I_PCM and skipped
+   macroblocks decode right. Writing DOS_SW_RESET0 = 0xFFFF_FFFC, then 0, once more after
+   isolation is off makes every stream bit-exact (30 of 30 pictures, against 0 of 30 without, in the
+   same boot). `vibe_vdec::session::Config::reset_after_power`, on by default.
+2. **`disable_deblocking_filter_idc` = 1 is not decoded right**: with the deblocking filter off in a
+   slice, the bottom four lines of every macroblock row but the last come out undefined (values
+   that differ from run to run, the rest of the picture right). With the filter on, even where it
+   filters nothing, the same pictures are exact. Not solved (whether firmware or a setting Linux
+   does not make either is unknown); the generator writes the filter on by default
+   (`synth::Spec::without_deblocking` keeps the failing form). Real streams that switch the filter
+   off would show it.
+3. **Pictures 256 pixels wide or less do not decode** (176x144, 192x144, 256x144, 100x72, 64x64;
+   x264 and generated alike), whatever the height; 320 and wider do (320x176, 320x180, 328x184,
+   640x144, 640x480, 1280x720). SRC_CHANGE comes with the right size, is answered, command 9
+   comes, then nothing: the VLD stops after 2..7 KiB (VIFIFO_CURR_PTR), MPSR 0x5, CPSR 0x20005,
+   no FRAMES_READY, sometimes FATAL_ERROR after about ten packets. Tried without effect: the
+   motion-vector buffer at 1 MiB, a 512-byte line pitch, the deblocking filter on, lower levels,
+   the second reset. Open. The board check runs one such stream after its verdict, uncounted
+   (`limit-qcif`), so a fix shows.
+4. **SRC_CHANGE's AV_SCRATCH_1**: bit 31 is set every time (0x81.., 0x83..: meaning unknown); bits
+   30:24 are the stream's `max_num_ref_frames` itself (1 for one reference, 3 for x264's three),
+   not that minus one. The driver adds one as Linux does, so it gives one reference's worth of
+   motion vectors and one picture more than needed. AV_SCRATCH_6: crop bottom in pixels (12 for 180
+   lines of 192), as stated.
+5. **Command 9** comes once, right after SRC_CHANGE is answered, with AV_SCRATCH_1 = the stream
+   offset of the first slice; answered with AV_SCRATCH_0 = 0 as Linux does.
+6. **FRAMES_READY** reports one or two pictures at a time; status bits 15:8 read 0x71 or 0x75 (bit
+   9, the error flag, clear on good pictures; the other bits undocumented). With B pictures the
+   reported offsets come out of order: the offset-to-timestamp match must not forget earlier
+   packets once a later one matched (Linux keeps 32; the driver keeps the last 64).
+7. **The firmware holds pictures back** (a decoded picture buffer of several pictures, even with
+   the VUI's `max_dec_frame_buffering` = 1): the last ones come out only at the end of the stream.
+   The end-of-stream sequence (B.3, "Drain": a 16x16 sequence made by `vibe_vdec::synth`, after
+   end-of-sequence and end-of-stream NAL units) must have its own SRC_CHANGE **answered**: the driver
+   answers it with the buffers already there, the held pictures come out, and the 16x16 picture,
+   recognised by the drain packet's timestamp, ends the drain. A slow client must not be judged
+   quiet before the events that came meanwhile are handled.
+8. **The parser**: its interrupt comes when the 00 00 01 FF tail is found (the packet's own start
+   codes do not raise it); it writes the payload and its zero padding into the ring, not the tail.
+   An interrupt event left from a previous session must be dropped when a session starts: taken
+   for the first packet's, it let the next fetch start while the parser was still busy, and the
+   stream broke (stalls, FATAL_ERROR) in the next session.
+9. **Recycling**: AV_SCRATCH_7 is sometimes still non-zero when the next picture is returned (1..5
+   times per 30-picture run); returned at the next interrupt or release instead, it works (no
+   polling).
+10. **The workspace offset** (B.9) is right: the firmware writes into the workspace given as
+    AV_SCRATCH_1 + 16 MiB (6..133 KB of it non-zero after a session), not 16 MiB below it.
+11. **Clock** 0x300 (FCLK_DIV3 undivided) as computed; halving it changed nothing in item 2.
+12. A line on the 115 200 baud console takes about 11 ms: logging per protocol event changes the
+    decoder's timing completely (`vdec=trace` records events in memory and prints them only for a
+    failed run).
+
+**Memory**: the media pool is 64 MiB taken at boot from the buddy allocator in one block (on the
+2 GB board at 0x7800_0000); `vdec=off` takes nothing, `vdec=mem:N` sets it. A session takes the
+16 MiB ring, the 1.93 MiB workspace, 8 KiB SEI and 20 KiB of extended firmware, a packet buffer
+(the largest packet, in 64 KiB steps), the motion vectors and the stream's reference count + 6 pictures (each luma +
+chroma in one block); 720p with one reference: about 30 MiB in all.
+
 # Scope summary
 
 | Goal | Known precisely | Guesswork | Main risk without an emulator |
@@ -1138,7 +1235,8 @@ Mesa:
   reported in display order.
 - Whether reading DOS or Mali registers with their power or clock off hangs the bus (assumed: do
   not); whether PARSER registers are readable with VDEC_1 powered off.
-- Whether a hand-written I_PCM stream works as the end-of-stream packet.
+- Whether a hand-written I_PCM stream works as the end-of-stream packet (it does: see "The decoder
+  on the board", item 7).
 - SHA-256 of the firmware files (not downloaded); behaviour differences of the board's U-Boot
   2024.07 against master.
 - Mali: GPU_ID on this board, Panfrost's "0x7003" product mapping, power behaviour without a DT

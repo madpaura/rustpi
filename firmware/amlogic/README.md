@@ -18,8 +18,11 @@ warranty. It grants no right to modify them, so the file here is byte for byte t
 (`sha256sum -c SHA256SUMS` checks a checkout). RustPi loads it at run time from the system image
 into the decoder; nothing links against it.
 
-Where it goes: into the system image at `/lib/firmware/meson/vdec/` for builds for these boards,
-once the decoder driver that loads it exists. Nothing uses it before that.
+Where it goes: into the system image at `/lib/firmware/meson/vdec/g12a_h264.bin` for builds for these
+boards (`cargo xtask bpi-m5-sd`, `bpi-m5-image`; not the QEMU or Raspberry Pi images). The kernel's
+decoder driver (`kernel/src/drivers/meson_vdec`) reads it through the VFS when the first decoding
+session opens, checks its size and SHA-256 (a different file is logged and tried), copies the first
+16 KiB into the decoder's instruction memory by DMA and keeps the other 20 KiB in RAM for the session.
 
 **Updating**: change the pinned version in `fetch.sh` and run it (it downloads the file and its
 licence, warns when the size differs from the tested file and rewrites `SHA256SUMS`), then play a

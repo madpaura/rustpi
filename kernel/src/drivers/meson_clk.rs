@@ -68,6 +68,11 @@ pub const ETH: Gate = Gate::new(HHI_GCLK_MPEG1, 3);
 /// The MDIO multiplexer's `pclk` (Linux `CLKID_ETH_PHY`, `eth_phy`).
 pub const ETH_PHY: Gate = Gate::new(HHI_GCLK_MPEG0, 4);
 
+/// The video decoder's ES parser and DOS block bus clocks (Linux `CLKID_PARSER`, `CLKID_DOS`:
+/// the `vdec` node's "dos_parser" and "dos" clocks).
+pub const PARSER: Gate = Gate::new(HHI_GCLK_MPEG1, 25);
+pub const DOS: Gate = Gate::new(HHI_GCLK_MPEG0, 1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClkError {
     /// No enabled, mappable `amlogic,meson-gx-hhi-sysctrl` node (not an Amlogic board).
@@ -138,6 +143,29 @@ pub fn enable(g: Gate) -> Result<bool, ClkError> {
         return Err(ClkError::Stuck);
     }
     Ok(was_on)
+}
+
+/// Read-modify-write of a whole HHI register under the lock (a clock control word one driver
+/// owns, such as the video decoder's HHI_VDEC_CLK_CNTL bits 11:0); returns the value written.
+/// Like the gates: no parents, rates or reference counts.
+pub fn update(offset: usize, clear: u32, set: u32) -> Result<u32, ClkError> {
+    let r = hhi()?;
+    if offset + 4 > r.len() || !offset.is_multiple_of(4) {
+        return Err(ClkError::OutOfRange);
+    }
+    let _l = LOCK.lock();
+    let v = (r.read32(offset) & !clear) | set;
+    r.write32(offset, v);
+    Ok(v)
+}
+
+/// Reads an HHI register.
+pub fn read(offset: usize) -> Result<u32, ClkError> {
+    let r = hhi()?;
+    if offset + 4 > r.len() || !offset.is_multiple_of(4) {
+        return Err(ClkError::OutOfRange);
+    }
+    Ok(r.read32(offset))
 }
 
 /// Clears gate `g` and checks that it reads back clear.

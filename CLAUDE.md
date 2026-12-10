@@ -63,7 +63,14 @@ libs/vpu/      vibe-vpu      Amlogic G12A/SM1 video output unit (pure library): 
                              state machine, the `vpu=video` test pictures and stages); host-tested against the
                              BPI-M2 Pro's measured registers.
                              The kernel's `drivers/meson_vpu.rs` is the Banana Pi's display with it
-libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
+libs/vdec/     vibe-vdec     Amlogic G12A/SM1 hardware video decoder, H.264 on VDEC_1 (pure library): register map,
+                             the firmware file's shape, canvas words and buffer sizes, the session as a non-blocking
+                             state machine over an `Io` trait (power-up, firmware DMA, parser packets, the firmware's
+                             commands, picture bookkeeping and recycling, drain, stop) and the blocking API a kernel
+                             object wraps (`driver`); H.264 streams generated from scratch with known pictures
+                             (`synth`: I_PCM and skipped macroblocks) and the decode check the board runs (`check`);
+                             feature `sim`: a simulated decoder with an independent reader of the generated syntax.
+                             The kernel's `drivers/meson_vdec/` is the Banana Pi's decoder with itlibs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
                              `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
@@ -139,11 +146,12 @@ xtask/                       host build tool: build, image packing, run/test/e2e
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
                              image's /lib/firmware/brcm
-firmware/amlogic/            the Amlogic video decoder's H.264 microcode (see rule 1), for the S905X3 boards;
-                             nothing loads it yet (the decoder driver is not written)
+firmware/amlogic/            the Amlogic video decoder's H.264 microcode (see rule 1), for the S905X3 boards:
+                             xtask puts it into their system images at /lib/firmware/meson/vdec/, where the
+                             kernel's decoder driver loads it when a session opens
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `vpu`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `vpu`, `vdec`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -240,7 +248,20 @@ only on context switch between user threads.
   `display=virtio|meson|simplefb|ramfb|none` forces one (`meson` still falls back to `simplefb`). The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
   firmware one has a fixed mode.
-- Two boot paths, one kernel entry (arm64 `Image` protocol: MMU off, `x0` = DTB, EL1 or EL2): QEMU
+- The Amlogic boards' H.264 decoder (`kernel/src/drivers/meson_vdec/` on `vibe-vdec`; `amlogic,sm1-vdec`, VDEC_1
+  with Amlogic's firmware from `/lib/firmware/meson/vdec/g12a_h264.bin`): the late-init stage `meson-vdec` (after
+  `proc`) reserves the media pool (`mm/media.rs`: 64 MiB of contiguous RAM below 4 GiB taken from applications at
+  boot; `vdec=off` takes nothing, `vdec=mem:N` sizes it) and registers the mailbox and parser interrupts; the
+  decoder stays powered down until a session opens (`meson_vdec::open` -> `Session`: `feed` whole NAL units with a
+  timestamp and back-pressure, `next_picture` (NV12 in the pool, luma then chroma), `release`, `drain`, `close`
+  powers it down; one session at a time; a kernel object will wrap it). Canvas entries go through
+  `drivers/meson_canvas.rs`, the one owner of the table (indices 0x80..=0xFF are the decoder's). Interrupt driven;
+  the firmware DMA's busy bit and a full ring's level are the only values looked at again after a sleep. Bit-exact
+  on the board from 320 pixels wide up (x264 Baseline and High, 1280x720); pictures 256 pixels wide or less do
+  not decode, and slices with the deblocking filter off leave lines undefined (docs/bpi-m5-display-video.md,
+  "The decoder on the board"). `vdec=test` runs the board check (generated streams with known pictures, x264
+  clips with ffmpeg's hashes from `/lib/vdec-test/`), `vdec=trace` records protocol events. Nothing on QEMU or
+  the Pi (no node: silent).- Two boot paths, one kernel entry (arm64 `Image` protocol: MMU off, `x0` = DTB, EL1 or EL2): QEMU
   `-kernel`/`-initrd` (default), or UEFI (`--uefi`): EDK2 runs `EFI/BOOT/BOOTAA64.EFI` from the GPT disk
   image, which loads `vibeos/kernel` + `vibeos/system.img` from the ESP and passes everything (bootargs from
   `vibeos/cmdline.txt`, initrd, GOP framebuffer, UEFI reservations) in the device tree. EDK2 must expose
@@ -709,13 +730,15 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
-                             # vibe-tls, vibe-flate, vibe-png, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
+                             # vibe-tls, vibe-flate, vibe-png, vibe-archive, vibe-text, vibe-vdec; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed
 cargo test -p vibe-png --release -- --ignored        # + PIL's files in every mode and /usr/share/backgrounds/*.png
                              # against PIL pixel for pixel (python3 with PIL)
 cargo test -p vibe-archive --release -- --ignored    # + 1M mutations, host bsdtar/GNU tar both ways, zip, python3 zip64
+cargo test -p vibe-vdec --release -- --ignored       # + the generated streams and the committed x264 clips through the
+                             # host's ffmpeg, picture for picture (make_clips with VDEC_CLIPS_OUT=DIR writes the clips)
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
 cargo test -p vibe-tls --release -- --ignored --test-threads 1   # + openssl s_server on 127.0.0.1 (each suite and

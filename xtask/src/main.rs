@@ -930,6 +930,7 @@ fn bpi_m5_sd(args: &[String]) -> Result<ExitCode, String> {
         cmd = format!("hosttz={m} {cmd}");
     }
     bpim5::check_cmdline(&cmd)?;
+    userland::AMLOGIC_FIRMWARE.store(true, std::sync::atomic::Ordering::Relaxed);
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
     let out = Path::new(out);
@@ -1015,6 +1016,7 @@ fn bpi_m5_image(args: &[String]) -> Result<ExitCode, String> {
         },
         bl.describe()
     );
+    userland::AMLOGIC_FIRMWARE.store(true, std::sync::atomic::Ordering::Relaxed);
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));

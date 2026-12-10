@@ -12,7 +12,7 @@ bench = false
 [features]
 # In-kernel self-tests (`test` boot argument), virtio loopback tests, the kernel `gfxdemo`
 # boot mode. Enabled by `cargo xtask test` / `e2e` / `fstest`, not by `run` / `build`.
-selftest = []
+selftest = ["vibe-vdec/sim"]
 
 [dependencies]
 vibe-abi = { workspace = true }
@@ -22,6 +22,7 @@ vibe-usb = { workspace = true }
 vibe-mmc = { workspace = true }
 vibe-gmac = { workspace = true }
 vibe-vpu = { workspace = true }
+vibe-vdec = { workspace = true }
 vibe-bt = { workspace = true }
 vibe-net = { workspace = true }
 vibe-crypto = { workspace = true }

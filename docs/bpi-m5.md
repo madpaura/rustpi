@@ -26,7 +26,11 @@ clock from NTP, HTTP and HTTPS downloads. The link is reported one to two second
 a cable that carries gigabit; on one that does not (two pairs), the PHY tries gigabit first and
 falls back to 100 Mbit/s by itself, about 15 s after boot. Gigabit itself has not been seen on
 the board yet. `dwmac=off` leaves the port alone.
-**Not yet:** WiFi, sound, video decoding, the real-time clock (the time comes from the network).
+**Video decoding** (seen on the board, kernel only: no application uses it yet): the SoC's H.264
+decoder decodes bit-exactly from 320 pixels wide up (smaller pictures do not decode yet). It keeps
+64 MiB of memory aside from boot on (`vdec=off` frees it, `vdec=mem:N` sizes it in MiB);
+`vdec=test` runs a few seconds of decoding checks at start-up and logs `vdec: test PASS`.
+**Not yet:** WiFi, sound, playing videos, the real-time clock (the time comes from the network).
 Each of these needs a driver of its own.
 
 Where this page says "expected", look and tell us what you see. The hardware and boot facts

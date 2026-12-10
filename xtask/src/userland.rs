@@ -207,6 +207,9 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
     if WIFI_FIRMWARE.load(std::sync::atomic::Ordering::Relaxed) {
         wifi_firmware(&mut files);
     }
+    if AMLOGIC_FIRMWARE.load(std::sync::atomic::Ordering::Relaxed) {
+        amlogic_firmware(&mut files)?;
+    }
     let list = image_path(root, release).with_file_name(if crate::selftest() {
         "roots-selftest.txt"
     } else {
@@ -313,6 +316,48 @@ fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
     if !got.is_empty() {
         eprintln!("xtask: WiFi firmware: {}", got.join(", "));
     }
+}
+
+/// Amlogic builds (`bpi-m5-sd`, `bpi-m5-image`): install the video decoder's firmware (see
+/// [`amlogic_firmware`]).
+pub static AMLOGIC_FIRMWARE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The H.264 decoder's firmware of the S905X3 boards, from the repository's `firmware/amlogic`
+/// (committed, pinned: see its README.md) into `/lib/firmware/meson/vdec/` in the image, byte for
+/// byte (its licence allows redistribution unmodified). The kernel loads it when a decoding session
+/// opens (`kernel/src/drivers/meson_vdec`). Missing: an error, the build does not go on without it.
+/// Also the two encoder clips the board check decodes, at `/lib/vdec-test/` (66 KiB).
+fn amlogic_firmware(files: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    const FILE: &str = "meson/vdec/g12a_h264.bin";
+    let p = crate::root().join("firmware").join("amlogic").join(FILE);
+    let d = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if d.len() != 36_864 {
+        return Err(format!(
+            "{}: {} bytes, 36864 expected",
+            p.display(),
+            d.len()
+        ));
+    }
+    eprintln!(
+        "xtask: video decoder firmware: {FILE} {} KiB",
+        d.len() / 1024
+    );
+    files.push((format!("lib/firmware/{FILE}"), d));
+    // The encoder clips of the board check (`vdec=test`; libs/vdec/tests/data/README.md).
+    let data = crate::root()
+        .join("libs")
+        .join("vdec")
+        .join("tests")
+        .join("data");
+    for name in ["x264-baseline", "x264-high"] {
+        for ext in ["h264", "fnv"] {
+            let p = data.join(format!("{name}.{ext}"));
+            let d = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            files.push((format!("lib/vdec-test/{name}.{ext}"), d));
+        }
+    }
+    Ok(())
 }
 
 /// The test suite program, installed only in the test configuration.

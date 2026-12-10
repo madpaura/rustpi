@@ -26,6 +26,15 @@ const HHI_MEM_PD_REG0: u64 = 0x100;
 /// Linux waits this long after clearing the sleep bit and after the memory bits.
 const STEP_US: u32 = 20;
 
+/// Serialises read-modify-writes of the AO power registers (SLEEP0, ISO0), which every domain
+/// shares: this driver's, and the video decoder's own VDEC_1 bit (`meson_vdec`).
+pub static AO_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
+fn ao_update(io: &mut dyn Io, pa: u64, clear: u32, set: u32) {
+    let _g = AO_LOCK.lock();
+    update(io, pa, clear, set);
+}
+
 /// What is known of one domain.
 struct Facts {
     /// The device tree's domain id (Linux `dt-bindings/power/meson-sm1-power.h`).
@@ -175,11 +184,11 @@ impl Domain {
             }
             return Ok((before, after));
         }
-        update(io, self.sleep, self.mask, 0);
+        ao_update(io, self.sleep, self.mask, 0);
         io.delay_us(STEP_US);
         update(io, self.mem, self.mem_mask, 0);
         io.delay_us(STEP_US);
-        update(io, self.iso, self.mask, 0);
+        ao_update(io, self.iso, self.mask, 0);
         let after = self.state(io);
         if after.sleep & self.mask != 0
             || after.iso & self.mask != 0

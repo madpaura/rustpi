@@ -119,8 +119,6 @@ const VPU_INTR: Gate = Gate::new(meson_clk::HHI_GCLK_MPEG2, regs::GCLK_VPU_INTR)
 const FLIP_WAIT: Duration = Duration::from_nanos(flip::LOST_NS);
 
 static VPU: Once<&'static Vpu> = Once::new();
-/// The canvas table's three registers are one transaction: every writer takes this.
-static CANVAS_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// What the device tree says.
 #[derive(Debug)]
@@ -254,12 +252,17 @@ pub fn start(
     s
 }
 
+/// One canvas entry: three writes and a read-back, one transaction under the table's lock
+/// (`meson_canvas`, shared with the video decoder, which programs its entries from a thread
+/// while this runs in the vertical-sync interrupt). The registers are reached through this
+/// driver's own `Io` so the self-tests run against simulated ones.
 fn canvas_write(io: &mut dyn Io, b: &Bases, index: u8, (datal, datah): (u32, u32)) {
-    let _g = CANVAS_LOCK.lock();
-    for (r, v) in canvas::writes(index, datal, datah) {
-        io.write(b.pa(r), v);
-    }
-    let _ = io.read(b.pa(regs::DMC_CAV_LUT_DATAH));
+    super::meson_canvas::locked(|| {
+        for (r, v) in canvas::writes(index, datal, datah) {
+            io.write(b.pa(r), v);
+        }
+        let _ = io.read(b.pa(regs::DMC_CAV_LUT_DATAH));
+    })
 }
 
 /// The bench self-test in progress ([`Vpu::bench_test`]).

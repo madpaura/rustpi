@@ -109,6 +109,12 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "proc",
         run: crate::proc::init,
     },
+    // The M5's H.264 decoder: the media pool and the interrupts (the decoder stays powered
+    // down); after `proc`, which mounts the system image its firmware comes from. Silent elsewhere.
+    InitStage {
+        name: "meson-vdec",
+        run: crate::drivers::meson_vdec::init,
+    },
 ];
 
 /// Body of the `init` kernel thread.

@@ -4,6 +4,7 @@
 //! * frames: [`frame::alloc_pages`], [`frame::free_pages`], [`frame::alloc_order`],
 //!   [`frame::PhysPages`] (RAII, DMA-friendly)
 //! * MMIO: [`ioremap`] -> [`mmio::MmioRegion`]
+//! * large contiguous device buffers (the video decoder's): [`media`]
 //! * kernel mappings: [`kernel_space`] (+ [`vm::vmap_reserve`] for VA)
 //! * user address spaces: [`AddressSpace`] (TTBR0 + ASID)
 //! * page tables: [`PageTable`], [`MapFlags`]
@@ -16,6 +17,7 @@ pub mod heap;
 pub mod kpage;
 pub mod kstack;
 pub mod layout;
+pub mod media;
 pub mod mmio;
 pub mod vm;
 
