@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,11 @@ Examples:
 
 /// Kernel display drivers, as they prefix their `display WxH` / `mode set to WxH` log lines.
 const DRIVERS: [&str; 4] = ["virtio-gpu", "ramfb", "simplefb", "bcm2835-fb"];
+
+/// Pause after each typed character, in ms. A USB keyboard (`--usb`) needs more: QEMU's HID
+/// keyboard queues at most 16 key events and hands the guest one per poll (8 ms at its
+/// bInterval), so faster typing loses keys; virtio-input takes them all at once.
+pub static KEY_PACE_MS: AtomicU64 = AtomicU64::new(5);
 
 /// Serial console capture shared with the reader thread.
 #[derive(Default)]
@@ -397,7 +403,7 @@ impl Session {
             } else {
                 self.chord(&[code])?;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(KEY_PACE_MS.load(Ordering::Relaxed)));
         }
         Ok(())
     }

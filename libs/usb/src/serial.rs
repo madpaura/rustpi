@@ -223,7 +223,7 @@ mod tests {
         // A keyboard is not one; nor a comm interface without its data interface.
         assert_eq!(identify(0x046d, 0xc31c, &cfg(&[iface(0, 3, 1)])), None);
         assert_eq!(identify(1, 2, &cfg(&[iface(0, 2, 2)])), None);
-        let _ = Endpoint { address: 0x81, transfer: TransferType::Bulk, max_packet: 64, interval: 0 };
+        let _ = Endpoint { address: 0x81, transfer: TransferType::Bulk, max_packet: 64, interval: 0, extra_transactions: 0, companion: None };
     }
 
     #[test]

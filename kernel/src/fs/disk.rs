@@ -661,7 +661,13 @@ pub fn wait_data(deadline: Option<crate::time::Instant>) -> KResult<()> {
     if mounted() {
         return Ok(());
     }
-    if !matches!(bootargs::value("data"), Some(n) if n != "none") {
+    let want = match bootargs::value("data") {
+        Some(n) if n != "none" => n,
+        _ => return Err(Error::NOT_FOUND),
+    };
+    // Card devices (`mmc0p2`) are registered by late init, before any program runs: one not
+    // there now never comes (a card without a data partition).
+    if absent_for_good(want) {
         return Err(Error::NOT_FOUND);
     }
     let cap = crate::time::Instant::now() + DATA_WAIT_MAX;
@@ -671,6 +677,20 @@ pub fn wait_data(deadline: Option<crate::time::Instant>) -> KResult<()> {
     } else {
         Err(Error::TIMED_OUT)
     }
+}
+
+/// Whether a device named `name` can only come from late init (the card drivers: `mmc...`),
+/// so its absence once programs run is final (unlike a USB stick's).
+fn late_name_final(name: &str) -> bool {
+    name.starts_with("mmc")
+}
+
+/// Whether none of the `data=` list's devices is here and none can still come: every one a
+/// card device (`data=mmc0p2,sda2` waits for the stick).
+fn absent_for_good(names: &str) -> bool {
+    names
+        .split(',')
+        .all(|n| late_name_final(n) && block::find(n).is_none())
 }
 
 /// Boot: finds the data disk and mounts it at `/data` (see the module docs).
@@ -685,6 +705,13 @@ pub fn mount_data() {
         // image booted from either has it): the first one present now.
         Some(names) => match names.split(',').find_map(block::find) {
             Some(d) => vec![d],
+            None if absent_for_good(names) => {
+                info!(
+                    "fs: data={}: no such device (no vibeOS data partition on the card?), no /data",
+                    names
+                );
+                return;
+            }
             None => {
                 // It may still appear (a USB stick): `device_added` mounts it then.
                 info!("fs: data={}: not present (yet)", names);

@@ -11,8 +11,13 @@ hardware-decoded 1080p video, and gives your programs the 40-pin header: GPIO, P
 Like vibeOS, it uses no third-party code (the Pi's own closed firmware files aside). The port was
 written by **Claude Opus 5.5** in Claude Code, directed and tested on the bench Pi by Vishwa.
 
+A second board family is being added: the **Banana Pi BPI-M5 and BPI-M2 Pro** (Amlogic S905X3,
+four Cortex-A55 cores) boot from their own SD card to the same desktop, with a USB keyboard and
+mouse, wired Ethernet and persistent storage: see [On the Banana Pi](#on-the-banana-pi).
+
 - [Videos](#videos)
 - [On the Pi](#on-the-pi): boot times, performance, hardware support
+- [On the Banana Pi](#on-the-banana-pi): the BPI-M5 and BPI-M2 Pro, what works so far
 - [Getting started](#getting-started): install from the release image, or build from source
 - [Development](#development): QEMU, the JTAG loop, tests
 - [GPIO, PWM, I2C, SPI, UART, LEDs](docs/gpio.md): the header from the shell and from your own programs
@@ -97,6 +102,52 @@ Every driver below was written for this port, in Rust:
 
 ![A tour: System Monitor, htop, a download, Files and the theme switch](docs/media/rustpi-desktop-tour.gif)
 
+## On the Banana Pi
+
+![The RustPi desktop with the Banana Pi's wallpaper (a QEMU screenshot at the board's 1280×720)](docs/media/rustpi-banana-desktop.png)
+
+The Banana Pi **BPI-M5** and **BPI-M2 Pro** (Amlogic S905X3: four Cortex-A55 cores, 4 GiB and
+2 GiB) are RustPi's second board family, and a work in progress. Everything below was seen on a
+bench BPI-M2 Pro, booted with the BPI-M5's bootloader and device tree (same SoC and wiring); a
+BPI-M5 itself has not been tried yet. The boards start through mainline U-Boot and
+Amlogic's signed boot chain, which RustPi cannot ship: the card image takes them from an Armbian
+image you download ([the guide](docs/bpi-m5.md)). On these boards the cog holds a banana:
+wallpaper, logo and boot animation follow the board.
+
+### Boot
+
+Measured on the bench BPI-M2 Pro (release build, kernel entry = 0, kernel and system image
+loaded by U-Boot):
+
+| Milestone | Time |
+|---|---|
+| All four CPUs online | 0.08 s |
+| SD card ready, eMMC ready | 0.22 s, 0.37 s |
+| `/data` mounted, first program running | 0.84 s |
+| Desktop on screen | **1.6 s** |
+| USB keyboard and mouse (behind the on-board hub) | 2.7 s |
+| Ethernet link, address by DHCP | 15.8 s, 26.2 s on the bench's two-pair cable: the PHY tries gigabit for 14 s before it settles on 100 Mbit/s |
+
+### Hardware support
+
+| Area | Support |
+|---|---|
+| CPU | 4 × Cortex-A55, PSCI SMP, GICv2, the Amlogic UART as the serial console |
+| Display | the HDMI picture U-Boot set up (a fixed mode: plug the screen in before power-on), software cursor |
+| USB | a new xHCI driver on the SoC's DWC3 controller, at USB 2 speeds: the on-board hub, keyboards and mice behind it; USB sticks, external hubs and hot plugging are proven on QEMU's xHCI and not yet tried on the board |
+| Wired network | the on-board Ethernet (DesignWare GMAC, RTL8211F PHY): DHCP, DNS, NTP, HTTP and HTTPS downloads; seen at 100 Mbit/s, gigabit not yet |
+| Storage | SD card: the persistent `/data` volume on the card's second partition, sized to the card at first boot; the on-board eMMC is found and read (it is only written if it carries a vibeOS data partition) |
+| Clock and entropy | NTP (no RTC driver), the SoC's hardware random number generator |
+| Not yet | WiFi and Bluetooth (the M2 Pro's RTL8821CU), sound, hardware video decoding, the header's GPIO and buses, USB 3 speed, live resolution switching |
+
+As on the Pi, the real board found what no emulator could: an SD controller that hangs the bus
+unless its clock register is the first one written after a reset, and a PHY that quietly gives
+up gigabit on a cable that cannot carry it. This part was written the same way as the rest (Claude
+Opus 5.5 agents in Claude Code, coordinated by Claude Fable 5.2) and tested on the bench board
+over its serial console. The hardware facts, with their sources and what the board showed:
+[the port](docs/bpi-m5-port.md), [USB](docs/bpi-m5-usb.md),
+[Ethernet and SD/eMMC](docs/bpi-m5-net-mmc.md).
+
 ## Getting started
 
 ### What you need
@@ -104,6 +155,11 @@ Every driver below was written for this port, in Rust:
 - A **Raspberry Pi 3 Model B** (the **B+** boots the same card with experimental drivers for its
   WiFi, Bluetooth and Ethernet, not yet run on one: [docs/rpi3-b-plus.md](docs/rpi3-b-plus.md); other
   models are not supported yet)
+  - Or, work in progress, a **Banana Pi BPI-M5 or BPI-M2 Pro** (see
+    [On the Banana Pi](#on-the-banana-pi)). There is no release image for it:
+    `cargo xtask bpi-m5-image --bootloader Armbian_...Bananapim5...img.xz` makes the card image,
+    with the bootloader taken from an Armbian image you downloaded (or `bpi-m5-sd` for a card
+    that already boots U-Boot): [BPI-M5 guide](docs/bpi-m5.md)
 - The same image also boots from a **USB stick**, and the boot files can come over the
   **network** (on the Model B, with a small bootcode-only card): [docs/rpi3-boot.md](docs/rpi3-boot.md)
 - A microSD card of 1 GB or more (everything on it is erased)
@@ -194,6 +250,14 @@ falling`, `pwm set 0 1000 25`, `i2c scan`, `spi xfer 0x9f 0 0 0`, or the `vibe_r
 `pwm`, `i2c` and `spi` libraries (edges that wake a waiting program without polling, exact
 hardware PWM, interrupt-driven I2C and SPI transfers). See the programmer's guide,
 [docs/gpio.md](docs/gpio.md).
+
+**Banana Pi.** There is no QEMU model of its SoC and no JTAG set-up: the loop is the serial
+console and the network. `reboot` in the serial shell, a key at U-Boot's countdown, then U-Boot
+loads the new kernel and system image over TFTP and starts them, with the SoC's watchdog armed so
+that a kernel that hangs resets the board by itself
+([how](docs/bpi-m5-net-mmc.md#loading-a-test-kernel-without-touching-the-card)). The pure halves
+of its drivers are host-tested (`cargo test -p vibe-mmc -p vibe-gmac -p vibe-usb`), and
+`cargo xtask run --usb` puts the xHCI driver on QEMU's `virt` machine.
 
 Details: [docs/development.md](docs/development.md) (QEMU, JTAG, firmware, releases) and the
 port's notes, decisions and measurements in [docs/rpi3-port.md](docs/rpi3-port.md). The rules

@@ -5,7 +5,7 @@
 //! on the bulk OUT endpoint, then the data stage (IN or OUT), then a 13-byte Command Status
 //! Wrapper on bulk IN. A stalled endpoint is cleared (CLEAR_FEATURE ENDPOINT_HALT); a confused
 //! device gets the class's Bulk-Only Mass Storage Reset and both halts cleared ("reset
-//! recovery"). Data toggles of the two bulk endpoints are kept here across transfers. A read or
+//! recovery"; the controller restarts its data toggle with the halt). A read or
 //! write that fails transiently (phase error, transfer error, unit attention) is retried after
 //! reset recovery, up to [`RETRIES`] times, before the block layer sees an I/O error.
 //!
@@ -23,8 +23,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use super::bus::control;
-use super::dwc2::{Dwc2, EpType, MAX_XFER, Pid, Target, XferError};
+use super::bus::UsbDevice;
+use super::hcd::{DeviceId, Hcd, PipeId, XferError};
 use crate::drivers::block::{self, BlockDevice, BlockError};
 use crate::sync::Mutex;
 use crate::{info, sched, warn};
@@ -42,17 +42,15 @@ const RETRIES: u32 = 3;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Pipes {
-    ctl: Target,
-    bulk_in: Target,
-    bulk_out: Target,
-    in_pid: Pid,
-    out_pid: Pid,
+    hc: &'static Hcd,
+    dev: DeviceId,
+    bulk_in: PipeId,
+    bulk_out: PipeId,
     interface: u16,
     tag: u32,
 }
 
 pub struct Storage {
-    hc: &'static Dwc2,
     name: String,
     pipes: Mutex<Pipes>,
     block_size: usize,
@@ -79,18 +77,13 @@ impl From<XferError> for CmdError {
 }
 
 impl Pipes {
-    fn bulk(&mut self, hc: &Dwc2, dir_in: bool, buf: &mut [u8]) -> Result<usize, XferError> {
+    fn bulk(&mut self, dir_in: bool, buf: &mut [u8]) -> Result<usize, XferError> {
+        let hc = self.hc;
+        let pipe = if dir_in { self.bulk_in } else { self.bulk_out };
         let mut done = 0;
         while done < buf.len() {
-            let n = (buf.len() - done).min(MAX_XFER);
-            let (t, pid) = if dir_in {
-                (self.bulk_in, &mut self.in_pid)
-            } else {
-                (self.bulk_out, &mut self.out_pid)
-            };
-            let got = hc.transfer(t, dir_in, *pid, &mut buf[done..done + n], TIMEOUT)?;
-            let mps = t.max_packet.max(1) as usize;
-            *pid = pid.after(got.div_ceil(mps).max(1));
+            let n = (buf.len() - done).min(hc.max_transfer());
+            let got = hc.transfer(pipe, &mut buf[done..done + n], TIMEOUT)?;
             done += got;
             if dir_in && got < n {
                 break; // short packet: the device has no more
@@ -99,29 +92,14 @@ impl Pipes {
         Ok(done)
     }
 
-    fn clear_halt(&mut self, hc: &Dwc2, dir_in: bool) {
-        let ep = if dir_in {
-            self.bulk_in.ep | 0x80
-        } else {
-            self.bulk_out.ep
-        };
+    fn clear_halt(&mut self, dir_in: bool) {
         // CLEAR_FEATURE(ENDPOINT_HALT) to the endpoint; its toggle restarts at DATA0.
-        let s = Setup {
-            request_type: 0x02,
-            request: 1,
-            value: 0,
-            index: ep as u16,
-            length: 0,
-        };
-        let _ = control(hc, self.ctl, s, &mut []);
-        if dir_in {
-            self.in_pid = Pid::Data0;
-        } else {
-            self.out_pid = Pid::Data0;
-        }
+        let _ = self
+            .hc
+            .clear_halt(if dir_in { self.bulk_in } else { self.bulk_out });
     }
 
-    fn reset_recovery(&mut self, hc: &Dwc2) {
+    fn reset_recovery(&mut self) {
         // Bulk-Only Mass Storage Reset (class, interface), then both halts.
         let s = Setup {
             request_type: 0x21,
@@ -130,19 +108,13 @@ impl Pipes {
             index: self.interface,
             length: 0,
         };
-        let _ = control(hc, self.ctl, s, &mut []);
-        self.clear_halt(hc, true);
-        self.clear_halt(hc, false);
+        let _ = self.hc.control(self.dev, s, &mut []);
+        self.clear_halt(true);
+        self.clear_halt(false);
     }
 
     /// One SCSI command: CBW, data stage into/from `data`, CSW. Returns the bytes moved.
-    fn command(
-        &mut self,
-        hc: &Dwc2,
-        cdb: &[u8],
-        data: &mut [u8],
-        dir_in: bool,
-    ) -> Result<usize, CmdError> {
+    fn command(&mut self, cdb: &[u8], data: &mut [u8], dir_in: bool) -> Result<usize, CmdError> {
         self.tag = self.tag.wrapping_add(1);
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
@@ -152,34 +124,34 @@ impl Pipes {
         cbw[13] = 0; // LUN
         cbw[14] = cdb.len() as u8;
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
-        if let Err(e) = self.bulk(hc, false, &mut cbw) {
+        if let Err(e) = self.bulk(false, &mut cbw) {
             if e == XferError::Stall {
-                self.reset_recovery(hc);
+                self.reset_recovery();
             }
             return Err(e.into());
         }
         let mut moved = 0;
         if !data.is_empty() {
-            match self.bulk(hc, dir_in, data) {
+            match self.bulk(dir_in, data) {
                 Ok(n) => moved = n,
                 // A stalled data stage: clear it and read the CSW anyway (BOT 6.7.2).
-                Err(XferError::Stall) => self.clear_halt(hc, dir_in),
+                Err(XferError::Stall) => self.clear_halt(dir_in),
                 Err(e) => return Err(e.into()),
             }
         }
         let mut csw = [0u8; 13];
-        let n = match self.bulk(hc, true, &mut csw) {
+        let n = match self.bulk(true, &mut csw) {
             Ok(n) => n,
             Err(XferError::Stall) => {
-                self.clear_halt(hc, true);
-                self.bulk(hc, true, &mut csw)?
+                self.clear_halt(true);
+                self.bulk(true, &mut csw)?
             }
             Err(e) => return Err(e.into()),
         };
         let sig = u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]);
         let tag = u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]);
         if n != 13 || sig != CSW_SIGNATURE || tag != self.tag || csw[12] >= 2 {
-            self.reset_recovery(hc);
+            self.reset_recovery();
             return Err(CmdError::Phase);
         }
         if csw[12] == 1 {
@@ -189,10 +161,9 @@ impl Pipes {
     }
 
     /// The sense key of the last failure (REQUEST SENSE), for the log.
-    fn sense(&mut self, hc: &Dwc2) -> Option<(u8, u8, u8)> {
+    fn sense(&mut self) -> Option<(u8, u8, u8)> {
         let mut s = [0u8; 18];
-        self.command(hc, &[0x03, 0, 0, 0, 18, 0], &mut s, true)
-            .ok()?;
+        self.command(&[0x03, 0, 0, 0, 18, 0], &mut s, true).ok()?;
         Some((s[2] & 0xf, s[12], s[13]))
     }
 }
@@ -218,11 +189,11 @@ impl Storage {
             // same command again. Reads and writes of whole blocks are idempotent.
             let mut attempt = 0;
             loop {
-                let r = p.command(self.hc, &cdb, chunk, !write);
+                let r = p.command(&cdb, chunk, !write);
                 if matches!(r, Ok(n) if n == chunk.len()) {
                     break;
                 }
-                let sense = p.sense(self.hc);
+                let sense = p.sense();
                 let what = if write { "write" } else { "read" };
                 let transient = match &r {
                     Ok(_) | Err(CmdError::Phase) | Err(CmdError::Usb(_)) => true,
@@ -245,7 +216,7 @@ impl Storage {
                 );
                 if !matches!(r, Err(CmdError::Phase)) {
                     // A phase error has had its reset recovery already.
-                    p.reset_recovery(self.hc);
+                    p.reset_recovery();
                 }
                 sched::sleep(Duration::from_millis(50 << attempt));
             }
@@ -284,14 +255,14 @@ impl BlockDevice for Storage {
         }
         let mut p = self.pipes.lock();
         // SYNCHRONIZE CACHE(10); devices without a cache may refuse it, which is fine.
-        let _ = p.command(self.hc, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut [], false);
+        let _ = p.command(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut [], false);
         Ok(())
     }
 }
 
 /// Sets up mass-storage interface `iface` (SCSI over Bulk-Only) and registers it as a block
 /// device; `None` if it is not one or does not come up (logged).
-pub fn attach(hc: &'static Dwc2, ctl: &Target, iface: &Interface) -> Option<Handle> {
+pub fn attach(usb: &UsbDevice, iface: &Interface) -> Option<Handle> {
     if iface.class != 8 || iface.subclass != 6 || iface.protocol != 0x50 {
         info!(
             "usb: mass-storage interface {} with subclass {:#x} protocol {:#x}: not supported",
@@ -308,25 +279,16 @@ pub fn attach(hc: &'static Dwc2, ctl: &Target, iface: &Interface) -> Option<Hand
             .copied()
     };
     let (ein, eout) = (ep(true)?, ep(false)?);
-    let bulk = |e: vibe_usb::desc::Endpoint| Target {
-        addr: ctl.addr,
-        ep: e.number(),
-        ep_type: EpType::Bulk,
-        max_packet: e.max_packet,
-        speed: ctl.speed,
-        tt: ctl.tt,
-    };
     let mut p = Pipes {
-        ctl: *ctl,
-        bulk_in: bulk(ein),
-        bulk_out: bulk(eout),
-        in_pid: Pid::Data0,
-        out_pid: Pid::Data0,
+        hc: usb.hc,
+        dev: usb.id,
+        bulk_in: usb.pipe(&ein)?,
+        bulk_out: usb.pipe(&eout)?,
         interface: iface.number as u16,
         tag: 0,
     };
     let mut inq = [0u8; 36];
-    let name_str = match p.command(hc, &[0x12, 0, 0, 0, 36, 0], &mut inq, true) {
+    let name_str = match p.command(&[0x12, 0, 0, 0, 36, 0], &mut inq, true) {
         Ok(_) => {
             let text = |b: &[u8]| {
                 String::from_utf8_lossy(b)
@@ -344,11 +306,11 @@ pub fn attach(hc: &'static Dwc2, ctl: &Target, iface: &Interface) -> Option<Hand
     // Media spin up / card readers settle: TEST UNIT READY until it passes (up to ~10 s).
     let mut ready = false;
     for _ in 0..40 {
-        if p.command(hc, &[0; 6], &mut [], false).is_ok() {
+        if p.command(&[0; 6], &mut [], false).is_ok() {
             ready = true;
             break;
         }
-        let _ = p.sense(hc);
+        let _ = p.sense();
         sched::sleep(Duration::from_millis(250));
     }
     if !ready {
@@ -356,7 +318,7 @@ pub fn attach(hc: &'static Dwc2, ctl: &Target, iface: &Interface) -> Option<Hand
         return None;
     }
     let mut cap = [0u8; 8];
-    if let Err(e) = p.command(hc, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut cap, true) {
+    if let Err(e) = p.command(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut cap, true) {
         warn!("usb: \"{}\": READ CAPACITY failed: {:?}", name_str, e);
         return None;
     }
@@ -387,7 +349,6 @@ pub fn attach(hc: &'static Dwc2, ctl: &Target, iface: &Interface) -> Option<Hand
         bs
     );
     let s = Arc::new(Storage {
-        hc,
         name,
         pipes: Mutex::new(p),
         block_size: bs,

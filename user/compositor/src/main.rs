@@ -216,6 +216,8 @@ struct Compositor {
     /// (never for traffic), so a quiet network costs no wake-ups. `None` without a network.
     net: Option<vibe_rt::net::Watch>,
     net_item: Option<usize>,
+    /// The board's identity: which fruit the boot animation shows.
+    identity: Option<vibe_brand::Identity>,
 }
 
 fn main() -> i32 {
@@ -260,7 +262,12 @@ fn main() -> i32 {
     };
     let t_setup = Instant::now().as_nanos();
     let (apps, grants) = options::load_apps();
-    let (settings, store) = prefs::load(process::args().skip(1));
+    // The board's identity (raspberry, banana or none) and with it the default wallpaper.
+    let identity = options::identity(process::args().skip(1));
+    if let Some(i) = identity {
+        println!("compositor: {} identity (wallpaper {})", i.board(), i.wallpaper());
+    }
+    let (settings, store) = prefs::load(process::args().skip(1), identity.map(|i| i.wallpaper()));
     // A persisted (or `res=`) mode other than the boot mode: switch before the first frame.
     let boot = vibe_proto::Resolution::new(info.width as u16, info.height as u16);
     let mut screen = Size::new(info.width as i32, info.height as i32);
@@ -324,7 +331,7 @@ fn main() -> i32 {
         accent: settings.accent,
         gpu_anim: settings.gpu_anim,
         dock_pins: settings.dock_pins.clone(),
-        apps: if opts.rustpi {
+        apps: if identity.is_some() {
             // The About entry opens "About RustPi" there.
             apps.into_iter()
                 .map(|mut a| {
@@ -337,7 +344,7 @@ fn main() -> i32 {
         } else {
             apps
         },
-        rustpi: opts.rustpi,
+        identity,
         ..Config::default()
     };
     let napps = cfg.apps.len();
@@ -423,6 +430,7 @@ fn main() -> i32 {
         wall_item: None,
         net: vibe_rt::net::Watch::new().ok(),
         net_item: None,
+        identity,
     };
     // JPEG wallpapers: the VideoCore's decoder, through a resource reduced to `MEDIA`.
     c.wall.media = c.root.as_ref().and_then(|r| {
@@ -525,8 +533,9 @@ impl Compositor {
         }
     }
 
-    /// The RustPi boot animation (`bootanim`; the Raspberry Pi's command line), played once
-    /// before the first desktop frame: the logo assembles, the wordmark rises, the bar fills.
+    /// The RustPi boot animation (`bootanim`; the Raspberry Pi's and the Banana Pi's command
+    /// lines), played once before the first desktop frame: the logo (the board's fruit in the
+    /// cog) assembles, the wordmark rises, the bar fills.
     /// It runs in real time only until the desktop is ready (at once, or when a wallpaper
     /// picture has loaded), then finishes in half a second; at most
     /// 5.4 s, and a key or click skips it. Drawn straight into the framebuffer: the whole
@@ -570,7 +579,9 @@ impl Compositor {
                 mono: self.fonts.mono,
                 cache: &mut cache,
             };
-            vibe_brand::draw_boot_frame(&mut canvas, &mut rast, &mut f, t, full);
+            // The board's fruit; the raspberry where there is no board identity (QEMU).
+            let id = self.identity.unwrap_or(vibe_brand::Identity::RaspberryPi);
+            vibe_brand::draw_boot_frame_of(id, &mut canvas, &mut rast, &mut f, t, full);
             let r = if full {
                 vibe_gfx::Rect::new(0, 0, w, h)
             } else {

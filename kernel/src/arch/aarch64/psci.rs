@@ -50,10 +50,10 @@ fn error(code: i64) -> PsciError {
 /// Reads the conduit from the device tree. Returns false if there is no PSCI node.
 pub fn init(fdt: &Fdt) -> bool {
     let node = fdt
-        .find_compatible("arm,psci-1.0")
+        .find_available("arm,psci-1.0")
         .next()
-        .or_else(|| fdt.find_compatible("arm,psci-0.2").next())
-        .or_else(|| fdt.find_compatible("arm,psci").next());
+        .or_else(|| fdt.find_available("arm,psci-0.2").next())
+        .or_else(|| fdt.find_available("arm,psci").next());
     let Some(node) = node else { return false };
     let conduit = match node.prop_str("method") {
         Some("smc") => CONDUIT_SMC,

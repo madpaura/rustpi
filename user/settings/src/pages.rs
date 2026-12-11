@@ -14,7 +14,7 @@ use crate::{Msg, SECTIONS};
 /// Widgets the app changes after building.
 #[derive(Default)]
 pub struct Ids {
-    /// The RustPi logo on the About page (a Raspberry Pi only).
+    /// The RustPi logo on the About page (a Raspberry Pi or a Banana Pi only).
     pub about_logo: WidgetId,
     pub sidebar: WidgetId,
     pub pages: Vec<WidgetId>,
@@ -483,6 +483,15 @@ pub(crate) fn is_pi() -> bool {
         .any(|(k, v)| k == "board.model" && v.contains("Raspberry Pi"))
 }
 
+/// The board's identity (`vibe_brand::Identity`: the raspberry or the banana), decided as the
+/// compositor does: from the board's model, else the command line's `wallpaper=`.
+pub(crate) fn identity() -> Option<vibe_brand::Identity> {
+    let hw = sysinfo::hardware().unwrap_or_default();
+    let model = hw.iter().find(|(k, _)| k == "board.model").map(|(_, v)| v.as_str());
+    let cmdline = sysinfo::cmdline().unwrap_or_default();
+    vibe_brand::Identity::detect(model, cmdline.split(' '))
+}
+
 fn about(b: &mut Builder<'_, Msg>, logo: &mut WidgetId) -> WidgetId {
     let si = sysinfo::system().ok();
     let cpus = si.map_or(1, |s| s.cpu_count);
@@ -490,7 +499,8 @@ fn about(b: &mut Builder<'_, Msg>, logo: &mut WidgetId) -> WidgetId {
     let hw = sysinfo::hardware().unwrap_or_default();
     let get = |k: &str| hw.iter().find(|(hk, _)| hk == k).map(|(_, v)| v.clone());
     let model = get("board.model").unwrap_or_default();
-    let rustpi = model.contains("Raspberry Pi");
+    let identity = identity();
+    let rustpi = identity.is_some();
     let core = get("cpu.model").unwrap_or_else(|| String::from("arm64 CPU"));
     page(
         b,
@@ -513,8 +523,8 @@ fn about(b: &mut Builder<'_, Msg>, logo: &mut WidgetId) -> WidgetId {
                         }
                         b.column().spacing(2).fill().children(|b| {
                             b.title(if rustpi { "RustPi" } else { "vibeOS" });
-                            if rustpi {
-                                b.caption("An OS for Raspberry Pi, written in Rust");
+                            if let Some(id) = identity {
+                                b.caption(&format!("An OS for {}, written in Rust", id.board()));
                             }
                             b.caption(&format!(
                                 "RustPi {} \u{b7} vibeOS {} \u{b7} arm64",

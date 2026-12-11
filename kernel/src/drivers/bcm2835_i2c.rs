@@ -91,6 +91,9 @@ fn is_bus1(fdt: &dtb::Fdt, n: &dtb::Node) -> bool {
     fdt.translate_reg(n).next().is_some_and(|(pa, _)| pa & 0xff_ffff == 0x80_4000)
 }
 
+/// `status` deliberately not checked: the firmware's tree has bus 1 "disabled" unless
+/// `dtparam=i2c_arm=on` (that is Linux's pin choice); programs open the bus on demand and take
+/// its pins then. Only a Pi's tree has this compatible.
 fn probe() -> Option<Bsc> {
     let fdt = dtb::get();
     let node = fdt.find_compatible("brcm,bcm2835-i2c").find(|n| is_bus1(fdt, n))?;

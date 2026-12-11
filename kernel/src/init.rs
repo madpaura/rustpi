@@ -28,6 +28,14 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "virtio",
         run: crate::drivers::virtio::init,
     },
+    // Right after virtio-rng's stage: the M5's only entropy source, in place before storage,
+    // USB and the network ask for randomness.
+    InitStage {
+        name: "meson-rng",
+        run: || {
+            crate::drivers::meson_rng::init(crate::dtb::get());
+        },
+    },
     InitStage {
         name: "partitions",
         run: crate::drivers::partition::init,
@@ -50,6 +58,11 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "sdhost",
         run: crate::drivers::sdhost::init,
     },
+    // The BPI-M5's SD slot (mmc0, /data) and eMMC (mmc1). Silent elsewhere.
+    InitStage {
+        name: "meson-mmc",
+        run: crate::drivers::meson_mmc::init,
+    },
     InitStage {
         name: "wifi",
         run: crate::drivers::wifi::init,
@@ -66,6 +79,12 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "vchiq",
         run: crate::drivers::vchiq::init,
     },
+    // The M5's USB host up to live xHCI registers (power, clocks, PHYs, hub, DWC3 core), for
+    // the `usb` stage after it. Silent elsewhere.
+    InitStage {
+        name: "dwc3",
+        run: crate::drivers::dwc3::init,
+    },
     InitStage {
         name: "usb",
         run: crate::drivers::usb::init,
@@ -79,6 +98,12 @@ pub static LATE_INIT: &[InitStage] = &[
     InitStage {
         name: "rtc",
         run: crate::drivers::rtc::init,
+    },
+    // The M5's wired Ethernet: registers eth0 (link down) before `net` picks its device; the
+    // slow part (PHY reset, autonegotiation) runs on its own thread. Silent elsewhere.
+    InitStage {
+        name: "dwmac",
+        run: crate::drivers::dwmac::init,
     },
     InitStage {
         name: "net",

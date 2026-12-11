@@ -66,7 +66,7 @@ pub fn get() -> Option<&'static FwCfg> {
 }
 
 fn probe() -> Option<FwCfg> {
-    let node = dtb::get().find_compatible("qemu,fw-cfg-mmio").next()?;
+    let node = dtb::get().find_available("qemu,fw-cfg-mmio").next()?;
     let (pa, len) = node.reg().next()?;
     if len < 0x18 {
         warn!("fw_cfg: register window too small ({:#x})", len);

@@ -9,8 +9,8 @@
 use alloc::format;
 use alloc::sync::Arc;
 
-use super::bus::{control, interval_ms};
-use super::dwc2::{Dwc2, EpType, Target, XferError};
+use super::bus::UsbDevice;
+use super::hcd::{self, Hcd, PipeId, XferError, interval_ms};
 use crate::drivers::display;
 use crate::drivers::input::{self, AbsInfo, DeviceKind, InputDeviceInfo, InputEvent, ev};
 use crate::sync::SpinLock;
@@ -35,30 +35,27 @@ struct Ctx {
 
 /// A HID interface in use: its interrupt pipe and decoding state.
 pub struct Handle {
-    channel: usize,
+    hc: &'static Hcd,
+    pipe: PipeId,
     ctx: Arc<Ctx>,
 }
 
-/// Sets up HID interface `iface` of the device reached by `ctl`; `None` if it is not a kind of
-/// input device we handle or setting it up failed (logged).
-pub fn attach(hc: &Dwc2, ctl: &Target, iface: &Interface, dd: &DeviceDescriptor) -> Option<Handle> {
+/// Sets up HID interface `iface` of `usb`; `None` if it is not a kind of input device we
+/// handle or setting it up failed (logged).
+pub fn attach(usb: &UsbDevice, iface: &Interface, dd: &DeviceDescriptor) -> Option<Handle> {
     let ep = iface
         .endpoints
         .iter()
         .flatten()
         .find(|e| e.transfer == TransferType::Interrupt && e.is_in())
         .copied()?;
+    let pipe = usb.pipe(&ep)?;
     let n = iface.number as u16;
     let mut desc = None;
     if let Some(len) = iface.hid_report_len {
         let len = (len as usize).min(MAX_REPORT_DESC);
         let mut b = alloc::vec![0u8; len];
-        match control(
-            hc,
-            *ctl,
-            Setup::hid_report_descriptor(n, len as u16),
-            &mut b,
-        ) {
+        match usb.control(Setup::hid_report_descriptor(n, len as u16), &mut b) {
             Ok(got) => match ReportDescriptor::parse(&b[..got]) {
                 Ok(d) => desc = Some(d),
                 Err(e) => warn!("usb: hid {}: report descriptor: {:?}", n, e),
@@ -70,7 +67,7 @@ pub fn attach(hc: &Dwc2, ctl: &Target, iface: &Interface, dd: &DeviceDescriptor)
         Some(d) if d.role() != Role::Other => d,
         // Boot interface (subclass 1): keyboard (protocol 1) or mouse (protocol 2).
         _ if iface.subclass == 1 && (iface.protocol == 1 || iface.protocol == 2) => {
-            if let Err(e) = control(hc, *ctl, Setup::hid_set_protocol(n, false), &mut []) {
+            if let Err(e) = usb.control(Setup::hid_set_protocol(n, false), &mut []) {
                 warn!("usb: hid {}: SET_PROTOCOL(boot): {:?}", n, e);
                 return None;
             }
@@ -83,7 +80,7 @@ pub fn attach(hc: &Dwc2, ctl: &Target, iface: &Interface, dd: &DeviceDescriptor)
         _ => return None,
     };
     // Changes only (a STALL is fine: the request is optional for non-boot devices).
-    let _ = control(hc, *ctl, Setup::hid_set_idle(n, 0, 0), &mut []);
+    let _ = usb.control(Setup::hid_set_idle(n, 0, 0), &mut []);
     let kind = match desc.role() {
         Role::Keyboard => DeviceKind::Keyboard,
         Role::Mouse => DeviceKind::Mouse,
@@ -117,17 +114,10 @@ pub fn attach(hc: &Dwc2, ctl: &Target, iface: &Interface, dd: &DeviceDescriptor)
         kind,
         abs,
     });
-    let target = Target {
-        addr: ctl.addr,
-        ep: ep.number(),
-        ep_type: EpType::Interrupt,
-        max_packet: ep.max_packet,
-        speed: ctl.speed,
-        tt: ctl.tt,
-    };
-    let ms = interval_ms(ctl.speed, ep.interval);
-    let channel = match hc.start_interrupt_in(target, ms, report, Arc::as_ptr(&ctx) as usize) {
-        Ok(c) => c,
+    let ms = interval_ms(usb.speed, ep.interval);
+    let hc = usb.hc;
+    match hc.start_interrupt_in(pipe, 0, report, Arc::as_ptr(&ctx) as usize) {
+        Ok(()) => {}
         Err(e) => {
             warn!("usb: hid {}: cannot start its pipe: {:?}", n, e);
             return None;
@@ -146,12 +136,12 @@ pub fn attach(hc: &Dwc2, ctl: &Target, iface: &Interface, dd: &DeviceDescriptor)
             _ => alloc::string::String::new(),
         }
     );
-    Some(Handle { channel, ctx })
+    Some(Handle { hc, pipe, ctx })
 }
 
 /// Stops the interface's pipe and releases whatever it held pressed.
-pub fn detach(hc: &Dwc2, h: Handle) {
-    hc.stop(h.channel);
+pub fn detach(h: Handle) {
+    h.hc.stop_interrupt_in(h.pipe);
     let mut batch = Batch::new(&h.ctx);
     h.ctx.decoder.lock().reset(&mut |e| batch.push(e));
     batch.flush();
@@ -219,6 +209,6 @@ fn report(ctx: usize, data: Result<&[u8], XferError>) {
                 .decode(&ctx.desc, r, &mut |e| batch.push(e));
             batch.flush();
         }
-        Err(e) => super::dwc2::log_error("hid pipe", e),
+        Err(e) => hcd::log_error("hid pipe", e),
     }
 }

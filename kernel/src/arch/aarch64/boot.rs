@@ -75,7 +75,7 @@ impl BootStack {
 /// Tables that replace the early 1 GiB Normal blocks ([`restrict_early_map`]): one L2 per
 /// restricted block, plus 4 KiB-granular L3 tables for 2 MiB chunks that RAM covers only partly.
 const EARLY_L2: usize = 2;
-const EARLY_L3: usize = 6;
+const EARLY_L3: usize = 8;
 
 #[repr(C, align(4096))]
 struct EarlyTables(UnsafeCell<[[u64; 512]; EARLY_L2 + EARLY_L3]>);
@@ -95,10 +95,14 @@ pub struct EarlyMapReport {
     pub kept_whole: usize,
     /// 2 MiB chunks mapped whole although RAM covers them only partly (no L3 table left).
     pub rounded_chunks: usize,
+    /// 2 MiB chunks mapped whole although they hold `no-map` memory (no L3 table left).
+    pub no_map_chunks: usize,
 }
 
 /// Narrows the boot assembly's 1 GiB Normal blocks (identity map == direct map) to the physical
-/// ranges in `keep` (RAM, the kernel image, the device tree), in 2 MiB blocks and 4 KiB pages.
+/// ranges in `keep` (RAM, the kernel image, the device tree), in 2 MiB blocks and 4 KiB pages,
+/// less the ranges in `avoid` (the device tree's `no-map` reserved memory, rounded out to pages:
+/// e.g. the secure monitor's RAM, which lies in the kernel's 1 GiB block on Amlogic boards).
 ///
 /// The assembly cannot know where RAM ends, so it maps the whole 1 GiB block holding the kernel
 /// (and the one holding the DTB) as cacheable, executable memory. On the Raspberry Pi that block
@@ -106,7 +110,15 @@ pub struct EarlyMapReport {
 /// device registers. QEMU never shows it; real hardware can. Runs first thing in `kmain`, once
 /// the device tree is readable, with one CPU and IRQs masked. `kernel_pa` is the physical load
 /// address of the image (the tables are found through it, before `mm` knows it).
-pub fn restrict_early_map(kernel_pa: usize, keep: &[(u64, u64)]) -> EarlyMapReport {
+///
+/// The window before this runs (from the MMU switch-on in the assembly: clearing `.bss`,
+/// validating the device tree, the earliest console) still has the whole block mapped, `no-map`
+/// ranges included; the code there touches only the image, its stack and the device tree.
+pub fn restrict_early_map(
+    kernel_pa: usize,
+    keep: &[(u64, u64)],
+    avoid: &[(u64, u64)],
+) -> EarlyMapReport {
     const GIB: u64 = 1 << 30;
     const MIB2: u64 = 2 << 20;
     const PAGE: u64 = 4096;
@@ -126,6 +138,26 @@ pub fn restrict_early_map(kernel_pa: usize, keep: &[(u64, u64)]) -> EarlyMapRepo
     let kept = |s: u64, e: u64| {
         keep.iter()
             .any(|&(b, len)| b < e && s < b.saturating_add(len))
+    };
+    let avoid_range = |b: u64, len: u64| {
+        (
+            b & !(PAGE - 1),
+            b.saturating_add(len)
+                .checked_next_multiple_of(PAGE)
+                .unwrap_or(u64::MAX),
+        )
+    };
+    let avoided = |s: u64, e: u64| {
+        avoid.iter().any(|&(b, len)| {
+            let (b, be) = avoid_range(b, len);
+            b < e && s < be
+        })
+    };
+    let inside_avoided = |s: u64, e: u64| {
+        avoid.iter().any(|&(b, len)| {
+            let (b, be) = avoid_range(b, len);
+            b <= s && e <= be
+        })
     };
 
     let l1 = (BOOT_PT.0.get() as *mut u64).wrapping_add(512);
@@ -150,12 +182,16 @@ pub fn restrict_early_map(kernel_pa: usize, keep: &[(u64, u64)]) -> EarlyMapRepo
         for (c, slot) in l2.iter_mut().enumerate() {
             let s = base + c as u64 * MIB2;
             let e = s + MIB2;
-            if !kept(s, e) {
+            if !kept(s, e) || inside_avoided(s, e) {
                 continue;
             }
-            if covered(s, e) == MIB2 || next_l3 == EARLY_L2 + EARLY_L3 {
+            let part_avoided = avoided(s, e);
+            if (covered(s, e) == MIB2 && !part_avoided) || next_l3 == EARLY_L2 + EARLY_L3 {
                 if covered(s, e) != MIB2 {
                     report.rounded_chunks += 1;
+                }
+                if part_avoided {
+                    report.no_map_chunks += 1;
                 }
                 *slot = s | mmu::BOOT_NORMAL_BLOCK;
                 continue;
@@ -165,7 +201,7 @@ pub fn restrict_early_map(kernel_pa: usize, keep: &[(u64, u64)]) -> EarlyMapRepo
             next_l3 += 1;
             for (p, page) in l3.iter_mut().enumerate() {
                 let ps = s + p as u64 * PAGE;
-                if kept(ps, ps + PAGE) {
+                if kept(ps, ps + PAGE) && !avoided(ps, ps + PAGE) {
                     *page = ps | mmu::BOOT_NORMAL_PAGE;
                 }
             }
@@ -190,6 +226,106 @@ pub fn restrict_early_map(kernel_pa: usize, keep: &[(u64, u64)]) -> EarlyMapRepo
         report.restricted += 1;
     }
     report
+}
+
+/// Tables for the early console's device page ([`map_early_device`]): an L2 for a 1 GiB block
+/// the boot tables do not map at all, and an L3 for the UART's 2 MiB chunk. Kept apart from
+/// [`EARLY_TABLES`] so that narrowing the early map never runs out of tables because of the
+/// console, nor the console because of it.
+#[repr(C, align(4096))]
+struct EarlyDeviceTables(UnsafeCell<[[u64; 512]; 2]>);
+
+// SAFETY: written only by the boot CPU in `map_early_device`, before any other CPU runs (once:
+// [`EARLY_DEVICE_USED`]); afterwards read by the MMU only.
+unsafe impl Sync for EarlyDeviceTables {}
+
+static EARLY_DEVICE_TABLES: EarlyDeviceTables = EarlyDeviceTables(UnsafeCell::new([[0; 512]; 2]));
+static EARLY_DEVICE_USED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+// The direct map and the identity map share the boot L1 (`boot_build_tables`): the direct-map
+// address of `pa` goes through the same L0 index as `pa` itself.
+const _: () = assert!((DIRECT_MAP_BASE >> 39) & 511 == 0);
+
+/// Maps the 4 KiB page at physical `pa` (page aligned) as device memory in the boot page
+/// tables, through the direct map (and the identity map, which shares its tables); returns its
+/// direct-map address. For the early console where the boot assembly has no device mapping for
+/// the UART (RAM in the same 1 GiB block: the Raspberry Pi, the BPI-M5). Run after
+/// [`restrict_early_map`], on the boot CPU with interrupts masked, once.
+///
+/// Only slots that map nothing are filled (no break-before-make, no TLB maintenance: an
+/// invalid entry is never cached): `None` if the page lies in a block mapped whole (a 1 GiB
+/// block left Normal because no table was free, a 2 MiB chunk rounded up to a Normal block)
+/// or already mapped, if it is outside the kernel's 512 GiB L0 entry, or on a second call.
+/// The tables used: those the boot code made (in the kernel image), else
+/// [`EARLY_DEVICE_TABLES`].
+pub fn map_early_device(kernel_pa: usize, pa: usize) -> Option<usize> {
+    use crate::mm::layout::KERNEL_VBASE;
+    if EARLY_DEVICE_USED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let pa = pa as u64;
+    if !pa.is_multiple_of(4096) || pa >> 39 != kernel_pa as u64 >> 39 {
+        return None;
+    }
+    let image = kernel_pa as u64..(kernel_pa + crate::mm::kernel_image_size()) as u64;
+    let to_pa = |p: *mut u64| (p as usize - KERNEL_VBASE + kernel_pa) as u64;
+    // A next-level table the boot code made (BOOT_PT, EARLY_TABLES): inside the kernel image,
+    // reached through its link address.
+    let table_at = |desc: u64| -> Option<*mut u64> {
+        let t = mmu::desc_addr(desc);
+        image
+            .contains(&t)
+            .then(|| (t - kernel_pa as u64) as usize + KERNEL_VBASE)
+            .map(|va| va as *mut u64)
+    };
+    let tables = EARLY_DEVICE_TABLES.0.get() as *mut [u64; 512];
+    let l1 = (BOOT_PT.0.get() as *mut u64).wrapping_add(512);
+    let (i1, i2, i3) = (
+        ((pa >> 30) & 511) as usize,
+        ((pa >> 21) & 511) as usize,
+        ((pa >> 12) & 511) as usize,
+    );
+    // SAFETY: `l1` is the shared L1 page of BOOT_PT, mapped read-write through the kernel
+    // image; only this CPU runs.
+    let d1 = unsafe { l1.add(i1).read_volatile() };
+    let (l2, new_l2) = if mmu::is_invalid_desc(d1) {
+        (tables.wrapping_add(0) as *mut u64, true)
+    } else if mmu::is_table_desc(d1) {
+        (table_at(d1)?, false)
+    } else {
+        // A 1 GiB block: Normal memory (never MMIO), or the device block (nothing to do).
+        return None;
+    };
+    // SAFETY: `l2` is a table page in the kernel image (either kind above), mapped read-write.
+    let d2 = unsafe { l2.add(i2).read_volatile() };
+    let (l3, new_l3) = if mmu::is_invalid_desc(d2) {
+        (tables.wrapping_add(1) as *mut u64, true)
+    } else if mmu::is_table_desc(d2) {
+        (table_at(d2)?, false)
+    } else {
+        return None;
+    };
+    // SAFETY: as above, for the L3 page.
+    if !mmu::is_invalid_desc(unsafe { l3.add(i3).read_volatile() }) {
+        return None;
+    }
+    // SAFETY: entries of table pages the MMU may walk, written from the bottom up: every table
+    // is complete (and its writes ordered before the walker's view, `dsb ishst`) before an
+    // upper entry points to it. Only invalid entries change, so no TLB entry is stale.
+    unsafe {
+        l3.add(i3).write_volatile(pa | mmu::BOOT_DEVICE_PAGE);
+        if new_l3 {
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+            l2.add(i2).write_volatile(to_pa(l3) | mmu::BOOT_TABLE);
+        }
+        if new_l2 {
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+            l1.add(i1).write_volatile(to_pa(l2) | mmu::BOOT_TABLE);
+        }
+        core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+    }
+    Some(DIRECT_MAP_BASE + pa as usize)
 }
 
 /// Physical address of the boot identity-map L0 table (valid after the kernel PA is known).

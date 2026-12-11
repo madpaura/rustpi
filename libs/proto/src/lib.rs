@@ -756,8 +756,9 @@ pub const WINDOW_STYLES: [&str; 2] = ["lagoon", "bay"];
 /// the colours themselves are `vibe_ui::ACCENTS`, in the same order).
 pub const ACCENTS: [&str; 9] = ["teal", "blue", "purple", "pink", "red", "orange", "yellow", "green", "graphite"];
 
-/// The built-in wallpapers by id (drawn by `vibe_brand::wallpapers`), the default first.
-pub const BUILTIN_WALLPAPERS: [&str; 3] = ["lagoon", "rustpi", "ember"];
+/// The built-in wallpapers by id (drawn by `vibe_brand::wallpapers`), the default first:
+/// Lagoon, RustPi (the Raspberry Pi's), Ember, RustPi Banana (the Banana Pi's).
+pub const BUILTIN_WALLPAPERS: [&str; 4] = ["lagoon", "rustpi", "ember", "banana"];
 /// Where wallpaper pictures live (PNG files); [`Setting::Wallpaper`] names one by its path.
 pub const WALLPAPER_DIR: &str = "/data/wallpapers";
 /// Longest wallpaper name (a picture's path).

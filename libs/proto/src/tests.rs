@@ -409,6 +409,14 @@ fn display_settings() {
     let wp = Settings { wallpaper: String::from("/data/wallpapers/x.png"), wallpaper_minutes: 60, ..s.clone() };
     Event::FullSettings { settings: wp.clone() }.encode(&mut b, &mut h).unwrap();
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: wp }));
+    // The Banana Pi's built-in wallpaper, both ways.
+    let banana = Setting::Wallpaper(String::from("banana"));
+    Request::SetSetting { setting: banana.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 9, 6, 0, b'b', b'a', b'n', b'a', b'n', b'a']);
+    assert_eq!(Request::decode(&b, &[]), Ok(Request::SetSetting { setting: banana }));
+    let bp = Settings { wallpaper: String::from("banana"), ..s.clone() };
+    Event::FullSettings { settings: bp.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: bp }));
     // Window style: tag 11, the last byte of FullSettings.
     Request::SetSetting { setting: Setting::WindowStyle(WINDOW_BAY) }.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [17, 11, 1]);
@@ -497,9 +505,13 @@ fn video_buffer_index_and_handles_are_checked() {
 
 #[test]
 fn wallpaper_names() {
-    for ok in ["lagoon", "rustpi", "/data/wallpapers/beach.png", "/data/wallpapers/My Photo.PNG", "/data/wallpapers/été.png"] {
+    for ok in ["lagoon", "rustpi", "ember", "banana", "/data/wallpapers/beach.png", "/data/wallpapers/My Photo.PNG", "/data/wallpapers/été.png"] {
         assert!(wallpaper_ok(ok), "{ok}");
     }
+    // Lagoon stays the default (the first); the Raspberry Pi's and the Banana Pi's are listed.
+    assert_eq!(BUILTIN_WALLPAPERS[0], "lagoon");
+    assert!(BUILTIN_WALLPAPERS.contains(&"rustpi") && BUILTIN_WALLPAPERS.contains(&"banana"));
+    assert_eq!(wallpaper_picture("banana"), None);
     assert_eq!(wallpaper_picture("/data/wallpapers/a b.png"), Some("a b.png"));
     assert_eq!(wallpaper_picture("/data/wallpapers/beach.JPG"), Some("beach.JPG"));
     assert_eq!(wallpaper_picture("/data/wallpapers/beach.jpeg"), Some("beach.jpeg"));
@@ -509,6 +521,8 @@ fn wallpaper_names() {
     for bad in [
         "",
         "Lagoon",
+        "Banana",
+        "bananas",
         "beach.png",
         "/data/wallpapers/",
         "/data/wallpapers/.png",

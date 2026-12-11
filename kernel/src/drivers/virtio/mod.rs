@@ -123,7 +123,7 @@ pub fn init() {
     // QEMU fills slots from the highest address down, in command-line order: probing in
     // descending address order makes discovery order match the command line.
     let mut slots: Vec<_> = fdt
-        .find_compatible("virtio,mmio")
+        .find_available("virtio,mmio")
         .filter_map(|n| Some((n.reg().next()?, crate::dtb::irq_spec(fdt, &n, 0)?)))
         .collect();
     slots.sort_unstable_by_key(|&((pa, _), _)| core::cmp::Reverse(pa));

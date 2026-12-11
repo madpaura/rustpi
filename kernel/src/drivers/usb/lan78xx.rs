@@ -25,8 +25,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
-use super::bus::{control, interval_ms};
-use super::dwc2::{Dwc2, EpType, MAX_XFER, Pid, Target, XferError};
+use super::bus::UsbDevice;
+use super::hcd::{DeviceId, Hcd, PipeId, XferError};
 use crate::drivers::net::{self, NetDevice};
 use crate::sync::{Event, SpinLock};
 use crate::{info, sched, warn};
@@ -118,8 +118,8 @@ const RX_QUEUE: usize = 64;
 const TX_QUEUE: usize = 32;
 
 struct Ctl {
-    hc: &'static Dwc2,
-    t: Target,
+    hc: &'static Hcd,
+    dev: DeviceId,
 }
 
 impl Ctl {
@@ -132,7 +132,7 @@ impl Ctl {
             length: 4,
         };
         let mut b = [0u8; 4];
-        control(self.hc, self.t, s, &mut b)?;
+        self.hc.control(self.dev, s, &mut b)?;
         Ok(u32::from_le_bytes(b))
     }
 
@@ -144,7 +144,9 @@ impl Ctl {
             index: reg,
             length: 4,
         };
-        control(self.hc, self.t, s, &mut v.to_le_bytes()).map(|_| ())
+        self.hc
+            .control(self.dev, s, &mut v.to_le_bytes())
+            .map(|_| ())
     }
 
     fn modify(&self, reg: u16, clear: u32, set: u32) -> Result<(), XferError> {
@@ -179,8 +181,8 @@ pub struct Lan78xx {
     name: String,
     mac: [u8; 6],
     ctl: Ctl,
-    bulk_in: Target,
-    bulk_out: Target,
+    bulk_in: PipeId,
+    bulk_out: PipeId,
     link: AtomicBool,
     gone: AtomicBool,
     rx: SpinLock<VecDeque<Vec<u8>>>,
@@ -208,9 +210,9 @@ pub fn matches(vendor: u16, product: u16) -> bool {
 /// A LAN7800 in use (kept by the bus until the device goes away).
 pub struct Handle(&'static Lan78xx);
 
-/// Sets up the chip behind control target `t` (its vendor interface `iface`) and registers it
-/// as a network device. Thread context (the `usb` thread).
-pub fn attach(hc: &'static Dwc2, t: &Target, iface: &Interface) -> Option<Handle> {
+/// Sets up the chip `usb` (its vendor interface `iface`) and registers it as a network device.
+/// Thread context (the `usb` thread).
+pub fn attach(usb: &UsbDevice, iface: &Interface) -> Option<Handle> {
     let ep = |tt: TransferType, dir_in: bool| {
         iface
             .endpoints
@@ -224,7 +226,9 @@ pub fn attach(hc: &'static Dwc2, t: &Target, iface: &Interface) -> Option<Handle
         ep(TransferType::Bulk, false)?,
         ep(TransferType::Interrupt, true),
     );
-    let ctl = Ctl { hc, t: *t };
+    let (bulk_in, bulk_out) = (usb.pipe(&ein)?, usb.pipe(&eout)?);
+    let hc = usb.hc;
+    let ctl = Ctl { hc, dev: usb.id };
     let mac = crate::drivers::bcm2835_mbox::board_mac().unwrap_or_else(|| {
         let mut m = [0u8; 6];
         let _ = crate::random::fill(&mut m);
@@ -241,20 +245,12 @@ pub fn attach(hc: &'static Dwc2, t: &Target, iface: &Interface) -> Option<Handle
         warn!("eth: LAN78xx bring-up failed: {:?}", e);
         return None;
     }
-    let bulk = |e: vibe_usb::desc::Endpoint| Target {
-        addr: t.addr,
-        ep: e.number(),
-        ep_type: EpType::Bulk,
-        max_packet: e.max_packet,
-        speed: t.speed,
-        tt: t.tt,
-    };
     let dev: &'static Lan78xx = crate::drivers::virtio::leak(Lan78xx {
         name: net::next_wired_name(),
         mac,
         ctl,
-        bulk_in: bulk(ein),
-        bulk_out: bulk(eout),
+        bulk_in,
+        bulk_out,
         link: AtomicBool::new(false),
         gone: AtomicBool::new(false),
         rx: SpinLock::new(VecDeque::with_capacity(RX_QUEUE)),
@@ -265,17 +261,10 @@ pub fn attach(hc: &'static Dwc2, t: &Target, iface: &Interface) -> Option<Handle
         link_wake: Event::new(),
         tx_blocked: AtomicBool::new(false),
     });
-    if let Some(e) = eint {
-        let it = Target {
-            ep: e.number(),
-            ep_type: EpType::Interrupt,
-            max_packet: e.max_packet,
-            ..bulk(e)
-        };
-        let ms = interval_ms(t.speed, e.interval).max(8);
-        if let Err(err) =
-            hc.start_interrupt_in(it, ms, status_report, dev as *const Lan78xx as usize)
-        {
+    if let Some(pipe) = eint.and_then(|e| usb.pipe(&e)) {
+        // At most every 8 ms: the DWC2 polls in software, and PHY events are rare.
+        let ctx = dev as *const Lan78xx as usize;
+        if let Err(err) = hc.start_interrupt_in(pipe, 8, status_report, ctx) {
             warn!("eth: no status pipe ({:?}): link changes seen every 10 s", err);
         }
     }
@@ -420,23 +409,15 @@ fn link_thread(d: &'static Lan78xx) {
 }
 
 fn rx_thread(d: &'static Lan78xx) {
-    let mut buf = alloc::vec![0u8; MAX_XFER];
-    let mut pid = Pid::Data0;
-    let mps = d.bulk_in.max_packet.max(1) as usize;
+    let hc = d.ctl.hc;
+    let mut buf = alloc::vec![0u8; hc.max_transfer()];
     loop {
         if d.gone.load(Ordering::Acquire) {
             return;
         }
         // Waits as long as the line is quiet (NAKs retried by the controller).
-        match d
-            .ctl
-            .hc
-            .transfer(d.bulk_in, true, pid, &mut buf, Duration::from_secs(60))
-        {
-            Ok(n) => {
-                pid = pid.after(n.div_ceil(mps).max(1));
-                deliver(d, &buf[..n]);
-            }
+        match hc.transfer(d.bulk_in, &mut buf, Duration::from_secs(60)) {
+            Ok(n) => deliver(d, &buf[..n]),
             Err(XferError::Timeout) => {}
             Err(e) => {
                 warn!("eth: receive: {:?}", e);
@@ -470,8 +451,6 @@ fn deliver(d: &Lan78xx, b: &[u8]) {
 }
 
 fn tx_thread(d: &'static Lan78xx) {
-    let mut pid = Pid::Data0;
-    let mps = d.bulk_out.max_packet.max(1) as usize;
     let mut pkt = alloc::vec![0u8; MAX_FRAME + frame::TX_HEADER];
     loop {
         if d.gone.load(Ordering::Acquire) {
@@ -488,15 +467,12 @@ fn tx_thread(d: &'static Lan78xx) {
             let h = frame::TX_HEADER;
             pkt[..h].copy_from_slice(&frame::tx_header(len));
             pkt[h..h + len].copy_from_slice(&f);
-            match d.ctl.hc.transfer(
-                d.bulk_out,
-                false,
-                pid,
-                &mut pkt[..h + len],
-                Duration::from_secs(2),
-            ) {
-                Ok(n) => pid = pid.after(n.div_ceil(mps).max(1)),
-                Err(e) => warn!("eth: send: {:?}", e),
+            if let Err(e) = d
+                .ctl
+                .hc
+                .transfer(d.bulk_out, &mut pkt[..h + len], Duration::from_secs(2))
+            {
+                warn!("eth: send: {:?}", e);
             }
             if d.tx_blocked.swap(false, Ordering::AcqRel) {
                 net::wake();

@@ -126,10 +126,19 @@ pub fn parse_simplefb(n: &Node<'_>) -> Result<SimpleFb, SimpleFbError> {
     })
 }
 
+/// Whether `[base, base + len)` is RAM the direct map reaches: inside a RAM range and clear of
+/// `no-map` reserved memory (left unmapped by `mm::init`; a framebuffer there is mapped
+/// write-combining instead).
 fn in_ram(base: u64, len: u64) -> bool {
-    dtb::get()
-        .memory_regions()
-        .any(|(b, s)| base >= b && base.saturating_add(len) <= b.saturating_add(s))
+    let fdt = dtb::get();
+    let end = base.saturating_add(len);
+    let page = crate::mm::PAGE_SIZE as u64;
+    fdt.memory_regions()
+        .any(|(b, s)| base >= b && end <= b.saturating_add(s))
+        && !fdt.reserved_regions().any(|r| {
+            let (rs, re) = (r.base & !(page - 1), r.base.saturating_add(r.size));
+            r.no_map && rs < end && base < re
+        })
 }
 
 /// Registers the first usable `simple-framebuffer` node as the display.

@@ -268,7 +268,9 @@ fn short(text: &str, max: usize) -> String {
 }
 
 impl WallPage {
-    pub fn new(ids: WallIds, pi: bool, media: Option<vibe_rt::Handle>) -> WallPage {
+    /// `identity`: the board's, whose wallpaper is the default (as the compositor's); `media`:
+    /// the VideoCore's codecs for JPEG thumbnails (the Pi only).
+    pub fn new(ids: WallIds, identity: Option<vibe_brand::Identity>, media: Option<vibe_rt::Handle>) -> WallPage {
         WallPage {
             media,
             ids,
@@ -280,7 +282,7 @@ impl WallPage {
             hover: [false; SLOTS],
             focus: [false; SLOTS],
             job: None,
-            default: if pi { "rustpi" } else { vibe_proto::BUILTIN_WALLPAPERS[0] },
+            default: identity.map_or(vibe_proto::BUILTIN_WALLPAPERS[0], |i| i.wallpaper()),
         }
     }
 
@@ -403,9 +405,10 @@ impl WallPage {
         let theme = s.dark != self.dark;
         self.dark = s.dark;
         if theme {
-            // Lagoon has a light and a dark version.
+            // Lagoon and Ember have a light and a dark version.
             for i in 0..self.entries.len() {
-                if vibe_proto::wallpaper_picture(&self.entries[i].name).is_none() {
+                let name = &self.entries[i].name;
+                if vibe_proto::wallpaper_picture(name).is_none() && vibe_brand::wallpapers::follows_theme(name) {
                     let t = self.builtin_thumb(&self.entries[i].name.clone());
                     let e = &mut self.entries[i];
                     e.thumb = Some(t);

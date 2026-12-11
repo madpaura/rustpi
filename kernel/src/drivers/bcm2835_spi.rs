@@ -67,6 +67,8 @@ pub fn get() -> Option<&'static Spi> {
         return s.as_ref();
     }
     let fdt = dtb::get();
+    // `status` deliberately not checked: the firmware's tree has SPI0 "disabled" unless
+    // `dtparam=spi=on` (Linux's pin choice); opening the bus takes its pins. Pi-only compatible.
     let node = fdt.find_compatible("brcm,bcm2835-spi").next();
     let spi = node.as_ref().and_then(|n| {
         let (pa, _) = fdt.translate_reg(n).next()?;

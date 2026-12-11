@@ -438,7 +438,7 @@ ktest!(
             crate::sched::sleep(Duration::from_millis(1));
         }
         let before = room_wakes();
-        uart.write_fifo(&buf[..n]);
+        uart.write_polled(&buf[..n]);
         TX_BUSY.store(false, Ordering::Release);
         writer.join();
         assert!(drained(5000), "console never drained");
@@ -482,7 +482,7 @@ ktest!(
             );
             crate::sched::sleep(Duration::from_millis(1));
         };
-        uart.write_fifo(&buf[..n]);
+        uart.write_polled(&buf[..n]);
         TX_BUSY.store(false, Ordering::Release);
         writer.join();
         assert!(drained(5000), "console never drained");
@@ -640,7 +640,7 @@ fn the_level_survives_a_late_clearing(writers: usize) {
         crate::sched::sleep(Duration::from_millis(5));
     }
     super::ROOM_PARK.store(1, Ordering::Release);
-    uart.write_fifo(&buf[..n]);
+    uart.write_polled(&buf[..n]);
     TX_BUSY.store(false, Ordering::Release);
     // The ring was filled behind the drain thread's back.
     let wake = super::lock().wake_drain();
@@ -691,7 +691,7 @@ ktest!(
 
 // ---- what reaches the data register ---------------------------------------------------------
 
-/// The last bytes written to the UART's data register (through `Pl011::write_fifo`).
+/// The last bytes written to the UART's data register (`Pl011::write_fifo`, `Meson::put`).
 const TAP: usize = 8192;
 static TAP_BYTES: [AtomicU8; TAP] = [const { AtomicU8::new(0) }; TAP];
 static TAP_END: AtomicUsize = AtomicUsize::new(0);
@@ -699,7 +699,7 @@ static TAP_END: AtomicUsize = AtomicUsize::new(0);
 /// output is asynchronous: the design makes none, ever.
 static MASKED_WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// Called by `Pl011::write_fifo` with what it is about to write.
+/// Called by `Pl011::write_fifo` (`Meson::put`) with what it is about to write (wrote).
 pub(super) fn writing(b: &[u8]) {
     if ASYNC.load(Ordering::Acquire)
         && !crate::arch::cpu::irqs_enabled()
@@ -744,11 +744,11 @@ fn no_masked_writes() {
 fn state() -> alloc::string::String {
     let c = super::lock();
     alloc::format!(
-        "queued {} drain_asleep {} imsc {:#x} RIS.TX {:?} tx_busy {}",
+        "queued {} drain_asleep {} irq_en {:#x} kick works {} tx_busy {}",
         c.len,
         c.drain_asleep,
-        c.imsc,
-        c.uart.map(|u| u.tx_irq_latched()),
+        c.irq_en,
+        c.kick_works(),
         TX_BUSY.load(Ordering::Relaxed)
     )
 }
@@ -849,7 +849,7 @@ ktest!(
         synchronously(|cpu| {
             crate::sched::spawn_on(cpu, "ktest-sync", || {
                 let _irq = crate::sync::IrqGuard::new();
-                let mut buf = [0; super::FIFO_DEPTH];
+                let mut buf = [0; super::BURST_MAX];
                 let claim = {
                     let mut c = super::lock();
                     c.push(
@@ -1113,12 +1113,12 @@ ktest!(
 // ---- flush and the transmitter's holder -----------------------------------------------------
 
 static HOLDING: AtomicBool = AtomicBool::new(false);
-static HELD: crate::sync::SpinLock<([u8; super::FIFO_DEPTH], usize)> =
-    crate::sync::SpinLock::new(([0; super::FIFO_DEPTH], 0));
+static HELD: crate::sync::SpinLock<([u8; super::BURST_MAX], usize)> =
+    crate::sync::SpinLock::new(([0; super::BURST_MAX], 0));
 
 /// Queues `line` and claims the transmitter with its first burst (kept in [`HELD`]).
-fn hold(line: &[u8]) -> (super::Pl011, [u8; super::FIFO_DEPTH], usize) {
-    let mut buf = [0; super::FIFO_DEPTH];
+fn hold(line: &[u8]) -> (super::Uart, [u8; super::BURST_MAX], usize) {
+    let mut buf = [0; super::BURST_MAX];
     let claim = {
         let mut c = super::lock();
         c.push(line, super::TX_RING);
@@ -1161,7 +1161,7 @@ ktest!(
             while t0.elapsed() < Duration::from_millis(1500) {
                 core::hint::spin_loop();
             }
-            uart.write_fifo(&buf[..n]);
+            uart.write_polled(&buf[..n]);
             TX_BUSY.store(false, Ordering::Release);
         })
         .expect("spawn");
@@ -1224,7 +1224,7 @@ ktest!(
                 while t0.elapsed() < Duration::from_millis(150) {
                     core::hint::spin_loop();
                 }
-                uart.write_fifo(&buf[..n]);
+                uart.write_polled(&buf[..n]);
                 match super::lock().next_burst(&mut buf) {
                     Some((_, k)) => n = k,
                     None => break,

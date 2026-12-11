@@ -40,8 +40,21 @@ libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, 
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standard/hub descriptors, port status, HID
                              report descriptors and report decoding to evdev events, HID usage -> Linux key codes,
-                             the LAN7800 Ethernet chip's bulk framing (`lan78xx`)
-                             (the kernel's DWC2 host stack in `kernel/src/drivers/usb/` uses it)
+                             the LAN7800 Ethernet chip's bulk framing (`lan78xx`) and the pure half of the xHCI
+                             driver (`xhci/`: registers, TRBs, contexts, rings, host-tested against the
+                             specification); the kernel's USB host stack in `kernel/src/drivers/usb/` uses it: the
+                             host-controller interface `hcd.rs`, the Pi's DWC2 behind it (`dwc2_hcd.rs`), and
+                             xHCI (`xhci/`)
+libs/mmc/      vibe-mmc      SD/eMMC protocol (pure library, no alloc): commands, CID/CSD/SCR/EXT_CSD, the SD and
+                             eMMC initialisation sequences, block I/O with stop and busy wait, recovery, the read
+                             self-check, the MBR rule for vibeOS data partitions (type 0xDA) and their first-boot
+                             grow, the Amlogic `meson-gx-mmc` register words; simulated cards in its tests. The
+                             kernel's `drivers/mmc.rs` registers cards with it, behind the Pi's `sdhost.rs` and
+                             the Banana Pi's `meson_mmc.rs`
+libs/gmac/     vibe-gmac     Synopsys DesignWare GMAC 3.70a with Amlogic's glue and the RTL8211F PHY (pure library):
+                             register values, normal descriptors, ring bookkeeping, clause-22 and PHY set-up and
+                             link decoding, tested against a simulated DMA and PHY; the kernel's `drivers/dwmac/`
+                             drives the Banana Pi's wired Ethernet with it
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
                              `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
@@ -130,7 +143,7 @@ firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto 
                              the Bluetooth patch by board; `hwinfo` `board.support`)
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -166,6 +179,46 @@ only on context switch between user threads.
 - Devices: PL011 UART (serial console / log), GIC (v2 and/or v3, whatever HVF + TCG require), ARM generic
   timer, PSCI (power off, reset, secondary CPUs), virtio-mmio transport with virtio-gpu, virtio-input
   (keyboard + tablet), virtio-blk, virtio-rng, virtio-net, PL031 RTC. Later: virtio-sound.
+- A probe uses a device only if its node is available (`Fdt::find_available`: `status` of the node and its
+  ancestors), with the documented Pi exceptions; `no-map` reserved memory is never mapped; a bus without
+  `dma-ranges` has bus address = physical address.
+- The console UART is the one `/chosen/stdout-path` names, of a kind `kernel/src/console/uart.rs` drives:
+  PL011, or the Amlogic UART (`console/meson.rs`, no emulator: see its docs for what it relies on). A tree
+  with no such console means no UART (log history only), never a fallback address. Where the boot tables
+  cannot reach the UART (RAM in its 1 GiB block: the Pi, the BPI-M5) it is mapped as one device page right
+  after the early map is narrowed (`console::early_attach`), so output is live before `mm::init`.
+- Banana Pi BPI-M5 (Amlogic S905X3; work in progress, no QEMU model): booted by mainline U-Boot's `booti`
+  with U-Boot's own device tree; console, entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`),
+  USB, the SD slot and eMMC and wired Ethernet so far. Facts with their sources and what the board showed:
+  `docs/bpi-m5-port.md`, `docs/bpi-m5-usb.md`, `docs/bpi-m5-net-mmc.md`; user guide: `docs/bpi-m5.md`. The same image runs the BPI-M2 Pro (same SoC and USB wiring).
+- USB host controllers (`kernel/src/drivers/usb/mod.rs` picks one per machine: a host-mode DWC2 in the
+  tree, else the DWC3, else a PCI xHCI): the Pi's DWC2; xHCI (`usb/xhci/`) on PCI (QEMU `qemu-xhci`,
+  `cargo xtask run --usb [--usb-disk FILE]`: hub, keyboard, tablet, optional mouse and stick in place of
+  the virtio input devices) and on the Banana Pi's DWC3, which the `dwc3` late-init stage brings up first
+  (`drivers/dwc3.rs`: Amlogic power domain, clock, resets, glue and USB2 PHYs, the hub's GPIOs, the core in
+  host mode; USB 2 speeds only, the USB3 PHY is left alone) and hands over as `dwc3::host()`. The boards'
+  controller memory is not cache-coherent: rings and contexts live in uncached mappings, data goes through
+  bounce buffers with cache maintenance (`xhci=noncoherent` forces that path on QEMU). The bus and class
+  drivers reach a controller only through `usb/hcd.rs`; SuperSpeed hubs are refused (their USB 2 half
+  works).
+- SD cards and eMMC (`kernel/src/drivers/mmc.rs` on `vibe-mmc`): the Pi's SDHOST (`sdhost.rs`) and the
+  Banana Pi's `meson-gx-mmc` (`meson_mmc.rs`: `amlogic,meson-axg-mmc` or U-Boot's
+  `amlogic,meson-sm1-mmc`; the SD slot is `mmc0`, the eMMC `mmc1`; commands complete by interrupt, data
+  goes through a bounce buffer with cache maintenance; after the controller's reset pulse the clock
+  word is written before anything else, or the board hangs). A whole card is read-only; only MBR
+  partitions of type 0xDA are writable (`mmcNpK`, the vibeOS data volume), on the Banana Pi only after
+  a read self-check, and the controller refuses writes outside them; a blank last data partition is
+  grown to the end of the card at first boot. Never touched: the signal voltage, an eMMC's boot areas.
+  Boot argument `mmc=ro,hs,nocd,noreset,phase270,nosd,noemmc` (Banana Pi; `ro`: nothing is written).
+  A `data=mmc…` device that is not there is final: no `/data`, no wait.
+- The Banana Pi's wired Ethernet (`kernel/src/drivers/dwmac/` on `vibe-gmac`; `amlogic,meson-g12a-dwmac`):
+  the `dwmac` stage (before `net`) registers `eth0` with the link down; an `eth` thread then does the
+  bring-up (glue register, MDIO multiplexer, pins, the PHY's reset on GPIOZ_15, RTL8211F set-up, DMA
+  reset, rings in uncached memory, cacheable buffers with cache maintenance) without relying on what
+  U-Boot left, and reads the PHY once a second for link changes: the one deliberate timer in a driver
+  (the PHY's interrupt goes through a GPIO interrupt controller nothing drives). Receive and transmit
+  are interrupt driven like virtio-net's. The speed is always the one the PHY reports (it gives up
+  gigabit by itself on a cable that cannot carry it, after more than 10 s). `dwmac=off|promisc`.
 - PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every
@@ -191,7 +244,8 @@ only on context switch between user threads.
 Small monolithic kernel with a handle-based object model (drivers live in the kernel; policy lives in
 userspace).
 
-- **Memory**: 4 KiB pages, 48-bit VA. Kernel in the upper half (TTBR1) with a direct map of physical RAM;
+- **Memory**: 4 KiB pages, 48-bit VA. Kernel in the upper half (TTBR1) with a direct map of physical RAM
+  (less the device tree's `no-map` reserved memory, which is never mapped);
   each process owns a lower-half address space (TTBR0, ASID-tagged). W^X everywhere; kernel text read-only.
   Physical frames: a buddy allocator (`mm/buddy.rs`, `mm/frame.rs`); user pages come from it directly. Kernel
   pages (heap slabs, page tables, kernel stacks, VMO tree nodes) come from `mm/kpage.rs`: 2 MiB arenas taken at
@@ -302,8 +356,10 @@ userspace).
   readiness batches and `NET_SOCKETS` work in page-sized pieces; loopback segments shrink to a page when no
   larger block is free.
 - **Randomness** (`kernel/src/random.rs`): one kernel CSPRNG (`vibe_crypto::rand::Csprng`, ChaCha20 with
-  fast key erasure) seeded from virtio-rng (`drivers/entropy.rs`) on first use and reseeded at most once a
-  minute; each request expands a one-use key outside the lock. `RANDOM` (160) fills a user buffer
+  fast key erasure) seeded from the machine's entropy source (`drivers/entropy.rs`: virtio-rng, the Pi's
+  `bcm2835_rng`, or the BPI-M5's `meson_rng`: one 32-bit register with no status bit, so every 32 bytes are
+  the SHA-256 of 64 health-checked readings and a generator that looks dead is never registered; its clock
+  gate through `meson_clk`) on first use and reseeded at most once a minute; each request expands a one-use key outside the lock. `RANDOM` (160) fills a user buffer
   (`vibe_rt::random::fill`). It **fails closed**: no entropy source, `UNSUPPORTED`, never weak bytes. Kernel
   code takes randomness from `random::fill`, not from the entropy driver. The network stack gets two separate
   draws: its ISN/port SipHash key and the seed of the generator for values sent in the clear (`vibe_net::rng`).
@@ -402,8 +458,12 @@ userspace).
   open dialog is up the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty
   area keeps the buffers), since a video plane would cover a dialog drawn in the window.
 - **Wallpaper** (`Settings::wallpaper`/`wallpaper_minutes`, keys `wallpaper`/`wallpaper_minutes` in
-  desktop.conf; the board's `wallpaper=` boot option is the default below the file): a built-in one
-  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember; drawn by `vibe_brand::wallpapers`) or a picture
+  desktop.conf; below the file the `wallpaper=` boot option, below that the board's own: `rustpi` on a
+  Raspberry Pi, `banana` on a Banana Pi, by `vibe_brand::Identity` from the hardware report's `board.model`,
+  which also picks the logo, the boot animation and the texts; without a known model `wallpaper=` names the
+  identity): a built-in one
+  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember, RustPi Banana (`banana`); drawn by
+  `vibe_brand::wallpapers`) or a picture
   in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`, `.jpg` or `.jpeg`; nothing
   else, so a client cannot point the compositor at other files; JPEGs are decoded by the VideoCore,
   `vibe_rt::vcodec::decode_jpeg` then `vibe_brand::wallpapers::picture_i420`, so only on a Raspberry Pi: the
@@ -679,6 +739,11 @@ cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release
                              # a blank vibeOS data partition (MBR type 0xda) that the SD driver extends to the end of
                              # the card at first boot (only while blank and last) before it is formatted as /data
 cargo xtask rpi3-flash /dev/sdX   # build it and write it to a removable, unmounted disk (Linux; asks first)
+cargo xtask bpi-m5-sd DIR    # Banana Pi BPI-M5 (WIP): extlinux/extlinux.conf + rustpi/{Image,system.img} for a card
+                             # that already boots mainline U-Boot (docs/bpi-m5.md); U-Boot's own device tree
+cargo xtask bpi-m5-image --bootloader FILE   # BPI-M5 card image rustpi-bpi-m5.img(.gz): the user's boot chain
+                             # (Armbian .img/.img.xz, card dump or u-boot.bin.sd.bin; never in the repo) + FAT32 boot
+                             # partition + a blank vibeOS data partition (type 0xda, grown and formatted at first boot)
 cargo xtask input --pi HOST "move 35 1047; click; type settings; key enter"   # mouse/keyboard for a board built
                              # with --remote-input (compositor debug server, port 7070, no authentication)
 cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222) forwarded; authorizes FILE.pub

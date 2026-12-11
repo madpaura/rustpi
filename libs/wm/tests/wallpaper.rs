@@ -113,7 +113,12 @@ fn pictures_are_loaded_by_the_host() {
 
 #[test]
 fn an_unreadable_picture_gives_way_to_the_default_without_saving() {
-    let mut r = Raw::with(Config { screen: Size::new(320, 200), rustpi: true, wallpaper: "rustpi".into(), ..Config::default() });
+    let mut r = Raw::with(Config {
+        screen: Size::new(320, 200),
+        identity: Some(vibe_brand::Identity::RaspberryPi),
+        wallpaper: "rustpi".into(),
+        ..Config::default()
+    });
     r.wait(100);
     let rustpi = desktop_px(&r);
     r.actions.clear();
@@ -133,6 +138,81 @@ fn an_unreadable_picture_gives_way_to_the_default_without_saving() {
     assert_eq!(desktop_px(&r), rustpi);
     assert_eq!(last_settings(&mut r, c).map(|s| s.wallpaper), Some("rustpi".into()));
     assert!(saved(&mut r).is_empty());
+}
+
+/// The desktop well above the panel (no clock, no shadow): rows 0..120.
+fn upper(r: &Raw) -> Vec<u32> {
+    (0..120).flat_map(|y| (0..320).map(move |x| (x, y))).map(|(x, y)| r.fb.pixel(x, y).unwrap()).collect()
+}
+
+fn banana_raw(wallpaper: &str, dark: bool) -> Raw {
+    let mut r = Raw::with(Config {
+        screen: Size::new(320, 200),
+        identity: Some(vibe_brand::Identity::BananaPi),
+        wallpaper: wallpaper.into(),
+        dark,
+        ..Config::default()
+    });
+    r.wait(100);
+    r
+}
+
+#[test]
+fn a_banana_pi_falls_back_to_its_own_wallpaper() {
+    // An invalid name in the configuration means the board's wallpaper.
+    let r = banana_raw("nope", false);
+    assert_eq!(r.eng.settings().wallpaper, "banana");
+    let banana = upper(&r);
+    // An unreadable picture gives way to the banana too, unsaved.
+    let mut r = banana_raw("lagoon", false);
+    let c = r.client();
+    r.req(c, Request::GetSettings);
+    r.take(c);
+    r.eng.change_setting(Setting::Wallpaper(PIC.into()));
+    r.drain();
+    saved(&mut r);
+    loads(&mut r);
+    r.wait(600);
+    assert!(r.eng.wallpaper_loaded(r.now, PIC, Size::new(320, 200), None));
+    r.drain();
+    r.wait(600);
+    assert_eq!(last_settings(&mut r, c).map(|s| s.wallpaper), Some("banana".into()));
+    assert!(saved(&mut r).is_empty());
+    assert_eq!(upper(&r), banana);
+    // While a picture loads at startup the plain colour is the banana's dark ground, in
+    // either theme.
+    let r = banana_raw(PIC, false);
+    assert_eq!(r.fb.pixel(160, 100).unwrap() & 0xffffff, vibe_brand::palette::FORGE.0 & 0xffffff);
+}
+
+#[test]
+fn the_banana_is_a_builtin_like_the_others() {
+    let mut r = raw();
+    let c = r.client();
+    r.req(c, Request::GetSettings);
+    r.take(c);
+    assert!(r.eng.change_setting(Setting::Wallpaper("rustpi".into())));
+    r.drain();
+    r.wait(600);
+    let rustpi = upper(&r);
+    saved(&mut r);
+    assert!(r.eng.change_setting(Setting::Wallpaper("banana".into())));
+    r.drain();
+    assert_eq!(saved(&mut r), vec![Setting::Wallpaper("banana".into())]);
+    assert_eq!(last_settings(&mut r, c).map(|s| s.wallpaper), Some("banana".into()));
+    assert!(loads(&mut r).is_empty(), "drawn, not loaded");
+    r.wait(600);
+    let banana = upper(&r);
+    assert_ne!(banana, rustpi);
+    // One version for both themes: a theme change leaves the desktop's ground as it is.
+    assert!(r.eng.change_setting(Setting::Dark(true)));
+    r.drain();
+    r.wait(600);
+    assert_eq!(upper(&r), banana);
+    // The slideshow moves to it like to any other.
+    r.eng.rotate_wallpaper("lagoon");
+    r.eng.rotate_wallpaper("banana");
+    assert_eq!(r.eng.settings().wallpaper, "banana");
 }
 
 #[test]

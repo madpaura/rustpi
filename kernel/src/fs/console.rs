@@ -1,9 +1,9 @@
 //! The serial console as a kernel object: a byte stream userspace reads with `FILE_READ`
 //! (non-blocking; wait for `READABLE`) and writes with `FILE_WRITE`.
 //!
-//! Input is interrupt driven: the PL011 RX interrupt drains the UART FIFO into a ring buffer
-//! and asserts `READABLE`. Output goes through the console's transmit ring (`console`),
-//! blocking while it is full. Nothing polls.
+//! Input is interrupt driven: the UART's receive interrupt (PL011 or Amlogic, `console::Kind`)
+//! drains its FIFO into a ring buffer and asserts `READABLE`. Output goes through the console's
+//! transmit ring (`console`), blocking while it is full. Nothing polls.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -79,35 +79,30 @@ impl KernelObject for Console {
     }
 }
 
+/// Receive side first, then the transmit side; again while the transmit side asks for it (an
+/// edge-triggered line shared by both directions: see `console::tx_irq`).
 fn uart_irq(_intid: u32, _ctx: usize) {
-    if let Some(c) = CONSOLE.get() {
-        c.rx();
+    loop {
+        if let Some(c) = CONSOLE.get() {
+            c.rx();
+        }
+        if !crate::console::tx_irq() {
+            break;
+        }
     }
-    crate::console::tx_irq();
 }
 
 /// Finds the console UART's interrupt, creates the console object and enables input. Not when
-/// the Bluetooth driver takes the UART (`bt=on` on a Raspberry Pi): no console object then.
+/// the Bluetooth driver takes the UART (`bt=on` on a Raspberry Pi, whose console is the PL011):
+/// no console object then. Any other console UART stays the console.
 pub fn init() {
-    if crate::drivers::bt::takes_uart() {
-        return;
-    }
     let fdt = dtb::get();
-    let Some(node) = fdt
-        .chosen()
-        .and_then(|c| c.prop_str("stdout-path"))
-        .and_then(|p| p.split(':').next())
-        .and_then(|p| {
-            if p.starts_with('/') {
-                fdt.find_path(p)
-            } else {
-                fdt.alias(p).and_then(|a| fdt.find_path(a))
-            }
-        })
-        .filter(|n| n.is_compatible("arm,pl011"))
-    else {
+    let Some((kind, node)) = crate::console::uart_node(fdt) else {
         return;
     };
+    if kind == crate::console::Kind::Pl011 && crate::drivers::bt::takes_uart() {
+        return;
+    }
     let Some(spec) = crate::dtb::irq_spec(fdt, &node, 0) else {
         return;
     };
@@ -127,7 +122,7 @@ pub fn init() {
     }
     #[cfg(feature = "selftest")]
     INTID.store(spec.intid, core::sync::atomic::Ordering::Relaxed);
-    crate::console::rx_enable();
+    crate::console::rx_enable(spec.intid);
     // With the interrupt available, output can be drained by a thread that sleeps on it.
     crate::console::start_async();
 }

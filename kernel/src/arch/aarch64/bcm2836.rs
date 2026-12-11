@@ -65,7 +65,7 @@ impl Bcm2836 {
             .next()
             .ok_or("BCM2836: local controller has no reg")?;
         let ic = fdt
-            .find_compatible("brcm,bcm2836-armctrl-ic")
+            .find_available("brcm,bcm2836-armctrl-ic")
             .next()
             .ok_or("BCM2836: no armctrl node")?;
         let (apa, alen) = fdt

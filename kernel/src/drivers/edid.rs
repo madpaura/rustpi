@@ -310,7 +310,8 @@ crate::ktest!(
         b1[6] = 4; // 720p60
         b1[7] = 97; // 2160p60
         let s = parse(&[b0, b1]).unwrap();
-        assert_eq!(s.detailed, [(2560, 1440, 59_951)]);
+        // 241.5 MHz / (2720 x 1481) = 59.9507 Hz; the value is truncated, like `refresh_mhz`.
+        assert_eq!(s.detailed, [(2560, 1440, 59_950)]);
         let names =
             |v: Vec<Timing>| -> Vec<(u16, u16)> { v.iter().map(|t| (t.width, t.height)).collect() };
         // The Pi 3's default link limit: 1920x1200 and 1280x800 are not named.
@@ -333,7 +334,8 @@ crate::ktest!(
         assert!(parse(&[[0u8; 128]]).is_none());
         // The table's refresh rates are all 60 Hz.
         for t in &STANDARD {
-            assert!((59_900..=60_100).contains(&t.refresh_mhz()), "{:?}", t);
+            // The window `Supported::has` calls 60 Hz (1680x1050 reduced blanking is 59.883).
+            assert!((59_500..=60_500).contains(&t.refresh_mhz()), "{:?}", t);
         }
     }
 );

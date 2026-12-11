@@ -14,3 +14,7 @@ vibe-tls = { workspace = true }
 vibe-crypto = { workspace = true }
 vibe-flate = { workspace = true }
 vibe-fdt = { workspace = true }
+
+[dev-dependencies]
+# The kernel's card rule, applied to the BPI-M5 image in its tests.
+vibe-mmc = { workspace = true }

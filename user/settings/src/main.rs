@@ -123,6 +123,8 @@ struct SettingsApp {
     bt: bluetooth::BtPage,
     wall: wallpaper::WallPage,
     dialogs: Dialogs<Msg>,
+    /// The board's identity (the About page's logo, the default wallpaper).
+    identity: Option<vibe_brand::Identity>,
 }
 
 impl SettingsApp {
@@ -140,7 +142,8 @@ impl SettingsApp {
         let net = network::NetPage::new(core::mem::take(&mut ids.net), cx);
         let remote = remote::RemotePage::new(core::mem::take(&mut ids.remote), cx);
         let bt = bluetooth::BtPage::new(core::mem::take(&mut ids.bt), cx, net.admin());
-        let wall = wallpaper::WallPage::new(core::mem::take(&mut ids.wall), pages::is_pi(), net.media());
+        let identity = pages::identity();
+        let wall = wallpaper::WallPage::new(core::mem::take(&mut ids.wall), identity, net.media());
         cx.watch_settings(|s| Msg::Settings(s.clone()));
         cx.on_visibility(Msg::Visible);
         let mut a = SettingsApp {
@@ -164,6 +167,7 @@ impl SettingsApp {
             bt,
             wall,
             dialogs: Dialogs::new(),
+            identity,
         };
         a.net.init(ui);
         a.remote.init(ui);
@@ -583,6 +587,7 @@ impl App for SettingsApp {
             Msg::Tile(dark, ev) => self.tile_event(ui, dark, ev),
             Msg::Accent(ev) => self.accent_event(ui, ev),
             Msg::AboutLogo(CanvasEvent::Resized(_)) => {
+                let id = self.identity.unwrap_or(vibe_brand::Identity::RaspberryPi);
                 ui.draw_canvas(self.ids.about_logo, |d| {
                     let s = d.size().w.min(d.size().h) as f32;
                     d.canvas.clear(Color::TRANSPARENT);
@@ -594,7 +599,8 @@ impl App for SettingsApp {
                         },
                         gap: d.theme.colors.surface,
                     };
-                    vibe_brand::draw_logo(
+                    vibe_brand::draw_logo_of(
+                        id,
                         &mut d.canvas,
                         &mut vibe_gfx::Rasterizer::new(),
                         0.0,

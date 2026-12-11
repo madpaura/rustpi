@@ -542,6 +542,10 @@ name = "vibe-gfx"
 version = "0.9.0"
 
 [[package]]
+name = "vibe-gmac"
+version = "0.9.0"
+
+[[package]]
 name = "vibe-html"
 version = "0.9.0"
 dependencies = [
@@ -565,12 +569,18 @@ dependencies = [
  "vibe-crypto",
  "vibe-fdt",
  "vibe-fs",
+ "vibe-gmac",
+ "vibe-mmc",
  "vibe-net",
  "vibe-usb",
 ]
 
 [[package]]
 name = "vibe-mmal"
+version = "0.9.0"
+
+[[package]]
+name = "vibe-mmc"
 version = "0.9.0"
 
 [[package]]
@@ -720,6 +730,7 @@ dependencies = [
  "vibe-fs",
  "vibe-http",
  "vibe-json",
+ "vibe-mmc",
  "vibe-ssh",
  "vibe-tls",
 ]

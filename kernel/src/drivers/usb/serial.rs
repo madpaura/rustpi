@@ -16,8 +16,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use super::bus::control;
-use super::dwc2::{Dwc2, EpType, MAX_XFER, Pid, Target, XferError};
+use super::bus::UsbDevice;
+use super::hcd::{DeviceId, Hcd, PipeId, XferError};
 use crate::drivers::serial::SerialPort;
 use crate::object::SignalState;
 use crate::sync::{Event, SpinLock};
@@ -41,13 +41,15 @@ struct State {
 
 pub struct UsbSerial {
     kind: Kind,
-    hc: &'static Dwc2,
-    ctl: Target,
+    hc: &'static Hcd,
+    dev: DeviceId,
     /// The interface the bulk pipes belong to (FTDI port index, CP210x requests).
     iface: u8,
     multi_port: bool,
-    bulk_in: Target,
-    bulk_out: Target,
+    bulk_in: PipeId,
+    bulk_out: PipeId,
+    /// The bulk-IN endpoint's packet size (an FTDI frames each packet).
+    in_mps: usize,
     state: SpinLock<State>,
     open: AtomicBool,
     gone: AtomicBool,
@@ -78,9 +80,8 @@ pub fn take(n: usize) -> Result<&'static UsbSerial, bool> {
 /// An adapter in use (kept by the bus until the device goes away).
 pub struct Handle(&'static UsbSerial);
 
-/// Sets up the adapter behind control target `t` and gives it a port number. Thread context
-/// (the `usb` thread).
-pub fn attach(hc: &'static Dwc2, t: &Target, cfg: &Configuration, kind: Kind) -> Option<Handle> {
+/// Sets up the adapter `usb` and gives it a port number. Thread context (the `usb` thread).
+pub fn attach(usb: &UsbDevice, cfg: &Configuration, kind: Kind) -> Option<Handle> {
     // The bulk pipes: the data interface's for CDC-ACM, else the first interface with both.
     let iface = cfg.interfaces.iter().flatten().find(|i| {
         let has = |dir_in: bool| {
@@ -100,22 +101,17 @@ pub fn attach(hc: &'static Dwc2, t: &Target, cfg: &Configuration, kind: Kind) ->
             .copied()
     };
     let (ein, eout) = (ep(true)?, ep(false)?);
-    let bulk = |e: vibe_usb::desc::Endpoint| Target {
-        addr: t.addr,
-        ep: e.number(),
-        ep_type: EpType::Bulk,
-        max_packet: e.max_packet,
-        speed: t.speed,
-        tt: t.tt,
-    };
+    let (bulk_in, bulk_out) = (usb.pipe(&ein)?, usb.pipe(&eout)?);
+    let hc = usb.hc;
     let dev: &'static UsbSerial = crate::drivers::virtio::leak(UsbSerial {
         kind,
         hc,
-        ctl: *t,
+        dev: usb.id,
         iface: iface.number,
         multi_port: cfg.interfaces.iter().flatten().count() > 1 && kind == Kind::Ftdi,
-        bulk_in: bulk(ein),
-        bulk_out: bulk(eout),
+        bulk_in,
+        bulk_out,
+        in_mps: ein.max_packet.max(1) as usize,
         state: SpinLock::new(State {
             rx: VecDeque::with_capacity(uabi::QUEUE),
             tx: VecDeque::with_capacity(uabi::QUEUE),
@@ -171,7 +167,7 @@ pub fn detach(h: Handle) {
 impl UsbSerial {
     fn vendor(&self, request_type: u8, request: u8, value: u16, index: u16, data: &mut [u8]) -> Result<(), XferError> {
         let s = Setup { request_type, request, value, index, length: data.len() as u16 };
-        control(self.hc, self.ctl, s, data).map(|_| ())
+        self.hc.control(self.dev, s, data).map(|_| ())
     }
 
     /// FTDI's port index: 0 on single-port chips, the interface (1-based) on the others.
@@ -320,9 +316,8 @@ impl SerialPort for UsbSerial {
 }
 
 fn rx_thread(d: &'static UsbSerial) {
-    let mut buf = alloc::vec![0u8; MAX_XFER.min(4096)];
-    let mut pid = Pid::Data0;
-    let mps = d.bulk_in.max_packet.max(1) as usize;
+    let mut buf = alloc::vec![0u8; d.hc.max_transfer().min(4096)];
+    let mps = d.in_mps;
     loop {
         if d.gone() {
             return;
@@ -337,9 +332,8 @@ fn rx_thread(d: &'static UsbSerial) {
         // An FTDI frames every packet with its two status bytes: take one packet at a time,
         // so each transfer holds exactly one frame (QEMU's model frames a transfer, not a packet).
         let want = if d.kind == Kind::Ftdi { mps } else { buf.len() };
-        match d.hc.transfer(d.bulk_in, true, pid, &mut buf[..want], Duration::from_secs(60)) {
+        match d.hc.transfer(d.bulk_in, &mut buf[..want], Duration::from_secs(60)) {
             Ok(n) => {
-                pid = pid.after(n.div_ceil(mps).max(1));
                 let len = if d.kind == Kind::Ftdi { ftdi::strip_status(&mut buf[..n], mps) } else { n };
                 if len == 0 {
                     continue;
@@ -367,8 +361,6 @@ fn rx_thread(d: &'static UsbSerial) {
 }
 
 fn tx_thread(d: &'static UsbSerial) {
-    let mut pid = Pid::Data0;
-    let mps = d.bulk_out.max_packet.max(1) as usize;
     let mut chunk: Vec<u8> = Vec::with_capacity(TX_CHUNK);
     loop {
         if d.gone() {
@@ -387,8 +379,8 @@ fn tx_thread(d: &'static UsbSerial) {
             if chunk.is_empty() {
                 break;
             }
-            match d.hc.transfer(d.bulk_out, false, pid, &mut chunk, Duration::from_secs(5)) {
-                Ok(n) => pid = pid.after(n.div_ceil(mps).max(1)),
+            match d.hc.transfer(d.bulk_out, &mut chunk, Duration::from_secs(5)) {
+                Ok(_) => {}
                 Err(e) => {
                     if !d.gone() {
                         warn!("usb: serial: send: {:?}", e);

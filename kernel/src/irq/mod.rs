@@ -117,6 +117,18 @@ pub fn set_affinity(intid: u32, cpu: usize) {
     irqchip::get().set_target(intid, cpu);
 }
 
+/// Whether [`set_pending`] works on this machine's interrupt controller.
+pub fn can_set_pending() -> bool {
+    irqchip::try_get().is_some_and(|g| g.can_set_pending())
+}
+
+/// Makes SPI `intid` pending by software: its handler runs as if the device had raised it.
+/// Callable with any lock held and interrupts masked (one register write); `false` if the
+/// controller cannot (or is not set up yet).
+pub fn set_pending(intid: u32) -> bool {
+    irqchip::try_get().is_some_and(|g| g.set_pending(intid))
+}
+
 pub fn send_ipi(cpu: usize, ipi: Ipi) {
     irqchip::get().send_sgi(ipi as u32, cpu);
 }

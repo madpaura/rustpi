@@ -38,7 +38,7 @@ fn regs() -> Option<&'static MmioRegion> {
         return Some(r);
     }
     let fdt = dtb::get();
-    let node = fdt.find_compatible("brcm,bcm2835-gpio").next()?;
+    let node = fdt.find_available("brcm,bcm2835-gpio").next()?;
     let (pa, _) = fdt.translate_reg(&node).next()?;
     let r = match mm::ioremap(pa as usize, 0x100) {
         Ok(r) => r,
@@ -244,7 +244,7 @@ fn irq_ready() -> bool {
     }
     let fdt = dtb::get();
     let ok = fdt
-        .find_compatible("brcm,bcm2835-gpio")
+        .find_available("brcm,bcm2835-gpio")
         .next()
         .and_then(|n| dtb::irq_spec(fdt, &n, 0))
         .is_some_and(|spec| match irq::register_spec(spec, on_irq, 0) {

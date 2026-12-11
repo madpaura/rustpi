@@ -53,6 +53,9 @@ pub fn get() -> Option<&'static Pwm> {
         return p.as_ref();
     }
     let fdt = dtb::get();
+    // `status` deliberately not checked: the firmware's tree has the PWM "disabled" unless an
+    // overlay enables it (Linux's pin choice); opening a channel takes its pin. Pi-only
+    // compatibles.
     let map = |compat: &str, len: usize| {
         let n = fdt.find_compatible(compat).next()?;
         let (pa, _) = fdt.translate_reg(&n).next()?;

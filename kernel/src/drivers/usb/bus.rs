@@ -1,42 +1,72 @@
 //! The USB bus: one kernel thread (`usb`) owns the device tree and does everything that sleeps —
 //! port resets, enumeration, configuration, hub port handling, removal. Interrupt context only
-//! records what changed (the root port, a hub's status-change bitmap) and wakes the thread.
+//! records what changed (a root port, a hub's status-change bitmap) and wakes the thread.
 //!
-//! Enumeration (USB 2.0 ch. 9): reset the port, read the first 8 bytes of the device descriptor
-//! at address 0 to learn the control packet size, assign an address, read the device and
-//! configuration descriptors, select the first configuration, then hand each interface to its
-//! class driver (hub here, HID in [`super::hid`]). One device is at address 0 at a time: the
-//! thread does one enumeration after the other.
+//! Enumeration (USB 2.0 ch. 9) against the host-controller interface ([`super::hcd`]): reset
+//! the port, announce the device to the controller, read the first 8 bytes of the device
+//! descriptor to learn the control packet size and tell the controller (which addresses the
+//! device), read the device and configuration descriptors, declare the configuration's
+//! endpoints, select the first configuration, then hand each interface to its class driver
+//! (hub here, HID in [`super::hid`], ...). The thread does one enumeration after the other.
 //!
 //! Full/low-speed devices behind a high-speed hub are reached through that hub's transaction
-//! translator ([`Target::tt`]): (hub address, port), inherited down through full-speed hubs.
+//! translator ([`Tt`]): (hub, port), inherited down through full-speed hubs.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 
-use super::dwc2::{Dwc2, EpType, Pid, Target, XferError};
+use super::hcd::{
+    self, DeviceId, EndpointDesc, Hcd, HubInfo, NewDevice, PipeId, Route, Speed, Tt, XferError,
+};
 use super::{hid, lan78xx, serial, smsc95xx, storage};
-use crate::sync::{Event, Mutex};
+use crate::sync::Event;
 use crate::{info, sched, warn};
 use vibe_usb::desc::{
-    Configuration, DeviceDescriptor, HubDescriptor, PortStatus, Speed, TransferType, class,
+    Configuration, DeviceDescriptor, Endpoint, HubDescriptor, PortStatus, TransferType, class,
 };
 use vibe_usb::setup::{Setup, desc_type, port_feature};
 
-static ROOT_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Root ports that changed: bit n of word n / 64 is port n; bit 0 means "look at every port".
+static ROOT_CHANGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static WORK: Event = Event::new();
 
-/// Root port changed (interrupt context): look at it in the thread.
-pub fn port_changed() {
-    ROOT_CHANGED.store(true, Ordering::Release);
+/// Root port `port` changed, or some port if `port` is 0. Any context (the controller calls it
+/// from its interrupt handler): the port is looked at in the thread.
+pub fn root_port_changed(port: u8) {
+    ROOT_CHANGED[port as usize / 64].fetch_or(1 << (port % 64), Ordering::AcqRel);
     WORK.set();
 }
 
-const CONTROL_TIMEOUT: Duration = Duration::from_millis(1000);
-/// Largest configuration descriptor read (the controller moves at most a page per transfer).
+/// Largest configuration descriptor read (one transfer of the smallest controller's).
 const MAX_CONFIG: usize = 1024;
+
+/// A configured device as its class drivers see it.
+pub struct UsbDevice {
+    pub hc: &'static Hcd,
+    pub id: DeviceId,
+    /// For the log.
+    pub addr: u8,
+    pub speed: Speed,
+    /// The configuration's pipes, by endpoint address.
+    pipes: Vec<(u8, PipeId)>,
+}
+
+impl UsbDevice {
+    /// One control transfer on endpoint 0. Thread context.
+    pub fn control(&self, setup: Setup, data: &mut [u8]) -> Result<usize, XferError> {
+        self.hc.control(self.id, setup, data)
+    }
+
+    /// The pipe declared for endpoint `e` of the configuration.
+    pub fn pipe(&self, e: &Endpoint) -> Option<PipeId> {
+        self.pipes
+            .iter()
+            .find(|(a, _)| *a == e.address)
+            .map(|(_, p)| *p)
+    }
+}
 
 /// A hub's state shared with its status-change pipe (interrupt context).
 struct HubPipe {
@@ -46,16 +76,15 @@ struct HubPipe {
 
 struct Hub {
     ports: u8,
-    pipe: Option<(usize, Arc<HubPipe>)>,
+    pipe: Option<(PipeId, Arc<HubPipe>)>,
 }
 
 struct Device {
-    addr: u8,
-    speed: Speed,
-    /// (hub address, port) this device hangs off; `None` on the root port.
-    parent: Option<(u8, u8)>,
-    tt: Option<(u8, u8)>,
-    mps0: u16,
+    usb: UsbDevice,
+    route: Route,
+    /// (hub, port) this device hangs off; `None` on a root port.
+    parent: Option<(DeviceId, u8)>,
+    tt: Option<Tt>,
     hub: Option<Hub>,
     hids: Vec<hid::Handle>,
     storage: Vec<storage::Handle>,
@@ -71,44 +100,35 @@ enum Eth {
     Lan78xx(lan78xx::Handle),
 }
 
-impl Device {
-    fn control_target(&self) -> Target {
-        Target {
-            addr: self.addr,
-            ep: 0,
-            ep_type: EpType::Control,
-            max_packet: self.mps0,
-            speed: self.speed,
-            tt: self.tt,
-        }
-    }
-}
-
 struct Manager {
-    hc: &'static Dwc2,
+    hc: &'static Hcd,
     devices: Vec<Device>,
-    /// Bit n: address n in use (0 is the default address, never assigned).
-    addrs: u128,
-    /// Enumeration attempts on the root port since its device was connected.
-    root_tries: u8,
+    /// Enumeration attempts on each root port (index port - 1) since its device was connected.
+    root_tries: Vec<u8>,
 }
 
 /// The thread body: never returns.
-pub fn run(hc: &'static Dwc2) -> ! {
+pub fn run(hc: &'static Hcd) -> ! {
     let mut m = Manager {
         hc,
         devices: Vec::new(),
-        addrs: 1,
-        root_tries: 0,
+        root_tries: alloc::vec![0; hc.root_ports() as usize],
     };
     loop {
         WORK.wait();
         WORK.reset();
-        if ROOT_CHANGED.swap(false, Ordering::AcqRel) {
-            m.root_port();
+        let mut changed = [0u64; 4];
+        for (c, w) in changed.iter_mut().zip(&ROOT_CHANGED) {
+            *c = w.swap(0, Ordering::AcqRel);
+        }
+        let all = changed[0] & 1 != 0;
+        for port in 1..=hc.root_ports() {
+            if all || changed[port as usize / 64] & 1 << (port % 64) != 0 {
+                m.root_port(port);
+            }
         }
         // Hubs whose status-change pipe reported something.
-        let mut todo: Vec<(u8, u32)> = Vec::new();
+        let mut todo: Vec<(DeviceId, u32)> = Vec::new();
         for d in &m.devices {
             if let Some(Hub {
                 pipe: Some((_, p)), ..
@@ -116,7 +136,7 @@ pub fn run(hc: &'static Dwc2) -> ! {
             {
                 let bits = p.changes.swap(0, Ordering::AcqRel);
                 if bits != 0 {
-                    todo.push((d.addr, bits));
+                    todo.push((d.usb.id, bits));
                 }
             }
         }
@@ -130,115 +150,117 @@ pub fn run(hc: &'static Dwc2) -> ! {
     }
 }
 
-/// Control transfers in progress, by device address modulo the array's length (two devices
-/// sharing a slot only wait for each other).
-///
-/// A control transfer is three transfers (setup, data, status) on a device's endpoint 0, and a
-/// device follows the last SETUP it received: two threads talking to one device at once (the
-/// LAN95xx's link thread reading the PHY while the `usb` thread reads its ID) cross their
-/// stages. The loser then waits on NAKs until its timeout, and the device could stop
-/// answering altogether (a dead Ethernet chip after a JTAG boot).
-static CONTROL: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
-
-/// One control transfer: setup, optional data stage, status stage. Thread context: it sleeps,
-/// waiting for any other control transfer to the same device to finish first.
-pub fn control(hc: &Dwc2, t: Target, setup: Setup, data: &mut [u8]) -> Result<usize, XferError> {
-    let _one_at_a_time = CONTROL[t.addr as usize % CONTROL.len()].lock();
-    let mut s = setup.to_bytes();
-    hc.transfer(t, false, Pid::Setup, &mut s, CONTROL_TIMEOUT)?;
-    let len = (setup.length as usize).min(data.len());
-    let mut n = 0;
-    if len > 0 {
-        n = hc.transfer(
-            t,
-            setup.is_in(),
-            Pid::Data1,
-            &mut data[..len],
-            CONTROL_TIMEOUT,
-        )?;
-    }
-    // Status stage: the other direction from the data (IN when there was none).
-    let status_in = len == 0 || !setup.is_in();
-    hc.transfer(t, status_in, Pid::Data1, &mut [], CONTROL_TIMEOUT)?;
-    Ok(n)
-}
-
-/// Polling interval of an interrupt endpoint in milliseconds.
-pub fn interval_ms(speed: Speed, b_interval: u8) -> u32 {
-    match speed {
-        // 2^(bInterval-1) microframes of 125 us.
-        Speed::High => ((1u32 << (b_interval.clamp(1, 16) - 1)) / 8).max(1),
-        _ => (b_interval as u32).max(1),
-    }
-}
-
 impl Manager {
-    fn find(&self, addr: u8) -> Option<&Device> {
-        self.devices.iter().find(|d| d.addr == addr)
+    fn find(&self, id: DeviceId) -> Option<&Device> {
+        self.devices.iter().find(|d| d.usb.id == id)
     }
 
-    fn root_port(&mut self) {
-        let (connected, enabled, _) = self.hc.port_status();
+    /// The device on root port `port`.
+    fn on_root(&self, port: u8) -> Option<DeviceId> {
+        self.devices
+            .iter()
+            .find(|d| d.parent.is_none() && d.route.root_port() == port)
+            .map(|d| d.usb.id)
+    }
+
+    fn root_port(&mut self, port: u8) {
+        let st = self.hc.root_port_status(port);
+        let (connected, enabled) = st.map_or((false, false), |s| (s.connected, s.enabled));
         if (!connected || !enabled)
-            && let Some(root) = self
-                .devices
-                .iter()
-                .find(|d| d.parent.is_none())
-                .map(|d| d.addr)
+            && let Some(root) = self.on_root(port)
         {
             self.remove(root);
         }
+        let tries = &mut self.root_tries[port as usize - 1];
         if !connected {
-            self.root_tries = 0;
+            *tries = 0;
             return;
         }
-        if self.devices.iter().any(|d| d.parent.is_none()) {
+        if self.on_root(port).is_some() {
             return;
         }
         // A device that never answers would otherwise be reset and retried forever (each
         // reset is a port change): three tries per connection.
-        if self.root_tries >= 3 {
+        let tries = &mut self.root_tries[port as usize - 1];
+        if *tries >= 3 {
             return;
         }
-        self.root_tries += 1;
+        *tries += 1;
         // Debounce (USB 2.0 7.1.7.3: 100 ms), then reset.
         sched::sleep(Duration::from_millis(100));
-        self.hc.port_reset();
-        let (connected, enabled, speed) = self.hc.port_status();
-        if !connected || !enabled {
-            warn!("usb: root port not enabled after reset");
+        self.hc.root_port_reset(port);
+        let Some(st) = self
+            .hc
+            .root_port_status(port)
+            .filter(|s| s.connected && s.enabled)
+        else {
+            warn!("usb: {} not enabled after reset", self.root_name(port));
             return;
-        }
-        if self.enumerate(speed, None, None) {
-            self.root_tries = 0;
-        } else if self.root_tries >= 3 {
-            warn!("usb: root port: giving up on this device until it is plugged in again");
-        }
-    }
-
-    fn alloc_addr(&mut self) -> Option<u8> {
-        let free = (!self.addrs).trailing_zeros();
-        (free < 128).then(|| {
-            self.addrs |= 1 << free;
-            free as u8
-        })
-    }
-
-    /// Enumerates and configures the device just reset on `parent`'s port; whether it worked.
-    fn enumerate(&mut self, speed: Speed, parent: Option<(u8, u8)>, tt: Option<(u8, u8)>) -> bool {
-        let hc = self.hc;
-        let mut t = Target {
-            addr: 0,
-            ep: 0,
-            ep_type: EpType::Control,
-            max_packet: 8,
-            speed,
-            tt,
         };
+        if self.enumerate(st.speed, Route::root(port), None, None) {
+            self.root_tries[port as usize - 1] = 0;
+        } else if self.root_tries[port as usize - 1] >= 3 {
+            warn!(
+                "usb: {}: giving up on this device until it is plugged in again",
+                self.root_name(port)
+            );
+        }
+    }
+
+    /// "root port", numbered when the controller has more than one.
+    fn root_name(&self, port: u8) -> alloc::string::String {
+        if self.hc.root_ports() == 1 {
+            alloc::string::String::from("root port")
+        } else {
+            alloc::format!("root port {}", port)
+        }
+    }
+
+    /// Enumerates and configures the device just reset on its port; whether it worked.
+    fn enumerate(
+        &mut self,
+        speed: Speed,
+        route: Route,
+        parent: Option<(DeviceId, u8)>,
+        tt: Option<Tt>,
+    ) -> bool {
+        let hc = self.hc;
+        let id = match hc.new_device(&NewDevice {
+            speed,
+            route,
+            parent,
+            tt,
+        }) {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(
+                    "usb: cannot announce a new {:?}-speed device: {:?}",
+                    speed, e
+                );
+                return false;
+            }
+        };
+        let ok = self.configure(id, speed, route, parent, tt);
+        if !ok {
+            hc.release_device(id);
+        }
+        ok
+    }
+
+    /// [`Manager::enumerate`] once the controller knows the device; the caller releases it on
+    /// failure.
+    fn configure(
+        &mut self,
+        id: DeviceId,
+        speed: Speed,
+        route: Route,
+        parent: Option<(DeviceId, u8)>,
+        tt: Option<Tt>,
+    ) -> bool {
+        let hc = self.hc;
         let mut buf = [0u8; 18];
-        if let Err(e) = control(
-            hc,
-            t,
+        if let Err(e) = hc.control(
+            id,
             Setup::get_descriptor(desc_type::DEVICE, 0, 8),
             &mut buf[..8],
         ) {
@@ -248,82 +270,76 @@ impl Manager {
             );
             return false;
         }
-        let mps0 = match vibe_usb::desc::DeviceDescriptor::max_packet0(&buf[..8]) {
-            Some(m @ (8 | 16 | 32 | 64)) => m as u16,
-            other => {
+        let mps0 = match (DeviceDescriptor::max_packet0(&buf[..8]), speed) {
+            // SuperSpeed: an exponent, always 2^9.
+            (Some(9), Speed::Super | Speed::SuperPlus) => 512,
+            (Some(m @ (8 | 16 | 32 | 64)), Speed::Low | Speed::Full | Speed::High) => m as u16,
+            (other, _) => {
                 warn!("usb: bad control packet size {:?}", other);
                 return false;
             }
         };
-        let Some(addr) = self.alloc_addr() else {
-            warn!("usb: no free address");
-            return false;
-        };
-        t.max_packet = mps0;
-        if let Err(e) = control(hc, t, Setup::set_address(addr), &mut []) {
-            warn!("usb: SET_ADDRESS {}: {:?}", addr, e);
-            self.addrs &= !(1 << addr);
+        // The controller logs why it could not address the device.
+        if hc.set_ep0_max_packet(id, mps0).is_err() {
             return false;
         }
-        // SET_ADDRESS recovery (USB 2.0 9.2.6.3: 2 ms).
-        sched::sleep(Duration::from_millis(10));
-        let mut dev = Device {
-            addr,
-            speed,
-            parent,
-            tt,
-            mps0,
-            hub: None,
-            hids: Vec::new(),
-            storage: Vec::new(),
-            eth: None,
-            serial: None,
-        };
-        t = dev.control_target();
-        let dd = match control(
-            hc,
-            t,
-            Setup::get_descriptor(desc_type::DEVICE, 0, 18),
-            &mut buf,
-        )
-        .ok()
-        .and_then(|n| DeviceDescriptor::parse(&buf[..n]).ok())
+        let addr = hc.address(id).unwrap_or(0);
+        let dd = match hc
+            .control(
+                id,
+                Setup::get_descriptor(desc_type::DEVICE, 0, 18),
+                &mut buf,
+            )
+            .ok()
+            .and_then(|n| DeviceDescriptor::parse(&buf[..n]).ok())
         {
             Some(d) => d,
             None => {
                 warn!("usb: device {}: unreadable device descriptor", addr);
-                self.addrs &= !(1 << addr);
                 return false;
             }
         };
         let mut cfg_buf = alloc::vec![0u8; MAX_CONFIG];
-        let cfg = control(
-            hc,
-            t,
-            Setup::get_descriptor(desc_type::CONFIGURATION, 0, 9),
-            &mut cfg_buf[..9],
-        )
-        .ok()
-        .and_then(|_| Configuration::total_length(&cfg_buf[..9]))
-        .map(|total| (total as usize).clamp(9, MAX_CONFIG))
-        .and_then(|total| {
-            control(
-                hc,
-                t,
-                Setup::get_descriptor(desc_type::CONFIGURATION, 0, total as u16),
-                &mut cfg_buf[..total],
+        let cfg = hc
+            .control(
+                id,
+                Setup::get_descriptor(desc_type::CONFIGURATION, 0, 9),
+                &mut cfg_buf[..9],
             )
             .ok()
-        })
-        .and_then(|n| Configuration::parse(&cfg_buf[..n]).ok());
+            .and_then(|_| Configuration::total_length(&cfg_buf[..9]))
+            .map(|total| (total as usize).clamp(9, MAX_CONFIG))
+            .and_then(|total| {
+                hc.control(
+                    id,
+                    Setup::get_descriptor(desc_type::CONFIGURATION, 0, total as u16),
+                    &mut cfg_buf[..total],
+                )
+                .ok()
+            })
+            .and_then(|n| Configuration::parse(&cfg_buf[..n]).ok());
         let Some(cfg) = cfg else {
             warn!("usb: device {}: unreadable configuration descriptor", addr);
-            self.addrs &= !(1 << addr);
             return false;
         };
-        if let Err(e) = control(hc, t, Setup::set_configuration(cfg.value), &mut []) {
+        // Every bulk and interrupt endpoint of the configuration, declared before it is
+        // selected (an xHCI reserves their bandwidth then).
+        let eps: Vec<EndpointDesc> = cfg
+            .interfaces
+            .iter()
+            .flatten()
+            .flat_map(|i| i.endpoints.iter().flatten())
+            .filter_map(EndpointDesc::from_desc)
+            .collect();
+        let pipes = match hc.configure(id, &eps) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("usb: device {}: endpoints: {:?}", addr, e);
+                return false;
+            }
+        };
+        if let Err(e) = hc.control(id, Setup::set_configuration(cfg.value), &mut []) {
             warn!("usb: device {}: SET_CONFIGURATION: {:?}", addr, e);
-            self.addrs &= !(1 << addr);
             return false;
         }
         crate::hwinfo::set(
@@ -336,44 +352,68 @@ impl Manager {
                 speed
             ),
         );
+        let place = match parent {
+            Some((h, p)) => alloc::format!(
+                ", hub {} port {}",
+                self.find(h).map_or(0, |h| h.usb.addr),
+                p
+            ),
+            None => alloc::format!(", {}", self.root_name(route.root_port())),
+        };
         info!(
             "usb: device {} {:04x}:{:04x} class {:02x} at {:?} speed{}",
-            addr,
-            dd.vendor,
-            dd.product,
-            dd.class,
-            speed,
-            match parent {
-                Some((h, p)) => alloc::format!(", hub {} port {}", h, p),
-                None => alloc::string::String::from(", root port"),
-            }
+            addr, dd.vendor, dd.product, dd.class, speed, place
         );
+        let mut dev = Device {
+            usb: UsbDevice {
+                hc,
+                id,
+                addr,
+                speed,
+                pipes: eps.iter().map(|e| e.address).zip(pipes).collect(),
+            },
+            route,
+            parent,
+            tt,
+            hub: None,
+            hids: Vec::new(),
+            storage: Vec::new(),
+            eth: None,
+            serial: None,
+        };
         let is_hub = dd.class == class::HUB
             || cfg
                 .interfaces
                 .iter()
                 .flatten()
                 .any(|i| i.class == class::HUB);
-        if is_hub {
+        if is_hub && speed >= Speed::Super {
+            // A SuperSpeed hub has its own descriptor (0x2a), port status layout and
+            // SET_HUB_DEPTH: not implemented. Its USB 2 half works on a USB 2 port.
+            info!(
+                "usb: hub {}: SuperSpeed hubs are not supported yet (its USB 2 half is)",
+                addr
+            );
+        } else if is_hub {
             dev.hub = self.hub_attach(&dev, &cfg);
         } else if smsc95xx::matches(dd.vendor, dd.product) {
             if let Some(iface) = cfg.interfaces.iter().flatten().next() {
-                dev.eth = smsc95xx::attach(hc, &dev.control_target(), iface).map(Eth::Smsc);
+                dev.eth = smsc95xx::attach(&dev.usb, iface).map(Eth::Smsc);
             }
         } else if let Some(kind) = vibe_usb::serial::identify(dd.vendor, dd.product, &cfg) {
-            dev.serial = serial::attach(hc, &dev.control_target(), &cfg, kind);
+            dev.serial = serial::attach(&dev.usb, &cfg, kind);
         } else if lan78xx::matches(dd.vendor, dd.product) {
             if let Some(iface) = cfg.interfaces.iter().flatten().next() {
-                dev.eth = lan78xx::attach(hc, &dev.control_target(), iface).map(Eth::Lan78xx);
+                dev.eth = lan78xx::attach(&dev.usb, iface).map(Eth::Lan78xx);
             }
         } else {
             for iface in cfg.interfaces.iter().flatten() {
                 if iface.class == class::HID
-                    && let Some(h) = hid::attach(hc, &dev.control_target(), iface, &dd)
+                    && let Some(h) = hid::attach(&dev.usb, iface, &dd)
                 {
                     dev.hids.push(h);
                 } else if iface.class == 8
-                    && let Some(h) = storage::attach(hc, &dev.control_target(), iface)
+                    && let Some(h) = storage::attach(&dev.usb, iface)
                 {
                     dev.storage.push(h);
                 }
@@ -394,23 +434,36 @@ impl Manager {
     }
 
     fn hub_attach(&self, dev: &Device, cfg: &Configuration) -> Option<Hub> {
-        let hc = self.hc;
-        let t = dev.control_target();
+        let usb = &dev.usb;
         let mut b = [0u8; 71];
-        let hd = match control(hc, t, Setup::hub_descriptor(71), &mut b)
+        let hd = match usb
+            .control(Setup::hub_descriptor(71), &mut b)
             .ok()
             .and_then(|n| HubDescriptor::parse(&b[..n]).ok())
         {
             Some(h) => h,
             None => {
-                warn!("usb: hub {}: unreadable hub descriptor", dev.addr);
+                warn!("usb: hub {}: unreadable hub descriptor", usb.addr);
                 return None;
             }
         };
+        let iface = cfg
+            .interfaces
+            .iter()
+            .flatten()
+            .find(|i| i.class == class::HUB);
+        let info = HubInfo {
+            ports: hd.ports,
+            tt_think_time_bits: hd.tt_think_time_bits(),
+            // Alternate setting 0 is selected: its protocol says whether it is multi-TT.
+            multi_tt: iface.is_some_and(|i| i.protocol == 2),
+        };
+        if let Err(e) = self.hc.set_hub(usb.id, &info) {
+            warn!("usb: hub {}: {:?}", usb.addr, e);
+            return None;
+        }
         for port in 1..=hd.ports as u16 {
-            let _ = control(
-                hc,
-                t,
+            let _ = usb.control(
                 Setup::hub_set_port_feature(port, port_feature::POWER),
                 &mut [],
             );
@@ -425,8 +478,8 @@ impl Manager {
             .flat_map(|i| i.endpoints.iter().flatten())
             .find(|e| e.transfer == TransferType::Interrupt && e.is_in())
             .copied();
-        let Some(ep) = ep else {
-            warn!("usb: hub {}: no status-change endpoint", dev.addr);
+        let Some(pipe_id) = ep.and_then(|e| usb.pipe(&e)) else {
+            warn!("usb: hub {}: no status-change endpoint", usb.addr);
             return Some(Hub {
                 ports: hd.ports,
                 pipe: None,
@@ -435,28 +488,15 @@ impl Manager {
         let pipe = Arc::new(HubPipe {
             changes: AtomicU32::new(0),
         });
-        let target = Target {
-            addr: dev.addr,
-            ep: ep.number(),
-            ep_type: EpType::Interrupt,
-            max_packet: ep.max_packet,
-            speed: dev.speed,
-            tt: dev.tt,
-        };
         let ctx = Arc::as_ptr(&pipe) as usize;
-        let pipe = match hc.start_interrupt_in(
-            target,
-            interval_ms(dev.speed, ep.interval),
-            hub_report,
-            ctx,
-        ) {
-            Ok(c) => Some((c, pipe)),
+        let pipe = match self.hc.start_interrupt_in(pipe_id, 0, hub_report, ctx) {
+            Ok(()) => Some((pipe_id, pipe)),
             Err(e) => {
-                warn!("usb: hub {}: status pipe: {:?}", dev.addr, e);
+                warn!("usb: hub {}: status pipe: {:?}", usb.addr, e);
                 None
             }
         };
-        info!("usb: hub {}: {} ports", dev.addr, hd.ports);
+        info!("usb: hub {}: {} ports", usb.addr, hd.ports);
         Some(Hub {
             ports: hd.ports,
             pipe,
@@ -465,28 +505,25 @@ impl Manager {
 
     fn port_status(&self, hub: &Device, port: u8) -> Option<PortStatus> {
         let mut b = [0u8; 4];
-        control(
-            self.hc,
-            hub.control_target(),
-            Setup::hub_port_status(port as u16),
-            &mut b,
-        )
-        .ok()
-        .and_then(|n| PortStatus::parse(&b[..n]))
+        hub.usb
+            .control(Setup::hub_port_status(port as u16), &mut b)
+            .ok()
+            .and_then(|n| PortStatus::parse(&b[..n]))
     }
 
-    fn hub_port(&mut self, hub_addr: u8, port: u8) {
-        let Some(hub) = self.find(hub_addr) else {
+    fn hub_port(&mut self, hub_id: DeviceId, port: u8) {
+        let Some(hub) = self.find(hub_id) else {
             return;
         };
-        let (hub_speed, hub_tt, t) = (hub.speed, hub.tt, hub.control_target());
+        let (hub_speed, hub_tt, hub_route, hub_addr) =
+            (hub.usb.speed, hub.tt, hub.route, hub.usb.addr);
         let Some(st) = self.port_status(hub, port) else {
             return;
         };
+        let hc = self.hc;
         let clear = |f| {
-            let _ = control(
-                self.hc,
-                t,
+            let _ = hc.control(
+                hub_id,
                 Setup::hub_clear_port_feature(port as u16, f),
                 &mut [],
             );
@@ -506,8 +543,8 @@ impl Manager {
         let child = self
             .devices
             .iter()
-            .find(|d| d.parent == Some((hub_addr, port)))
-            .map(|d| d.addr);
+            .find(|d| d.parent == Some((hub_id, port)))
+            .map(|d| d.usb.id);
         if let Some(c) = child
             && (!st.connected() || st.connection_changed())
         {
@@ -519,21 +556,29 @@ impl Manager {
         if self
             .devices
             .iter()
-            .any(|d| d.parent == Some((hub_addr, port)))
+            .any(|d| d.parent == Some((hub_id, port)))
         {
             return;
         }
+        let Some(route) = hub_route.child(port) else {
+            warn!(
+                "usb: hub {} port {}: more than {} hubs deep",
+                hub_addr,
+                port,
+                hcd::MAX_TIERS
+            );
+            return;
+        };
         sched::sleep(Duration::from_millis(100));
-        let _ = control(
-            self.hc,
-            t,
+        let _ = hc.control(
+            hub_id,
             Setup::hub_set_port_feature(port as u16, port_feature::RESET),
             &mut [],
         );
         let mut st = st;
         for _ in 0..50 {
             sched::sleep(Duration::from_millis(10));
-            let Some(hub) = self.find(hub_addr) else {
+            let Some(hub) = self.find(hub_id) else {
                 return;
             };
             match self.port_status(hub, port) {
@@ -555,32 +600,32 @@ impl Manager {
         }
         // Reset recovery (USB 2.0 7.1.7.5: 10 ms).
         sched::sleep(Duration::from_millis(10));
-        let speed = st.speed();
-        let tt = if hub_speed == Speed::High && speed != Speed::High {
-            Some((hub_addr, port))
+        let speed = Speed::from(st.speed());
+        let tt = if hub_speed == Speed::High && matches!(speed, Speed::Low | Speed::Full) {
+            Some(Tt { hub: hub_id, port })
         } else {
             hub_tt
         };
-        self.enumerate(speed, Some((hub_addr, port)), tt);
+        self.enumerate(speed, route, Some((hub_id, port)), tt);
     }
 
-    /// Removes `addr` and everything below it.
-    fn remove(&mut self, addr: u8) {
-        let children: Vec<u8> = self
+    /// Removes `id` and everything below it.
+    fn remove(&mut self, id: DeviceId) {
+        let children: Vec<DeviceId> = self
             .devices
             .iter()
-            .filter(|d| d.parent.is_some_and(|(h, _)| h == addr))
-            .map(|d| d.addr)
+            .filter(|d| d.parent.is_some_and(|(h, _)| h == id))
+            .map(|d| d.usb.id)
             .collect();
         for c in children {
             self.remove(c);
         }
-        let Some(i) = self.devices.iter().position(|d| d.addr == addr) else {
+        let Some(i) = self.devices.iter().position(|d| d.usb.id == id) else {
             return;
         };
         let d = self.devices.swap_remove(i);
         for h in d.hids {
-            hid::detach(self.hc, h);
+            hid::detach(h);
         }
         for h in d.storage {
             storage::detach(h);
@@ -594,14 +639,16 @@ impl Manager {
             None => {}
         }
         if let Some(Hub {
-            pipe: Some((c, _pipe)),
+            pipe: Some((p, _pipe)),
             ..
         }) = d.hub
         {
             // `_pipe` (the callback's context) is dropped only after the pipe is stopped.
-            self.hc.stop(c);
+            self.hc.stop_interrupt_in(p);
         }
-        self.addrs &= !(1 << addr);
+        // Whatever still runs on the device is cancelled; its handles go stale.
+        self.hc.release_device(id);
+        let addr = d.usb.addr;
         crate::hwinfo::remove_prefix(&alloc::format!("usb.{addr:03}"));
         info!("usb: device {} removed", addr);
     }
@@ -609,7 +656,7 @@ impl Manager {
 
 fn hub_report(ctx: usize, data: Result<&[u8], XferError>) {
     // SAFETY: `ctx` is an `Arc<HubPipe>` kept alive by the hub's `Device` until its pipe is
-    // stopped, after which this is not called (`Dwc2::stop`).
+    // stopped, after which this is not called (`Hcd::stop_interrupt_in`).
     let p = unsafe { &*(ctx as *const HubPipe) };
     match data {
         Ok(bits) => {
@@ -622,7 +669,7 @@ fn hub_report(ctx: usize, data: Result<&[u8], XferError>) {
                 WORK.set();
             }
         }
-        Err(e) => super::dwc2::log_error("hub status pipe", e),
+        Err(e) => hcd::log_error("hub status pipe", e),
     }
 }
 

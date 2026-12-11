@@ -1,4 +1,5 @@
-//! Kernel entropy source (virtio-rng when the machine has one).
+//! Kernel entropy source: virtio-rng, the Raspberry Pi's `bcm2835_rng` or the Banana Pi M5's
+//! `meson_rng`, whichever the machine has (the first to register).
 
 use crate::sync::Once;
 

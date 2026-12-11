@@ -1,0 +1,6 @@
+[package]
+name = "vibe-mmc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
