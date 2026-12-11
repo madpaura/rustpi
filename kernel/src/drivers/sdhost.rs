@@ -360,6 +360,7 @@ pub struct SdCard {
 
 impl SdCard {
     fn transfer(&self, lba: u64, buf: &mut [u8], write: bool) -> Result<(), BlockError> {
+        super::leds::activity();
         // The core clock at its highest while blocks move: the SD clock is divided from it.
         super::bcm2835_clk::hold_max();
         let r = self.transfer_held(lba, buf, write);

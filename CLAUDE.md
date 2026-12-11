@@ -179,7 +179,12 @@ only on context switch between user threads.
   image, which loads `vibeos/kernel` + `vibeos/system.img` from the ESP and passes everything (bootargs from
   `vibeos/cmdline.txt`, initrd, GOP framebuffer, UEFI reservations) in the device tree. EDK2 must expose
   the DT (`-machine virt,acpi=off`); the kernel never parses ACPI. A GPT partition of type vibeOS data
-  (`kernel/src/drivers/partition.rs`) is a data disk like any other.
+  (`kernel/src/drivers/partition.rs`) is a data disk like any other, and so is an MBR partition of type
+  0xDA on a USB disk (`partition::scan_mbr`, named `sda2`; a disk holding a vibe-fs volume itself is never
+  read as a table; a blank last one grows to the disk's end, as the SD card's). `data=a,b` takes the first
+  of a list present at boot, else the first to appear: the Pi card image says `data=mmc0p2,sda2`, so it
+  boots from an SD card or a USB stick (`docs/rpi3-boot.md`: USB and network boot, `rpi3-netboot`,
+  `rpi3-image --bootcode-only`, and the permanent `--program-usb-boot`).
 
 ## Kernel architecture
 
@@ -244,6 +249,13 @@ userspace).
   from the core clock's *maximum* (`bcm2835_clk::core_clock_max_hz`) and the core clock is held there while
   blocks move (`hold_max`): exactly 25 MHz, never above (the old nominal divider reached 40 MHz under load).
   High speed (CMD6, 50 MHz) is not done: the switch's status read failed with a CRC error on the test card.
+  LEDs (`drivers/leds.rs`, from the DT's `gpio-leds`): the Pi 3 B's ACT is the firmware's virtual GPIO (a
+  shared page, `SET_GPIO_VIRTBUF`), PWR an expander line; the B+'s ACT is GPIO 29. Modes off/on/disk/
+  heartbeat/keep (`vibe_abi::led`; ACT disk, PWR keep by default; `actled=`/`pwrled=`; syscall `LED`, 186,
+  no right needed; `/bin/led`); disk activity comes from `leds::activity()` in the SD and USB storage
+  drivers; the `leds` thread sleeps unless something is due. Power button: init's `powerbutton=PIN[,high]`
+  (`user/init/src/button.rs`: an input with pull-up, both edges, held 100 ms, then the clean power-off; the
+  pin is init's from then on).
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied

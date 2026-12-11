@@ -93,9 +93,9 @@ Ethernet during the tests.
 |---|---|---|
 | CPU frequency scaling (lower when idle) | Cooler and less power | **done** |
 | Undervoltage and throttling warnings on screen | Know when the power supply is weak | **done** |
-| ACT/PWR LED control | The green LED as disk activity or a heartbeat | small |
-| Shutdown button on a GPIO | A clean power-off from a button | small |
-| USB boot and network boot | Boot without an SD card (the Pi 3 B supports both) | medium |
+| ACT/PWR LED control | The green LED as disk activity or a heartbeat | **done** (`led`, `actled=`) |
+| Shutdown button on a GPIO | A clean power-off from a button | **done** (`powerbutton=`; a real press untested) |
+| USB boot and network boot | Boot without an SD card (the Pi 3 B supports both) | **done in software** (`docs/rpi3-boot.md`; not yet booted on the board) |
 
 ## Other boards on the same chip family
 

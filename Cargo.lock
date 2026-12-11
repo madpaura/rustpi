@@ -239,6 +239,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "led"
+version = "0.8.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "monitor"
 version = "0.8.0"
 dependencies = [

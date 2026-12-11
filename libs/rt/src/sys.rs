@@ -933,6 +933,10 @@ pub fn pwm_set(h: u32, period_ns: u64, duty_ns: u64) -> Result<u64> {
 
 // ---- UART -----------------------------------------------------------------------------------------
 
+pub fn led(which: u32, mode: u32) -> Result<u64> {
+    ret(raw(sys::LED, which as u64, mode as u64, 0, 0, 0, 0))
+}
+
 pub fn uart_open(port: u32) -> Result<u64> {
     ret(raw(sys::UART_OPEN, port as u64, 0, 0, 0, 0, 0))
 }

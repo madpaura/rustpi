@@ -95,6 +95,8 @@ Every driver below was written for this port, in Rust:
 - A **Raspberry Pi 3 Model B** (the **B+** boots the same card with experimental drivers for its
   WiFi, Bluetooth and Ethernet, not yet run on one: [docs/rpi3-b-plus.md](docs/rpi3-b-plus.md); other
   models are not supported yet)
+- The card image also boots from a **USB stick**, and the boot files can come over the **network**:
+  [docs/rpi3-boot.md](docs/rpi3-boot.md)
 - A microSD card of 1 GB or more (everything on it is erased)
 - An HDMI screen, and a USB keyboard and mouse (Bluetooth ones can be paired later)
 

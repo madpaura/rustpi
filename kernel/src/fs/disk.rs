@@ -2,7 +2,8 @@
 //! [`FileSystem`] / [`Node`] traits.
 //!
 //! # Mount policy (boot, [`mount_data`])
-//! `data=<dev>` on the command line picks the device (`data=none`: no data disk); otherwise
+//! `data=<dev>` on the command line picks the device, or `data=a,b` the first of a list present at
+//! boot, else the first to appear (`data=none`: no data disk); otherwise
 //! every block device is considered in discovery order. A device holding a vibe-fs volume is
 //! mounted (read-only if the device is); a **blank** writable device (both superblock slots
 //! all zeros) is formatted first; anything else (foreign or damaged data) is logged and left
@@ -680,11 +681,13 @@ pub fn mount_data() {
         return;
     }
     let devs: Vec<_> = match want {
-        Some(name) => match block::find(name) {
+        // A list (`data=mmc0p2,sda2`: the card's partition, else a USB stick's, as a card
+        // image booted from either has it): the first one present now.
+        Some(names) => match names.split(',').find_map(block::find) {
             Some(d) => vec![d],
             None => {
                 // It may still appear (a USB stick): `device_added` mounts it then.
-                info!("fs: data={}: not present (yet)", name);
+                info!("fs: data={}: not present (yet)", names);
                 return;
             }
         },
@@ -710,7 +713,7 @@ pub fn device_added(dev: Arc<dyn block::BlockDevice>) {
     }
     match bootargs::value("data") {
         Some("none") => return,
-        Some(name) if name != dev.name() => return,
+        Some(names) if !names.split(',').any(|n| n == dev.name()) => return,
         _ => {}
     }
     try_mount(dev);

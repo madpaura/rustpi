@@ -42,6 +42,7 @@ pub mod fw_cfg;
 #[cfg(feature = "selftest")]
 mod gfxdemo;
 pub mod input;
+pub mod leds;
 pub mod lfb;
 pub mod net;
 pub mod observer;

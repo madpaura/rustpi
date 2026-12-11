@@ -24,7 +24,9 @@ pub const BOOT_MIB: u32 = 128;
 pub const DATA_MIB: u32 = 64;
 
 /// The command line of a card: the RustPi look, Bluetooth on, `/data` on the card itself.
-pub const CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=mmc0p2 bt=on";
+/// `data=mmc0p2,sda2`: the card's data partition, or with no card (booted from a USB stick or
+/// the network) the stick's: the same image boots from an SD card or a USB stick.
+pub const CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=mmc0p2,sda2 bt=on";
 
 /// The boot firmware files, relative to `firmware/rpi3/boot`.
 pub const BOOT_FILES: [&str; 7] = [
@@ -44,7 +46,8 @@ RustPi - an OS for the Raspberry Pi 3 Model B, written in Rust.
 https://github.com/madpaura/rustpi
 
 This is the card's boot partition. cmdline.txt holds the kernel's options:
-  data=mmc0p2   /data on this card's second partition (data=sda: a USB stick instead)
+  data=mmc0p2,sda2  /data on this card's second partition, or a USB stick's when the board
+                booted from the stick (the same image boots from either; data=sda: a whole stick)
   bt=on         Bluetooth keyboards and mice (bt=off to leave it off)
 The firmware files (bootcode.bin, start.elf, fixup.dat, *.dtb, overlays/) are Raspberry Pi's,
 under LICENCE.broadcom.
@@ -62,6 +65,7 @@ pub fn image(
     cmdline: &str,
     boot_firmware: &Path,
     jtag: bool,
+    program_usb_boot: bool,
 ) -> Result<Vec<u8>, String> {
     let boot_sectors = BOOT_MIB << 11;
     let data_start = BOOT_START + boot_sectors;
@@ -78,11 +82,16 @@ pub fn image(
         fat.add(f, d)?;
     }
     // `--jtag`: the JTAG pins (GPIO 22-27) on, for `rpi3-jtag log`/`gdb` on a card boot.
-    let config = if jtag {
+    let mut config = if jtag {
         crate::rpi3::CONFIG_TXT.replace("arm_64bit=1\n", "arm_64bit=1\nenable_jtag_gpio=1\n")
     } else {
         String::from(crate::rpi3::CONFIG_TXT)
     };
+    if program_usb_boot {
+        // Pi 3 Model B: sets the one-time-programmable bit that lets the boot ROM try USB and
+        // the network when there is no card. Permanent; the SD card still comes first.
+        config.push_str("program_usb_boot_mode=1\n");
+    }
     fat.add("config.txt", config.into_bytes())?;
     fat.add("cmdline.txt", format!("{cmdline}\n").into_bytes())?;
     fat.add("kernel8.img", kernel.to_vec())?;
@@ -108,6 +117,58 @@ pub fn image(
     let off = BOOT_START as usize * 512;
     img[off..off + vol.len()].copy_from_slice(&vol);
     Ok(img)
+}
+
+/// A card holding only the boot ROM's next stage (`bootcode.bin`) and an empty `timeout`
+/// file: a Pi 3 Model B with it boots from a USB stick or the network, the way a B+ does on its
+/// own, without changing the board's one-time-programmable memory (Raspberry Pi's
+/// "bootcode.bin-only" method).
+pub fn bootcode_image(boot_firmware: &Path) -> Result<Vec<u8>, String> {
+    let p = boot_firmware.join("bootcode.bin");
+    let code = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let sectors = BOOT_MIB << 11;
+    let mut fat = crate::fat::Builder::new(sectors as u64 * 512, BOOT_START, "RPIBOOT");
+    fat.add("bootcode.bin", code)?;
+    fat.add("timeout", Vec::new())?;
+    fat.add(
+        "README.txt",
+        b"RustPi: this card only starts the Pi 3's boot from a USB stick or the network.\n".to_vec(),
+    )?;
+    let (vol, _) = fat.build()?;
+    let mut img = vec![0u8; (BOOT_START + sectors) as usize * 512];
+    img[440..444].copy_from_slice(b"RPi3");
+    let e = 446;
+    img[e + 1..e + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    img[e + 4] = 0x0c;
+    img[e + 5..e + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    img[e + 8..e + 12].copy_from_slice(&BOOT_START.to_le_bytes());
+    img[e + 12..e + 16].copy_from_slice(&sectors.to_le_bytes());
+    img[510] = 0x55;
+    img[511] = 0xaa;
+    let off = BOOT_START as usize * 512;
+    img[off..off + vol.len()].copy_from_slice(&vol);
+    Ok(img)
+}
+
+/// The files a Pi fetches over TFTP to boot from the network: the boot firmware, `config.txt`,
+/// `cmdline.txt`, the kernel and the system image, written into `dir` (created).
+pub fn netboot_dir(dir: &Path, kernel: &[u8], system: &[u8], cmdline: &str, boot_firmware: &Path) -> Result<(), String> {
+    let put = |name: &str, data: &[u8]| {
+        let p = dir.join(name);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    for f in BOOT_FILES {
+        let p = boot_firmware.join(f);
+        let d = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        put(f, &d)?;
+    }
+    put("config.txt", crate::rpi3::CONFIG_TXT.as_bytes())?;
+    put("cmdline.txt", format!("{cmdline}\n").as_bytes())?;
+    put("kernel8.img", kernel)?;
+    put("system.img", system)
 }
 
 /// Writes `img` to `path` and a gzip copy beside it (`path.gz`); returns that path.
@@ -293,6 +354,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usb_and_network_boot() {
+        let dir = std::env::temp_dir().join(format!("rpi3card-boot-test-{}", std::process::id()));
+        for f in BOOT_FILES {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f.as_bytes()).unwrap();
+        }
+        // The command line takes the card's data partition, else a stick's.
+        assert!(CMDLINE.contains("data=mmc0p2,sda2"));
+        // The one-time USB boot switch only when asked.
+        let otp = image(b"K", &[1u8; 100], CMDLINE, &dir, false, true).unwrap();
+        let plain = image(b"K", &[1u8; 100], CMDLINE, &dir, false, false).unwrap();
+        let data = (BOOT_START as usize + (BOOT_MIB as usize) * 2048) * 512;
+        let config = |img: &[u8]| {
+            let r = crate::fat::Reader::new(&img[BOOT_START as usize * 512..data]).unwrap();
+            String::from_utf8(r.read("/config.txt").unwrap()).unwrap()
+        };
+        assert!(config(&otp).contains("program_usb_boot_mode=1"));
+        assert!(!config(&plain).contains("program_usb_boot_mode"));
+        // The bootcode-only card: bootcode.bin and `timeout`, nothing to boot by itself.
+        let bc = bootcode_image(&dir).unwrap();
+        assert_eq!(bc[510..512], [0x55, 0xaa]);
+        let r = crate::fat::Reader::new(&bc[BOOT_START as usize * 512..]).unwrap();
+        assert_eq!(r.read("/bootcode.bin").unwrap(), b"bootcode.bin");
+        assert_eq!(r.read("/timeout").unwrap(), b"");
+        assert!(r.read("/kernel8.img").is_err());
+        // The netboot directory: every file the firmware asks for.
+        let tftp = dir.join("tftp");
+        netboot_dir(&tftp, b"KERNEL", b"SYSTEM", "data=sda2", &dir).unwrap();
+        for f in BOOT_FILES.iter().copied().chain(["config.txt", "cmdline.txt", "kernel8.img", "system.img"]) {
+            assert!(tftp.join(f).is_file(), "{f}");
+        }
+        assert_eq!(std::fs::read_to_string(tftp.join("cmdline.txt")).unwrap(), "data=sda2\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn layout() {
         let dir = std::env::temp_dir().join(format!("rpi3card-test-{}", std::process::id()));
         for f in BOOT_FILES {
@@ -300,8 +398,8 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, f.as_bytes()).unwrap();
         }
-        let img = image(b"KERNEL", &[7u8; 5000], CMDLINE, &dir, false).unwrap();
-        let jtag = image(b"KERNEL", &[7u8; 5000], CMDLINE, &dir, true).unwrap();
+        let img = image(b"KERNEL", &[7u8; 5000], CMDLINE, &dir, false, false).unwrap();
+        let jtag = image(b"KERNEL", &[7u8; 5000], CMDLINE, &dir, true, false).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(img.len(), (4 + BOOT_MIB as usize + DATA_MIB as usize) << 20);
         assert_eq!(img[510..512], [0x55, 0xaa]);

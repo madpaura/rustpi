@@ -147,6 +147,7 @@ pub fn name(nr: u64) -> &'static str {
         sys::UART_READ => "uart_read",
         sys::UART_WRITE => "uart_write",
         sys::UART_PENDING => "uart_pending",
+        sys::LED => "led",
         _ => "?",
     }
 }

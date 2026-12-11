@@ -15,6 +15,7 @@ Pi, and how it all works underneath.
 - [I2C](#i2c)
 - [SPI](#spi)
 - [UART](#uart) (and [USB serial adapters](#usb-serial-adapters))
+- [The board's LEDs](#the-boards-leds), [a power button](#a-power-button)
 - [A real-time clock](#a-real-time-clock)
 - [Building and running your program](#building-and-running-your-program)
 - [Errors](#errors)
@@ -555,6 +556,31 @@ controller: `set`, `get`, `info` and ownership work. QEMU does not model the pul
 the GPIO interrupt, so pulls read 0 and `watch` returns `UNSUPPORTED`. On QEMU's default
 `virt` machine there is no GPIO at all: every call returns `UNSUPPORTED`, which a program
 should handle (`gpio::available()`).
+
+## The board's LEDs
+
+The green **ACT** LED shows disk activity by default and the red **PWR** LED stays as the
+firmware set it. Change them from the shell or a program (until the next boot), or for every
+boot with `actled=` / `pwrled=` in the card's `cmdline.txt`:
+
+```sh
+led                     # both, and their modes
+led act heartbeat       # off | on | disk | heartbeat | keep
+led pwr off
+```
+
+```rust
+vibe_rt::led::set(vibe_rt::led::ACT, vibe_rt::led::MODE_HEARTBEAT)?;
+```
+
+## A power button
+
+A push button between a header pin and ground powers RustPi off cleanly (as `poweroff`: `/data`
+is written out first) when `powerbutton=PIN` is on the kernel command line (the card's
+`cmdline.txt`). Hold it for a tenth of a second. GPIO 3 (pin 5, ground next to it on pin 6) is
+the usual choice: a halted Pi 3 also starts again when GPIO 3 is pulled low, so one button turns
+it off and on. While it is the power button, that pin is not available to programs: GPIO 3 is
+I2C's SDA, so no I2C (nor the clock chip) then. A button to 3.3 V instead: `powerbutton=PIN,high`.
 
 ## Errors
 

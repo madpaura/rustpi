@@ -83,6 +83,11 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::VC_OPEN..=sys::VC_BUFFER => super::vc::call(nr, a),
         sys::GPIO_OPEN..=sys::GPIO_INFO => super::gpio::call(nr, a),
         sys::I2C_OPEN..=sys::UART_PENDING => super::bus::call(nr, a),
+        sys::LED => {
+            let which = u32::try_from(a[0]).map_err(|_| Error::INVALID)?;
+            let mode = u32::try_from(a[1]).map_err(|_| Error::INVALID)?;
+            crate::drivers::leds::set(which, mode).map(u64::from)
+        }
         _ => Err(Error::NOSYS),
     }
 }

@@ -110,6 +110,7 @@ pub mod thread;
 pub mod time;
 pub mod tls;
 pub mod tty;
+pub mod led;
 pub mod uart;
 pub mod version;
 pub mod vmo;

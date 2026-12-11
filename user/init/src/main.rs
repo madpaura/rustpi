@@ -52,6 +52,8 @@
 
 extern crate alloc;
 
+mod button;
+
 use alloc::vec::Vec;
 
 use vibe_rt::abi::{obj, rights, signals};
@@ -482,10 +484,15 @@ fn main() {
     if shell.is_none() && session.as_ref().is_none_or(|s| s.proc.is_none()) {
         println!("init: nothing to run; idle");
     }
+    // A power button on a header pin, when the command line names one.
+    let mut button = button::Button::open(value(&args, "powerbutton"));
     // Reap: the shell ending powers off; a session ending is restarted; sshd is served.
     let mut items = Vec::new();
     loop {
         items.clear();
+        if let Some(b) = &button {
+            items.push(b.wait_item());
+        }
         if let Some(sh) = &shell {
             items.push(wait_item(sh, signals::TERMINATED));
         }
@@ -499,7 +506,10 @@ fn main() {
             vibe_rt::time::sleep(Duration::from_secs(3600));
             continue;
         }
-        let deadline = sshd.as_ref().and_then(|m| m.deadline());
+        let deadline = [sshd.as_ref().and_then(|m| m.deadline()), button.as_ref().and_then(|b| b.deadline())]
+            .into_iter()
+            .flatten()
+            .min();
         match handle::wait_many(&mut items, deadline) {
             Ok(_) | Err(vibe_rt::Error::TIMED_OUT) => {}
             Err(e) => {
@@ -531,8 +541,15 @@ fn main() {
                 continue;
             }
         }
+        if let Some(b) = button.as_mut()
+            && b.service(Instant::now())
+        {
+            println!("init: power button pressed, powering off");
+            poweroff(root);
+        }
+        let first = button.is_some() as usize;
         if let Some(sh) = &shell
-            && items[0].observed & signals::TERMINATED != 0
+            && items.get(first).is_some_and(|it| it.observed & signals::TERMINATED != 0)
         {
             let code = sh.try_wait().ok().flatten().unwrap_or(0);
             println!("init: shell exited with {}, powering off", code);

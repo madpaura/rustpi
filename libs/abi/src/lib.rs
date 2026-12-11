@@ -628,9 +628,13 @@ pub mod sys {
     pub const UART_WRITE: u64 = 184;
     /// `uart_pending(h) -> n`. Bytes queued or in the transmitter, not yet on the wire.
     pub const UART_PENDING: u64 = 185;
+    /// `led(which, mode) -> previous mode`: the board's LED `which` (`led::ACT`, `led::PWR`) to
+    /// `mode` (`led::MODE_*`; `led::QUERY` only reads it). No right needed (as GPIO: chosen).
+    /// Errors: `NOT_FOUND` (no such LED here: QEMU `virt`), `INVALID`.
+    pub const LED: u64 = 186;
 
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 186;
+    pub const COUNT: u64 = 187;
 }
 
 /// UART (`sys::UART_*`).
@@ -1614,6 +1618,23 @@ const _: () = assert!(
         && core::mem::size_of::<BtDevice>() == 48
         && core::mem::size_of::<BtStatus>() == 40
 );
+
+/// The board's LEDs (`sys::LED`).
+pub mod led {
+    /// The green activity LED.
+    pub const ACT: u32 = 0;
+    /// The red power LED.
+    pub const PWR: u32 = 1;
+    pub const MODE_OFF: u8 = 0;
+    pub const MODE_ON: u8 = 1;
+    /// Lit while blocks move (SD card, USB storage), plus 50 ms.
+    pub const MODE_DISK: u8 = 2;
+    pub const MODE_HEARTBEAT: u8 = 3;
+    /// As the firmware left it (PWR's default).
+    pub const MODE_KEEP: u8 = 4;
+    /// `mode` argument: change nothing, return the mode.
+    pub const QUERY: u32 = 0xff;
+}
 
 pub mod wifi {
     pub const OP_SCAN: u32 = 1;
