@@ -345,8 +345,13 @@ userspace).
   compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
 - **Video** (`vibe_proto` `VideoQuery`/`VideoBuffer`/`VideoShow`/`VideoStop`, `vibe_app::Context::video_*`):
   a client registers `VC_BUFFER` pictures and shows one per frame in an area of its window; the compositor
-  leaves that area transparent while the window is whole and still, and puts the topmost videos on the
-  display's video planes. The Video app decodes into them (zero copy, no CPU per picture) and falls back to
+  puts the topmost videos of windows that are whole and still on the display's video planes, and in that
+  area shows the client's own pixels with their alpha (`Window::video_alpha`: transparent shows the
+  picture, translucent is the client's controls over it, blended by the display; elsewhere a window's
+  pixels are made opaque). Planes move only with a presented frame (`frame()` returning true), so a
+  dragged window and its picture stay together. A mode change (fullscreen, maximize, back) places the
+  picture itself until the client draws at the new size (`Window::video_refit`: the area it had at that
+  size before, else letterboxed in the content), the area fully transparent meanwhile. The Video app decodes into them (zero copy, no CPU per picture) and falls back to
   converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default, 128 on
   the RustPi card: 1080p takes ~30 MiB, 720p ~16) limits the decoders: the app asks it (`GCMD`
   `get_mem reloc`) and refuses a video that would not fit, since a starved decoder blocks the
@@ -364,6 +369,12 @@ userspace).
   value of each measurement; a change under 3 % is noise and not coloured).
 - **Panel meters**: clicking the CPU/memory gauges starts the System Monitor as the launcher does (the
   apps-list entry for `/bin/monitor`: `single`, so an open one comes forward).
+- **Accent colour** (`Settings::accent`, an index into `vibe_proto::ACCENTS`: teal (default), blue, purple,
+  pink, red, orange, yellow, green, graphite; key `accent` in desktop.conf; Settings -> Appearance, a row of
+  swatches): the colours are `vibe_ui::ACCENTS` (a light and a dark variant each), applied by
+  `Theme::with_accent` (hover, pressed, soft and on-accent derived; teal is the presets' own palette). It
+  rides on `Welcome` and `ThemeChanged`, so the shell and every app recolour at once
+  (`vibe_app::theme(fonts, dark, accent)`); `libs/ui/tests/accent.rs` checks the contrasts.
 - **Window style** (`Settings::window_style`, key `window_style` in desktop.conf, Settings -> Appearance):
   Lagoon (default) or Bay. Bay (`Look::is_bay`; title bar height and borders are Lagoon's, the work area
   is not: switching re-fits maximized/tiled windows) has round controls on the left and centred titles, a
@@ -381,10 +392,15 @@ userspace).
   compositor calls `wifi::set_power` with its root resource reduced to `NET_ADMIN`), the network, signal
   and address; the wired one the cable's state; both open Settings at its Network page
   (`HostAction::LaunchWith`: the entry's command and grants, the engine's own fixed arguments).
-- **Video app**: a click plays/pauses (after the double-click interval), a double click or F toggles
-  fullscreen (`Context::set_fullscreen`; the controls hide), Escape leaves it; while the open dialog is up
-  the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty area keeps the
-  buffers), since a video plane would cover a dialog drawn in the window.
+- **Video app**: the picture fills the window; the controls (`user/video/src/overlay.rs`: progress bar,
+  play/pause, mute, time, open, fullscreen, the title) are drawn over it, translucent, and fade after
+  2.5 s of playing (never while paused or pointed at; the pointer hides with them in fullscreen,
+  `Ui::set_canvas_cursor`). A click plays/pauses (after the double-click interval), a double click or F
+  toggles fullscreen (`Context::set_fullscreen`), Escape leaves it; the bar seeks where it is let go.
+  Keys: Space/K, Left/Right 5 s, J/L 10 s, Home/End, 0..9 tenths, Up/Down volume, M mute, O output,
+  Ctrl+O open, `?` the list; a sign in the middle confirms play, pause, seeks and the volume. While the
+  open dialog is up the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty
+  area keeps the buffers), since a video plane would cover a dialog drawn in the window.
 - **Wallpaper** (`Settings::wallpaper`/`wallpaper_minutes`, keys `wallpaper`/`wallpaper_minutes` in
   desktop.conf; the board's `wallpaper=` boot option is the default below the file): a built-in one
   (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember; drawn by `vibe_brand::wallpapers`) or a picture

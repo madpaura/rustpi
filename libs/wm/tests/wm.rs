@@ -428,7 +428,7 @@ fn quick_menu_power_and_theme() {
     r.tap(KEY_DOWN);
     r.tap(KEY_ENTER);
     assert!(r.eng.dark());
-    assert!(r.take(c).contains(&Event::ThemeChanged { dark: true }));
+    assert!(r.take(c).contains(&Event::ThemeChanged { dark: true, accent: 0 }));
     // Last item: shut down.
     r.tap(KEY_UP);
     r.tap(KEY_ENTER);
@@ -783,4 +783,74 @@ fn bay_top_bar_and_dock() {
     let w2 = r.eng.work_area();
     assert_eq!(w2.y, 0);
     assert_eq!(r.info(b, 1).frame.y, 0);
+}
+
+#[test]
+fn video_keeps_its_place_while_a_window_changes_mode() {
+    let mut r = Raw::new();
+    r.eng.set_video_plane(true);
+    let c = r.client();
+    let (w, h) = r.window(c, 1, 960, 600);
+    let show = |r: &mut Raw, area: vibe_proto::Rect| {
+        let crop = vibe_proto::Rect::new(0, 0, 1920, 1080);
+        r.req(c, Request::VideoShow { window: 1, index: 0, area, crop });
+        r.frame();
+    };
+    // The app letterboxes the picture above a 48-pixel row of controls.
+    let normal = vibe_proto::Rect::new(0, 6, w as i32, 540);
+    show(&mut r, normal);
+    r.wait(300); // the opening animation (no video plane while a window animates)
+    let at = r.info(c, 1).content;
+    let dst = |r: &Raw| r.eng.video_out(4).first().map(|v| v.dst);
+    assert_eq!(dst(&r), Some(Rect::new(at.x, at.y + 6, w as i32, 540)));
+
+    // Fullscreen: until the app has drawn at the new size, the picture fills the screen's
+    // width, letterboxed, rather than sitting at its old size in the corner.
+    r.req(c, Request::SetFullscreen { window: 1, on: true });
+    r.frame();
+    assert_eq!(dst(&r), Some(Rect::new(0, 40, 1280, 720)));
+    // Pictures keep coming with the old area meanwhile: the interim place holds.
+    show(&mut r, normal);
+    assert_eq!(dst(&r), Some(Rect::new(0, 40, 1280, 720)));
+    // The app draws at its new size (controls hidden) and says where the picture goes.
+    let (fw, fh) = r.last_configure(c, 1).unwrap();
+    show(&mut r, vibe_proto::Rect::new(0, 40, 1280, 720));
+    r.show(c, 1, fw, fh, 0xFF00_0000);
+    r.frame();
+    assert_eq!(dst(&r), Some(Rect::new(0, 40, 1280, 720)));
+
+    // Back: the place it had at that size before, at once.
+    r.req(c, Request::SetFullscreen { window: 1, on: false });
+    r.wait(300);
+    let at = r.info(c, 1).content;
+    assert_eq!((at.w as u32, at.h as u32), (w, h));
+    assert_eq!(dst(&r), Some(Rect::new(at.x, at.y + 6, w as i32, 540)));
+    show(&mut r, normal);
+    r.show(c, 1, w, h, 0xFF00_0000);
+    r.frame();
+    assert_eq!(dst(&r), Some(Rect::new(at.x, at.y + 6, w as i32, 540)));
+}
+
+#[test]
+fn an_apps_translucent_pixels_show_over_its_video() {
+    let mut r = Raw::new();
+    r.eng.set_video_plane(true);
+    let c = r.client();
+    let (w, h) = r.window(c, 1, 640, 400);
+    r.wait(300);
+    let area = vibe_proto::Rect::new(0, 0, w as i32, h as i32 - 40);
+    let crop = vibe_proto::Rect::new(0, 0, 1280, 720);
+    r.req(c, Request::VideoShow { window: 1, index: 0, area, crop });
+    // Half-transparent black (premultiplied) everywhere: over the picture it stays so (the
+    // display blends it over the video plane); below the area it is made opaque.
+    r.show(c, 1, w, h, 0x8000_0000);
+    r.wait(50);
+    let at = r.info(c, 1).content;
+    let px = |r: &Raw, x: i32, y: i32| r.fb.pixel(x, y).unwrap();
+    assert_eq!(px(&r, at.x + 20, at.y + 20), 0x8000_0000);
+    assert_eq!(px(&r, at.x + 20, at.bottom() - 10) >> 24, 0xff);
+    // Fully transparent pixels show the picture itself.
+    r.show(c, 1, w, h, 0);
+    r.wait(50);
+    assert_eq!(px(&r, at.x + 20, at.y + 20), 0);
 }

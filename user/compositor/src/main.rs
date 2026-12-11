@@ -317,6 +317,7 @@ fn main() -> i32 {
         wallpaper: settings.wallpaper.clone(),
         wallpaper_minutes: settings.wallpaper_minutes,
         window_style: settings.window_style,
+        accent: settings.accent,
         dock_pins: settings.dock_pins.clone(),
         apps: if opts.rustpi {
             // The About entry opens "About RustPi" there.
@@ -484,8 +485,12 @@ impl Compositor {
             let (now_ns, now) = self.now();
             self.periodic(now);
             self.eng.tick(now);
-            self.frame(now);
-            self.sync_video();
+            // The video planes move with the frame that shows their windows' new places: while
+            // a frame waits (the last one not on screen yet, or the frame interval), a moved
+            // window's picture would run ahead of it (a drag).
+            if self.frame(now) {
+                self.sync_video();
+            }
             self.flush_outputs(now);
             let requested = self.arm_timer(now_ns);
             if let Err(e) = self.wait() {
@@ -640,9 +645,15 @@ impl Compositor {
     }
 
     /// Renders and presents a frame if one is due and the previous one has completed.
-    fn frame(&mut self, now: u64) {
-        if self.in_flight.is_some() || !self.eng.frame_due(now) {
-            return;
+    /// Renders and presents a frame if one is due. Returns false while a frame waits to be
+    /// drawn (the last one is not on screen yet, or the frame interval has not passed), true
+    /// once one was presented or nothing needed drawing.
+    fn frame(&mut self, now: u64) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        if !self.eng.frame_due(now) {
+            return !self.eng.wants_frame();
         }
         // Does this frame show a client's answer to the pending key press?
         let key = self
@@ -656,7 +667,7 @@ impl Compositor {
             self.fb.stride(),
         );
         let Some(mut canvas) = Canvas::new(self.fb.pixels(), w, h, stride) else {
-            return;
+            return true;
         };
         let damage = self.eng.render(now, &mut canvas);
         let t1 = Instant::now().as_nanos();
@@ -673,7 +684,7 @@ impl Compositor {
             }
         }
         if self.rects.is_empty() {
-            return;
+            return true;
         }
         if let Some(p) = &mut self.theme_probe
             && p.waiting.is_empty()
@@ -702,6 +713,7 @@ impl Compositor {
             p.render_max = p.render_max.max(t1 - t0);
             p.pixels += damage.area();
         }
+        true
     }
 
     /// Puts what the engine wants on the display's video planes, when that changed.

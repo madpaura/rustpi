@@ -219,7 +219,7 @@ fn script(dark: bool, check: bool, window_style: u8) {
 /// All cursor images on light and dark backgrounds, zoomed 3×.
 fn cursor_sheet() {
     use vibe_gfx::{BlitMode, Color, Filter, Point, Rect, Surface};
-    let set = vibe_wm::CursorSet::new(32);
+    let set = vibe_wm::CursorSet::new(32, 0);
     let n = vibe_wm::CursorKind::ALL.len() as i32;
     let mut s = Surface::new(n * 40, 80);
     s.canvas().fill_rect(Rect::new(0, 0, n * 40, 40), Color::hex(0xE8F0EF));

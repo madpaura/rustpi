@@ -339,7 +339,7 @@ pub use crate::icons::{icon_ops, rasterize_icon, Icon, IconCache, IconOp};
 pub use crate::node::{Align, Insets, Justify, WidgetId};
 pub use crate::paint::TextRole;
 pub use crate::popup::MenuItem;
-pub use crate::theme::{leak_font, Fonts, Palette, Scale, Theme, ACCENT_DARK, ACCENT_LIGHT};
+pub use crate::theme::{leak_font, Fonts, Palette, Scale, Theme, ACCENTS, ACCENT_DARK, ACCENT_LIGHT};
 pub use crate::ui::{App, CanvasDraw, KeyHook, Ui};
 pub use crate::widgets::list::{Column, ListItem, ListModel, Row, RowPaint, VecModel, MAX_CELLS};
 pub use crate::widgets::textarea::{TextAreaOptions, TextPosition, TextStats};

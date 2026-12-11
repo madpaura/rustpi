@@ -219,6 +219,21 @@ pub const ACCENT_LIGHT: Color = Color::hex(0x0C877C);
 /// The vibeOS teal accent (dark variant).
 pub const ACCENT_DARK: Color = Color::hex(0x2EBBAA);
 
+/// The accent colours a desktop can pick ([`Theme::with_accent`]), by index: (light theme,
+/// dark theme). The first is vibeOS teal, the default. The desktop settings carry the index
+/// (`vibe_proto::Settings::accent`, names in `vibe_proto::ACCENTS`, in this order).
+pub const ACCENTS: [(Color, Color); 9] = [
+    (ACCENT_LIGHT, ACCENT_DARK),           // teal
+    (Color::hex(0x1F6FD1), Color::hex(0x5B9DF0)), // blue
+    (Color::hex(0x6F4BD8), Color::hex(0x9E86F0)), // purple
+    (Color::hex(0xC2367A), Color::hex(0xE877AD)), // pink
+    (Color::hex(0xC83A3A), Color::hex(0xEB6F6F)), // red
+    (Color::hex(0xB85A0C), Color::hex(0xF29A4A)), // orange
+    (Color::hex(0x9A7000), Color::hex(0xE6B93A)), // yellow
+    (Color::hex(0x2E8B3E), Color::hex(0x5CC26E)), // green
+    (Color::hex(0x55606A), Color::hex(0x9AA6B0)), // graphite
+];
+
 impl Theme {
     fn metrics(dark: bool, colors: Palette, fonts: Fonts) -> Theme {
         Theme {
@@ -260,6 +275,31 @@ impl Theme {
         t.control_padding = p(t.control_padding);
         t.icon_size = p(t.icon_size);
         t
+    }
+
+    /// This theme with accent `i` of [`ACCENTS`] (an unknown one: teal) on buttons, toggles,
+    /// sliders, selections and focus rings. The hover, pressed, soft and on-accent colours
+    /// follow from it, darker or lighter as the theme needs; teal keeps the presets' own.
+    pub fn with_accent(mut self, i: u8) -> Theme {
+        let Some(&(light, dark)) = ACCENTS.get(i as usize).filter(|_| i > 0) else {
+            return self;
+        };
+        let c = &mut self.colors;
+        let (black, white) = (Color::BLACK, Color::WHITE);
+        if self.dark {
+            c.accent = dark;
+            c.accent_hover = dark.lerp(white, 36);
+            c.accent_pressed = dark.lerp(black, 36);
+            c.on_accent = dark.lerp(black, 220);
+            c.accent_soft = c.surface.lerp(dark, 48);
+        } else {
+            c.accent = light;
+            c.accent_hover = light.lerp(black, 26);
+            c.accent_pressed = light.lerp(black, 52);
+            c.on_accent = white;
+            c.accent_soft = white.lerp(light, 36);
+        }
+        self
     }
 
     /// Logical units to physical pixels at this theme's scale ([`Scale::px`]).

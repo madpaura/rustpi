@@ -79,11 +79,18 @@ fn draw_body(c: &mut Canvas<'_>, w: &Window, at: Point, look: &Look, (corner, co
         }
     }
     c.set_clip(clip);
-    // Where the display's video plane shows through: transparent, whatever the client drew.
-    if hole && let Some(v) = w.video {
-        let r = v.area.translate(content.x, content.y).intersect(&content).intersect(&clip);
+    // Where the display's video plane shows through: the client's pixels with their alpha
+    // where it drew for this area (its controls over the picture), transparent elsewhere (and
+    // all of it while a mode change waits for the client).
+    if hole && let Some(a) = w.video_area() {
+        let r = a.translate(content.x, content.y).intersect(&content).intersect(&clip);
         if !r.is_empty() {
-            c.fill_rect_copy(r, Color::TRANSPARENT);
+            let kept = if w.video_refit.is_some() { Rect::EMPTY } else { w.video_alpha.translate(content.x, content.y).intersect(&shown) };
+            let mut out = [Rect::EMPTY; 4];
+            let n = subtract(r, kept, &mut out);
+            for p in &out[..n] {
+                c.fill_rect_copy(*p, Color::TRANSPARENT);
+            }
         }
     }
     if rc > 0 {
