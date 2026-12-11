@@ -82,6 +82,11 @@ pub struct Engine {
     pub(crate) sw_cursor: bool,
     /// The display has a video plane (set by the host).
     pub(crate) video_plane: bool,
+    /// Windows animate on the display's planes: the host can ([`Engine::set_anim_planes`]) and
+    /// the user wants it ([`vibe_proto::Settings::gpu_anim`]). See [`Engine::anim_planes`].
+    pub(crate) anim_planes: bool,
+    pub(crate) anim_capable: bool,
+    pub(crate) gpu_anim: bool,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -152,6 +157,8 @@ pub struct Engine {
     pub(crate) popup: crate::popup::Popup,
     /// Bay: the dock's pinned apps, launcher names separated by commas.
     pub(crate) dock_pins: String,
+    /// The accent colour (an index into [`vibe_proto::ACCENTS`]).
+    pub(crate) accent: u8,
     /// Bay: the network as the top bar shows it.
     pub(crate) net: crate::NetStatus,
     pub(crate) calendar: Calendar,
@@ -235,7 +242,7 @@ impl Engine {
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
         let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
         let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
-        let look = Look::new(fonts, cfg.dark, cfg.window_style, scale);
+        let look = Look::new(fonts, cfg.dark, cfg.window_style, cfg.accent, scale);
         let corner_r = look.radius - look.line;
         let mut kbd = Keyboard::new(cfg.layout);
         kbd.repeat_delay = cfg.repeat_delay_ms;
@@ -246,6 +253,9 @@ impl Engine {
             reduce_motion: cfg.reduce_motion,
             sw_cursor: cfg.software_cursor,
             video_plane: false,
+            anim_planes: false,
+            anim_capable: false,
+            gpu_anim: cfg.gpu_anim,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -265,7 +275,7 @@ impl Engine {
             frost_dirty: true,
             corner: corner_mask(corner_r),
             corner_r,
-            cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
+            cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale), cfg.accent),
             cursor_base: cfg.cursor_size,
             boot_screen: cfg.boot_screen.unwrap_or(screen),
             fixed_resolution: cfg.fixed_resolution,
@@ -305,6 +315,7 @@ impl Engine {
             menu: Menu::new(),
             popup: crate::popup::Popup::new(),
             dock_pins: cfg.dock_pins.clone(),
+            accent: if (cfg.accent as usize) < vibe_proto::ACCENTS.len() { cfg.accent } else { 0 },
             net: crate::NetStatus::default(),
             calendar: Calendar::new(),
             switcher: Switcher::new(),
@@ -374,13 +385,13 @@ impl Engine {
         if scale == old {
             return;
         }
-        self.look = Look::new(self.fonts, self.look.dark, self.look.style, scale);
+        self.look = Look::new(self.fonts, self.look.dark, self.look.style, self.accent, scale);
         self.corner_r = self.look.radius - self.look.line;
         self.corner = corner_mask(self.corner_r);
         self.glyphs = GlyphCache::new(glyph_budget(scale));
         self.icons = IconCache::new();
         self.shadows = ShadowCache::new(6);
-        self.cursors = CursorSet::new(cursor_px(self.cursor_base, scale));
+        self.cursors = CursorSet::new(cursor_px(self.cursor_base, scale), self.accent);
         self.cursor_changed = true;
         self.panel.place(self.screen, scale, self.look.is_bay());
         self.place_launcher();
@@ -511,7 +522,12 @@ impl Engine {
         if dark == self.look.dark {
             return;
         }
-        self.look = Look::new(self.fonts, dark, self.look.style, self.look.s);
+        self.look = Look::new(self.fonts, dark, self.look.style, self.accent, self.look.s);
+        self.theme_changed();
+    }
+
+    /// Repaints everything in the new colours and tells every client (light/dark or accent).
+    fn theme_changed(&mut self) {
         self.wallpaper_theme_changed();
         for w in &mut self.wins {
             w.title_dirty = true;
@@ -522,12 +538,32 @@ impl Engine {
         self.menu.dirty = true;
         self.calendar.dirty = true;
         self.switcher.dirty = true;
+        let (dark, accent) = (self.look.dark, self.accent);
         let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.greeted).map(|c| c.id).collect();
         for c in ids {
-            self.send(c, Event::ThemeChanged { dark });
+            self.send(c, Event::ThemeChanged { dark, accent });
         }
         self.damage_all();
         self.broadcast_settings();
+    }
+
+    /// The accent colour ([`vibe_proto::Settings::accent`]).
+    pub fn accent(&self) -> u8 {
+        self.accent
+    }
+
+    /// Switches the accent colour (an index into [`vibe_proto::ACCENTS`]; others are ignored):
+    /// the shell and every client recolour.
+    pub fn set_accent(&mut self, accent: u8) {
+        if accent == self.accent || accent as usize >= vibe_proto::ACCENTS.len() {
+            return;
+        }
+        self.accent = accent;
+        self.look = Look::new(self.fonts, self.look.dark, self.look.style, accent, self.look.s);
+        // The busy cursor's arc is in the accent colour.
+        self.cursors = CursorSet::new(cursor_px(self.cursor_base, self.look.s), accent);
+        self.cursor_changed = true;
+        self.theme_changed();
     }
 
     /// The window style ([`vibe_proto::WINDOW_LAGOON`] or [`vibe_proto::WINDOW_BAY`]).
@@ -542,7 +578,7 @@ impl Engine {
         if style == self.look.style || style > vibe_proto::WINDOW_BAY {
             return;
         }
-        self.look = Look::new(self.fonts, self.look.dark, style, self.look.s);
+        self.look = Look::new(self.fonts, self.look.dark, style, self.accent, self.look.s);
         self.corner_r = self.look.radius - self.look.line;
         self.corner = corner_mask(self.corner_r);
         self.frost_dirty = true;
@@ -669,6 +705,9 @@ impl Engine {
             wallpaper_minutes: self.wall.minutes,
             window_style: self.look.style,
             dock_pins: self.dock_pins.clone(),
+            accent: self.accent,
+            gpu_anim: self.gpu_anim,
+            gpu_anim_available: self.anim_capable,
         }
     }
 
@@ -757,6 +796,23 @@ impl Engine {
                     self.dirty_panel();
                     self.broadcast_settings();
                 }
+                c
+            }
+            Setting::GpuAnim(v) => {
+                let c = *v != self.gpu_anim;
+                if c {
+                    self.gpu_anim = *v;
+                    self.apply_anim_planes();
+                    self.broadcast_settings();
+                }
+                c
+            }
+            Setting::Accent(v) => {
+                if *v as usize >= vibe_proto::ACCENTS.len() {
+                    return false;
+                }
+                let c = *v != self.accent;
+                self.set_accent(*v);
                 c
             }
             Setting::WindowStyle(v) => {
@@ -1087,6 +1143,68 @@ impl Engine {
         self.video_plane = on;
     }
 
+    /// Animates windows on the display's planes (the host can show ARGB pictures over the
+    /// framebuffer, `vibe_abi::display::VIDEO_ABOVE`): an animating window is then left out of
+    /// the framebuffer and [`Engine::anim_planes`] says where its snapshot goes each frame, so a
+    /// frame of animation repaints nothing. Openings zoom in, closings out, minimizing into the
+    /// dock is a genie.
+    /// `on`: the host can (the switch in Settings decides whether it does).
+    pub fn set_anim_planes(&mut self, on: bool) {
+        self.anim_capable = on;
+        self.apply_anim_planes();
+        self.broadcast_settings();
+    }
+
+    fn apply_anim_planes(&mut self) {
+        let on = self.anim_capable && self.gpu_anim;
+        if on != self.anim_planes {
+            self.anim_planes = on;
+            // A window animating now is drawn the other way from the next frame.
+            for w in &mut self.wins {
+                if w.anim.is_some() {
+                    w.anim_rect = w.visual_bounds();
+                    w.snap_dirty = true;
+                }
+            }
+            self.damage_all();
+        }
+    }
+
+    /// Where animating windows' snapshots go now, bottom to top (empty unless
+    /// [`Engine::set_anim_planes`]): window id (as [`Engine::anim_snapshot`] takes it), the
+    /// snapshot's generation, and its parts on screen.
+    pub fn anim_planes(&self) -> Vec<crate::AnimPlane> {
+        let mut out = Vec::new();
+        if !self.anim_planes {
+            return out;
+        }
+        let screen = Rect::new(0, 0, self.screen.w, self.screen.h);
+        let mut parts = Vec::new();
+        for w in &self.wins {
+            let (Some(a), Some(_)) = (w.anim, w.snap.as_ref()) else { continue };
+            let p = crate::look::progress(a.start, a.dur, self.now);
+            let e = crate::look::ease_out(p);
+            parts.clear();
+            match a.kind {
+                crate::window::AnimKind::Open => parts.extend(crate::genie::zoom(w.frame, 0.85 + 0.15 * e, (e * 255.0) as u8, screen)),
+                crate::window::AnimKind::Close => parts.extend(crate::genie::zoom(w.frame, 1.0 - 0.1 * e, ((1.0 - e) * 255.0) as u8, screen)),
+                crate::window::AnimKind::Minimize => crate::genie::genie(w.frame, a.target, p, screen, &mut parts),
+                crate::window::AnimKind::Unminimize => crate::genie::genie(w.frame, a.target, 1.0 - p, screen, &mut parts),
+            }
+            for part in &parts {
+                out.push(crate::AnimPlane { window: w.id, snap: w.snap_gen, src: part.src, dst: part.dst, alpha: part.alpha });
+            }
+        }
+        out
+    }
+
+    /// The snapshot of animating window `id` ([`Engine::anim_planes`]): premultiplied pixels
+    /// of its frame, transparent around the rounded corners, and its generation.
+    pub fn anim_snapshot(&self, id: u32) -> Option<(&vibe_gfx::Surface<'static>, u32)> {
+        let w = self.wins.iter().find(|w| w.id == id)?;
+        Some((w.snap.as_ref()?, w.snap_gen))
+    }
+
     /// The videos to show on the display's video planes now, bottom to top (at most `max`,
     /// the topmost): windows showing video that are on screen, whole and still (not
     /// animating), each clipped to its content and the screen, with the matching part of the
@@ -1105,7 +1223,7 @@ impl Engine {
                 return None;
             }
             let content = w.content_rect(&self.look);
-            let area = v.area.translate(content.x, content.y);
+            let area = w.video_area().unwrap_or(v.area).translate(content.x, content.y);
             let vis = area.intersect(&content).intersect(&screen);
             if vis.w < 4 || vis.h < 4 {
                 return None;

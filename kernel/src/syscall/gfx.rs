@@ -165,8 +165,9 @@ fn display_video(h: u32, planes: u64, n: u64) -> SysResult {
     if n > dabi::VIDEO_PLANES_MAX {
         return Err(Error::INVALID);
     }
-    let mut raw = [vibe_abi::VideoPlane::default(); dabi::VIDEO_PLANES_MAX];
-    copy_from_user(slice_bytes_mut(&mut raw[..n]), planes as usize)?;
+    // On the heap: a full list is a few KiB.
+    let mut raw = alloc::vec![vibe_abi::VideoPlane::default(); n];
+    copy_from_user(slice_bytes_mut(&mut raw[..]), planes as usize)?;
     let mut pics = alloc::vec::Vec::with_capacity(n);
     for v in &raw[..n] {
         let vmo = proc::current().get::<crate::object::vmo::Vmo>(v.vmo, rights::READ)?;
@@ -177,11 +178,20 @@ fn display_video(h: u32, planes: u64, n: u64) -> SysResult {
     d.set_video(pics).map(|shown| shown as u64)
 }
 
-/// Checks a `VideoPlane` against its buffer: I420, even sizes, every plane's rows inside.
+/// Checks a `VideoPlane` against its buffer: I420 (even sizes) or ARGB, every plane's rows
+/// inside.
 fn video_picture(
     v: &vibe_abi::VideoPlane,
     buffer: alloc::sync::Arc<crate::drivers::vcsm::VcBuffer>,
 ) -> Option<crate::drivers::display::VideoPicture> {
+    let known = dabi::VIDEO_BT709 | dabi::VIDEO_ABOVE | dabi::VIDEO_FADE_MASK;
+    if v.flags & !known != 0 {
+        return None;
+    }
+    if v.format == dabi::VIDEO_ARGB {
+        return argb_picture(v, buffer);
+    }
+    // Video stays under the framebuffer, unfaded.
     if v.format != dabi::VIDEO_I420 || v.flags & !dabi::VIDEO_BT709 != 0 {
         return None;
     }
@@ -213,10 +223,57 @@ fn video_picture(
     Some(crate::drivers::display::VideoPicture {
         buffer,
         bt709: v.flags & dabi::VIDEO_BT709 != 0,
+        argb: false,
+        above: false,
+        alpha: 255,
         width: w,
         height: h,
         offsets: v.offsets,
         pitches: v.pitches,
+        src,
+        dst,
+    })
+}
+
+/// Checks an ARGB `VideoPlane` (an animating window): one plane, its rows inside the buffer,
+/// 4-byte aligned; any part of it shown anywhere on screen.
+fn argb_picture(
+    v: &vibe_abi::VideoPlane,
+    buffer: alloc::sync::Arc<crate::drivers::vcsm::VcBuffer>,
+) -> Option<crate::drivers::display::VideoPicture> {
+    let (w, h) = (v.width, v.height);
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || v.flags & dabi::VIDEO_BT709 != 0 {
+        return None;
+    }
+    let (off, pitch) = (v.offsets[0] as u64, v.pitches[0] as u64);
+    let size = buffer.size() as u64;
+    if off % 4 != 0
+        || pitch % 4 != 0
+        || pitch < w as u64 * 4
+        || pitch > 0xffff
+        || off + pitch * (h as u64 - 1) + w as u64 * 4 > size
+    {
+        return None;
+    }
+    let r = |d: DisplayRect| Rect::new(d.x, d.y, d.w, d.h);
+    let (src, dst) = (r(v.src), r(v.dst));
+    if src.is_empty() || src.right() > w || src.bottom() > h {
+        return None;
+    }
+    if dst.w < 1 || dst.h < 1 || dst.right() > 4096 || dst.bottom() > 4096 {
+        return None;
+    }
+    let fade = (v.flags & dabi::VIDEO_FADE_MASK) >> dabi::VIDEO_FADE_SHIFT;
+    Some(crate::drivers::display::VideoPicture {
+        buffer,
+        bt709: false,
+        argb: true,
+        above: v.flags & dabi::VIDEO_ABOVE != 0,
+        alpha: 255 - fade as u8,
+        width: w,
+        height: h,
+        offsets: [v.offsets[0], 0, 0],
+        pitches: [v.pitches[0], 0, 0],
         src,
         dst,
     })

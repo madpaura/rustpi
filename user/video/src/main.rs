@@ -6,17 +6,22 @@
 //!
 //! A decode thread ([`player`]) keeps a few pictures ahead; the window shows the one due at the
 //! playback clock (a timer set for the next picture's time: no polling while paused),
-//! letterboxed. Where the display has a video plane (the Raspberry Pi's HVS) the picture never
-//! touches the CPU: the decoder writes it into shared memory and the compositor has the display
-//! scale and convert it under a transparent hole in the window. Elsewhere it is converted from
-//! I420 into the canvas. A click or Space plays/pauses, left/right seek 10 s; a double click or
-//! F fills the screen (the controls hide), Escape comes back. The folder button opens another
-//! file: the picture pauses and hides while the dialog is up (on a video plane it would cover
-//! the dialog, which is drawn in the window).
+//! letterboxed in the whole window. Where the display has a video plane (the Raspberry Pi's
+//! HVS) the picture never touches the CPU: the decoder writes it into shared memory and the
+//! compositor has the display scale and convert it under the window, which is transparent
+//! there. Elsewhere it is converted from I420 into the canvas.
+//!
+//! The controls ([`overlay`]) are drawn over the picture, as on video sites: they come up with
+//! the pointer or a key and fade after a few seconds of playing (the pointer hides with them in
+//! fullscreen). A click plays/pauses, a double click or F fills the screen; the bar seeks
+//! (dragged, it seeks where it is let go). Keys: Space/K, Left/Right (5 s), J/L (10 s),
+//! Home/End, 0..9 (tenths), Up/Down (volume), M (mute), O (sound output), F, Escape, Ctrl+O,
+//! `?` (the list). The open dialog pauses and hides the picture while it is up (on a video
+//! plane it would cover the dialog, which is drawn in the window).
 //!
 //! Sound ([`sound`]: the movie's AAC track, or a WAV file) follows the desktop's sound settings
-//! (Settings -> Sound), live: O cycles the output (automatic, headphone jack, HDMI) and up/down
-//! change the volume in 10 % steps, for the whole desktop. The window's clock is the sound's.
+//! (Settings -> Sound), live: the output and volume keys change them for the whole desktop.
+//! The window's clock is the sound's.
 
 #![no_std]
 #![no_main]
@@ -25,6 +30,7 @@ extern crate alloc;
 
 mod decoder;
 mod gpumem;
+mod overlay;
 mod player;
 mod sound;
 
@@ -40,6 +46,7 @@ use vibe_rt::time::{Duration, Instant};
 use vibe_rt::{Handle, println, process, thread};
 use vibe_ui::*;
 
+use overlay::{Hit, Layout, Overlay, Sign, View};
 use player::{Frame, Shared};
 
 vibe_rt::entry!(main);
@@ -49,9 +56,12 @@ enum Msg {
     Tick(u32),
     /// The double-click interval after a click ended with no second one (its generation).
     Click(u32),
-    PlayPause,
-    Seek(f32),
-    Open,
+    /// The controls may hide now (their generation).
+    Hide(u32),
+    /// One step of the controls' fade (its generation).
+    Fade(u32),
+    /// The sign in the middle goes (its generation).
+    SignEnd(u32),
     Opened(Option<String>),
     Dialog(DialogMsg),
     Canvas(CanvasEvent),
@@ -70,23 +80,36 @@ impl From<DialogMsg> for Msg {
 /// Two clicks on the picture within this time and distance are a double click.
 const DOUBLE_CLICK_MS: u64 = 400;
 const DOUBLE_CLICK_PX: i32 = 8;
+/// The controls stay this long after the last pointer move or key while playing.
+const HIDE_MS: u64 = 2500;
+/// The fade: one step every `FADE_STEP_MS`, `FADE_STEP` of 255 each (about 200 ms).
+const FADE_STEP_MS: u64 = 16;
+const FADE_STEP: u8 = 20;
+/// How long the sign in the middle stays.
+const SIGN_MS: u64 = 700;
 
 struct Player {
     dialogs: Dialogs<Msg>,
     canvas: WidgetId,
-    /// The row of controls (hidden while fullscreen).
-    controls: WidgetId,
+    overlay: Overlay,
+    /// What the top of the window says: the file, its description, or a message.
+    title: String,
+    /// The pointer over the canvas (canvas coordinates).
+    pointer: Option<Point>,
+    hide_gen: u32,
+    fade_gen: u32,
+    fading: bool,
+    sign_gen: u32,
+    /// The pointer is hidden (fullscreen, controls faded out).
+    cursor_hidden: bool,
+    /// The volume to come back to after a mute.
+    unmute: Option<u8>,
     /// A click on the picture waiting to see whether a second one makes it a double click:
     /// when and where, and its generation.
     click: Option<(u64, Point)>,
     click_gen: u32,
     /// Playback was paused for the open dialog: it resumes if the dialog is cancelled.
     resume_after_dialog: bool,
-    play: WidgetId,
-    pause: WidgetId,
-    time: WidgetId,
-    seek: WidgetId,
-    status: WidgetId,
     resource: Option<Handle>,
     cx: Context<Msg>,
     /// Pictures go to the display's video plane (`None`: the compositor did not answer yet).
@@ -101,10 +124,9 @@ struct Player {
     previous: Option<Frame>,
     /// Show the next picture at once (a start, a seek).
     first: bool,
-    /// The desktop's sound output and volume (`None` until the compositor reports them);
-    /// O and the Up/Down keys change them for the whole desktop, as Settings -> Sound does.
+    /// The desktop's sound output and volume (`None` until the compositor reports them).
     sound: Option<(u8, u8)>,
-    /// Zero copy: the window area the picture was last shown in.
+    /// Zero copy: the canvas area the picture was last shown in.
     video_area: Option<vibe_gfx::Rect>,
     playing: bool,
     /// Playback clock: position `base_us` at instant `started`.
@@ -122,15 +144,6 @@ struct Player {
     stat_since: Instant,
 }
 
-fn fmt_time(us: i64) -> String {
-    let s = (us.max(0) / 1_000_000) as u64;
-    if s >= 3600 {
-        alloc::format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-    } else {
-        alloc::format!("{}:{:02}", s / 60, s % 60)
-    }
-}
-
 impl Player {
     /// The sound threads' form of the desktop's sound settings.
     fn sound_state(&self) -> (vibe_rt::audio::Dest, i32) {
@@ -144,49 +157,30 @@ impl Player {
     fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> Player {
         cx.video_query(Msg::VideoSupport);
         cx.watch_settings(|s| Msg::Settings(s.clone()));
-        let mut ids = [WidgetId::default(); 7];
+        let mut canvas = WidgetId::default();
         ui.build(|b| {
-            b.column().fill().children(|b| {
-                b.canvas(Color::BLACK)
-                    .fill()
-                    .focusable()
-                    .on_event(Msg::Canvas)
-                    .bind(&mut ids[0]);
-                b.row()
-                    .spacing(10)
-                    .insets(Insets::new(12, 8, 12, 8))
-                    .align_items(Align::Center)
-                    .bind(&mut ids[6])
-                    .children(|b| {
-                        b.icon_button(Icon::Play)
-                            .on_click(Msg::PlayPause)
-                            .bind(&mut ids[1]);
-                        b.icon_button(Icon::Pause)
-                            .on_click(Msg::PlayPause)
-                            .visible(false)
-                            .bind(&mut ids[5]);
-                        b.label("0:00").small().bind(&mut ids[2]);
-                        b.slider(0.0, 1.0, 0.0)
-                            .fill()
-                            .on_change(Msg::Seek)
-                            .bind(&mut ids[3]);
-                        b.label("").small().dim().bind(&mut ids[4]);
-                        b.icon_button(Icon::Folder).on_click(Msg::Open);
-                    });
-            });
+            b.canvas(Color::BLACK)
+                .fill()
+                .focusable()
+                .on_event(Msg::Canvas)
+                .bind(&mut canvas);
         });
+        ui.focus(canvas);
         let mut p = Player {
             dialogs: Dialogs::new(),
-            canvas: ids[0],
-            controls: ids[6],
+            canvas,
+            overlay: Overlay::new(),
+            title: String::new(),
+            pointer: None,
+            hide_gen: 0,
+            fade_gen: 0,
+            fading: false,
+            sign_gen: 0,
+            cursor_hidden: false,
+            unmute: None,
             click: None,
             click_gen: 0,
             resume_after_dialog: false,
-            play: ids[1],
-            pause: ids[5],
-            time: ids[2],
-            seek: ids[3],
-            status: ids[4],
             resource: process::take_startup_handle_of_type(obj::RESOURCE),
             cx: cx.clone(),
             zero_copy: None,
@@ -210,10 +204,7 @@ impl Player {
             stat_since: Instant::now(),
         };
         if p.resource.is_none() {
-            ui.set_text(
-                p.status,
-                "Needs the media capability: start Video from the launcher",
-            );
+            p.title = String::from("Needs the media capability: start Video from the launcher");
         }
         match process::args().nth(1) {
             Some(path) => p.start(ui, String::from(path)),
@@ -299,10 +290,8 @@ impl Player {
             .as_ref()
             .and_then(|r| r.duplicate(vibe_rt::abi::rights::SAME).ok())
         else {
-            ui.set_text(
-                self.status,
-                "Needs the media capability: start Video from the launcher",
-            );
+            self.title = String::from("Needs the media capability: start Video from the launcher");
+            self.paint_controls(ui);
             return;
         };
         let shared = Shared::new();
@@ -328,7 +317,8 @@ impl Player {
         }) {
             Ok(t) => self.threads.push(t),
             Err(_) => {
-                ui.set_text(self.status, "Cannot start the decoder thread");
+                self.title = String::from("Cannot start the decoder thread");
+                self.paint_controls(ui);
                 return;
             }
         }
@@ -345,14 +335,9 @@ impl Player {
         self.duration_us = 0;
         self.started = Instant::now();
         self.playing = true;
-        ui.set_text(self.status, path.rsplit('/').next().unwrap_or(&path));
-        self.set_play_icon(ui);
+        self.title = String::from(path.rsplit('/').next().unwrap_or(&path));
+        self.poke(ui);
         self.schedule(ui, 30);
-    }
-
-    fn set_play_icon(&mut self, ui: &mut Ui<Msg>) {
-        ui.set_visible(self.play, !self.playing);
-        ui.set_visible(self.pause, self.playing);
     }
 
     fn schedule(&mut self, ui: &mut Ui<Msg>, ms: u64) {
@@ -379,7 +364,8 @@ impl Player {
             self.playing = true;
             self.schedule(ui, 1);
         }
-        self.set_play_icon(ui);
+        // Paused, the controls stay up; playing, they fade after a while.
+        self.poke(ui);
     }
 
     fn seek_to(&mut self, ui: &mut Ui<Msg>, us: i64) {
@@ -390,7 +376,16 @@ impl Player {
         self.started = Instant::now();
         // What is on screen stays until the first picture at the new place replaces it.
         self.first = true;
+        self.shown_secs = -1;
         self.schedule(ui, 1);
+    }
+
+    /// Seeks by `delta_us` from where playback is, with its sign in the middle.
+    fn seek_by(&mut self, ui: &mut Ui<Msg>, delta_us: i64) {
+        let p = self.position();
+        self.seek_to(ui, p + delta_us);
+        let s = delta_us / 1_000_000;
+        self.sign(ui, Sign::Text(if s < 0 { alloc::format!("\u{2212}{} s", -s) } else { alloc::format!("+{} s", s) }));
     }
 
     fn tick(&mut self, ui: &mut Ui<Msg>) {
@@ -404,17 +399,18 @@ impl Player {
             let mut s = shared.state.lock();
             if let Some(e) = s.error.take() {
                 drop(s);
-                ui.set_text(self.status, &e);
+                self.title = e;
                 self.playing = false;
-                self.set_play_icon(ui);
+                self.poke(ui);
                 return;
             }
             if let Some(i) = &s.info
                 && self.duration_us == 0
             {
                 self.duration_us = i.duration_us;
-                let d = i.description.clone();
-                ui.set_text(self.status, &d);
+                if !i.description.is_empty() {
+                    self.title = alloc::format!("{} \u{2014} {}", self.title, i.description);
+                }
             }
             let new_buffers = core::mem::take(&mut s.new_buffers);
             let g = self.generation;
@@ -481,16 +477,12 @@ impl Player {
             self.stat_draw_us = 0;
             self.stat_since = Instant::now();
         }
+        // The time and the bar move once a second (only drawn while the controls are up).
         let secs = pos / 1_000_000;
         if secs != self.shown_secs {
             self.shown_secs = secs;
-            let t = alloc::format!("{} / {}", fmt_time(pos), fmt_time(self.duration_us));
-            ui.set_text(self.time, &t);
-            if self.duration_us > 0 {
-                ui.set_value(
-                    self.seek,
-                    (pos as f32 / self.duration_us as f32).clamp(0.0, 1.0),
-                );
+            if self.overlay.alpha > 0 {
+                self.paint_controls(ui);
             }
         }
         if !self.playing {
@@ -500,13 +492,13 @@ impl Player {
             // The end: stop on the last picture.
             self.base_us = self.duration_us;
             self.playing = false;
-            self.set_play_icon(ui);
+            self.poke(ui);
             return;
         }
         let sound_only = shared.state.lock().info.as_ref().is_some_and(|i| !i.video);
         let wait_ms = match next_pts {
             Some(p) => ((p - self.position()) / 1000).clamp(1, 40) as u64,
-            // Sound only: the clock and the slider, a few times a second.
+            // Sound only: the clock and the bar, a few times a second.
             None if sound_only => 200,
             None => 10,
         };
@@ -534,20 +526,153 @@ impl Player {
         }
     }
 
+    fn layout(&self, ui: &mut Ui<Msg>) -> Layout {
+        let c = ui.rect(self.canvas);
+        let theme = ui.theme();
+        Layout::new(c.w, c.h, |v| theme.px(v))
+    }
+
+    fn view(&self) -> View {
+        View {
+            playing: self.playing,
+            pos_us: self.position(),
+            dur_us: self.duration_us,
+            title: self.title.clone(),
+            muted: self.sound.is_some_and(|(_, v)| v == 0),
+            fullscreen: self.cx.fullscreen(),
+        }
+    }
+
+    /// The controls came into use (a pointer move, a key): up at once, and they fade after a
+    /// while if playing (paused, they stay).
+    fn poke(&mut self, ui: &mut Ui<Msg>) {
+        if self.cursor_hidden {
+            self.cursor_hidden = false;
+            ui.set_canvas_cursor(self.canvas, CursorShape::Default);
+        }
+        self.fade_to(ui, 255);
+        self.hide_gen = self.hide_gen.wrapping_add(1);
+        if self.playing {
+            ui.after(HIDE_MS, Msg::Hide(self.hide_gen));
+        }
+        self.paint_controls(ui);
+    }
+
+    fn may_hide(&mut self, ui: &mut Ui<Msg>) {
+        let busy = !self.playing
+            || self.overlay.scrub.is_some()
+            || self.overlay.help
+            || self.dialogs.is_open()
+            || matches!(self.overlay.hover, Some(h) if h != Hit::Picture);
+        if busy {
+            return;
+        }
+        self.fade_to(ui, 0);
+    }
+
+    fn fade_to(&mut self, ui: &mut Ui<Msg>, target: u8) {
+        self.overlay.target = target;
+        if self.overlay.alpha != target && !self.fading {
+            self.fading = true;
+            self.fade_gen = self.fade_gen.wrapping_add(1);
+            ui.after(FADE_STEP_MS, Msg::Fade(self.fade_gen));
+        }
+    }
+
+    fn fade_step(&mut self, ui: &mut Ui<Msg>) {
+        let (a, t) = (self.overlay.alpha, self.overlay.target);
+        self.overlay.alpha = if a < t { a.saturating_add(FADE_STEP).min(t) } else { a.saturating_sub(FADE_STEP).max(t) };
+        self.paint_controls(ui);
+        if self.overlay.alpha != self.overlay.target {
+            ui.after(FADE_STEP_MS, Msg::Fade(self.fade_gen));
+            return;
+        }
+        self.fading = false;
+        // Faded out in fullscreen: the pointer goes too.
+        if self.overlay.alpha == 0 && self.cx.fullscreen() && self.pointer.is_some() {
+            self.cursor_hidden = true;
+            ui.set_canvas_cursor(self.canvas, CursorShape::Hidden);
+        }
+    }
+
+    /// Shows `s` in the middle for a moment.
+    fn sign(&mut self, ui: &mut Ui<Msg>, s: Sign) {
+        self.overlay.sign = Some(s);
+        self.sign_gen = self.sign_gen.wrapping_add(1);
+        ui.after(SIGN_MS, Msg::SignEnd(self.sign_gen));
+        self.paint_controls(ui);
+    }
+
+    fn set_volume(&mut self, ui: &mut Ui<Msg>, v: u8) {
+        self.cx.set_setting(Setting::Volume(v));
+        self.sign(ui, Sign::Text(if v == 0 { String::from("Muted") } else { alloc::format!("Volume {v} %") }));
+    }
+
+    fn toggle_mute(&mut self, ui: &mut Ui<Msg>) {
+        let Some((_, vol)) = self.sound else { return };
+        if vol == 0 {
+            let v = self.unmute.take().filter(|&v| v > 0).unwrap_or(50);
+            self.set_volume(ui, v);
+        } else {
+            self.unmute = Some(vol);
+            self.set_volume(ui, 0);
+        }
+    }
+
+    /// Repaints the controls' areas only (over the picture: transparent where the display's
+    /// video plane shows, the picture itself otherwise).
+    fn paint_controls(&mut self, ui: &mut Ui<Msg>) {
+        if self.current.as_ref().is_some_and(|f| f.buffer.is_none()) {
+            // Converted pictures: the picture and the controls are drawn together.
+            self.draw(ui);
+            return;
+        }
+        let view = self.view();
+        let picture = self.video_area.unwrap_or(vibe_gfx::Rect::EMPTY);
+        let o = &self.overlay;
+        ui.draw_canvas_damage(self.canvas, |d| {
+            let size = d.size();
+            let l = Layout::new(size.w, size.h, |v| d.px(v));
+            let mut region = vibe_gfx::Region::new();
+            for r in l.areas() {
+                let r = r.intersect(&vibe_gfx::Rect::new(0, 0, size.w, size.h));
+                d.canvas.fill_rect_copy(r, Color::BLACK);
+                d.canvas.fill_rect_copy(r.intersect(&picture), Color::TRANSPARENT);
+                region.add(r);
+            }
+            overlay::draw(d, o, &view);
+            region
+        });
+    }
+
     fn draw(&mut self, ui: &mut Ui<Msg>) {
-        let Some(f) = &self.current else { return };
+        let view = self.view();
+        let Some(f) = &self.current else {
+            let o = &self.overlay;
+            ui.draw_canvas(self.canvas, |d| {
+                d.canvas.clear(Color::BLACK);
+                overlay::draw(d, o, &view);
+            });
+            return;
+        };
         let l = f.layout;
         if let Some(index) = f.buffer {
             if self.dialogs.is_open() {
                 return; // shown again when the dialog closes
             }
             // Zero copy: the display shows the buffer under the window, scaled into the
-            // letterboxed area; the canvas around it is black.
+            // letterboxed area; the canvas there is transparent (the controls drawn over it),
+            // black around it.
             let c = ui.rect(self.canvas);
-            let r = fit(l.width, l.height, c);
+            let r = fit(l.width, l.height, vibe_gfx::Rect::new(0, 0, c.w, c.h));
             if self.video_area != Some(r) {
-                ui.draw_canvas(self.canvas, |d| d.canvas.clear(Color::BLACK));
                 self.video_area = Some(r);
+                let o = &self.overlay;
+                ui.draw_canvas(self.canvas, |d| {
+                    d.canvas.clear(Color::BLACK);
+                    d.canvas.fill_rect_copy(r, Color::TRANSPARENT);
+                    overlay::draw(d, o, &view);
+                });
             }
             let crop = vibe_gfx::Rect::new(0, 0, l.width as i32, l.height as i32);
             self.cx.video_show(index as u8, r, crop);
@@ -556,6 +681,7 @@ impl Player {
         let Some(pic) = I420::from_buffer(&f.data, l.width, l.height, l.stride, l.rows) else {
             return;
         };
+        let o = &self.overlay;
         ui.draw_canvas(self.canvas, |d| {
             let size = d.size();
             let area = vibe_gfx::Rect::new(0, 0, size.w, size.h);
@@ -571,7 +697,107 @@ impl Player {
                 d.canvas.fill_rect_copy(b, Color::BLACK);
             }
             draw_i420(&mut d.canvas, r, &pic);
+            overlay::draw(d, o, &view);
         });
+    }
+
+    fn pointer_moved(&mut self, ui: &mut Ui<Msg>, pos: Point) {
+        self.pointer = Some(pos);
+        let l = self.layout(ui);
+        let hit = l.hit(pos);
+        if let Some(f) = self.overlay.scrub.as_mut() {
+            *f = l.bar_at(pos.x);
+        }
+        self.overlay.hover = Some(hit);
+        self.poke(ui);
+    }
+
+    fn pressed(&mut self, ui: &mut Ui<Msg>, pos: Point) {
+        let l = self.layout(ui);
+        if l.hit(pos) == Hit::Bar && self.duration_us > 0 {
+            self.overlay.scrub = Some(l.bar_at(pos.x));
+            self.poke(ui);
+        }
+    }
+
+    fn released(&mut self, ui: &mut Ui<Msg>, pos: Point) {
+        if let Some(f) = self.overlay.scrub.take() {
+            let us = (f as f64 * self.duration_us as f64) as i64;
+            self.seek_to(ui, us);
+            self.poke(ui);
+            return;
+        }
+        if self.overlay.help {
+            self.overlay.help = false;
+            self.paint_controls(ui);
+            return;
+        }
+        match self.layout(ui).hit(pos) {
+            Hit::Play => self.toggle(ui),
+            Hit::Volume => self.toggle_mute(ui),
+            Hit::Open => self.ask(ui),
+            Hit::Fullscreen => self.cx.set_fullscreen(!self.cx.fullscreen()),
+            Hit::Bar | Hit::Band => {}
+            Hit::Picture => self.clicked(ui, pos),
+        }
+    }
+
+    fn key(&mut self, ui: &mut Ui<Msg>, key: Key, mods: Modifiers) {
+        if mods.ctrl || mods.alt || mods.logo {
+            if mods.ctrl && matches!(key, Key::Char('o') | Key::Char('O')) {
+                self.ask(ui);
+            }
+            return;
+        }
+        self.poke(ui);
+        let tenth = |n: u32| self.duration_us * n as i64 / 10;
+        match key {
+            Key::Char(' ') | Key::Char('k') | Key::Char('K') => {
+                self.toggle(ui);
+                self.sign(ui, if self.playing { Sign::Play } else { Sign::Pause });
+            }
+            Key::Left => self.seek_by(ui, -5_000_000),
+            Key::Right => self.seek_by(ui, 5_000_000),
+            Key::Char('j') | Key::Char('J') => self.seek_by(ui, -10_000_000),
+            Key::Char('l') | Key::Char('L') => self.seek_by(ui, 10_000_000),
+            Key::Home => self.seek_to(ui, 0),
+            Key::End => self.seek_to(ui, self.duration_us),
+            Key::Char(c @ '0'..='9') => {
+                let us = tenth(c as u32 - '0' as u32);
+                self.seek_to(ui, us);
+            }
+            Key::Up | Key::Down => {
+                if let Some((_, vol)) = self.sound {
+                    let v = if key == Key::Up {
+                        (vol + 10).min(100) / 10 * 10
+                    } else {
+                        vol.saturating_sub(1) / 10 * 10
+                    };
+                    self.set_volume(ui, v);
+                }
+            }
+            Key::Char('m') | Key::Char('M') => self.toggle_mute(ui),
+            Key::Char('o') | Key::Char('O') => {
+                if let Some((out, _)) = self.sound {
+                    self.cx.set_setting(Setting::SoundOutput((out + 1) % 3));
+                }
+            }
+            Key::Char('f') | Key::Char('F') => self.cx.set_fullscreen(!self.cx.fullscreen()),
+            // `?` (on most layouts Shift and `/`, which may arrive as `/`).
+            Key::Char('?') | Key::Char('/') => {
+                self.overlay.help = !self.overlay.help;
+                self.paint_controls(ui);
+            }
+            Key::Escape => {
+                if self.overlay.help {
+                    self.overlay.help = false;
+                    self.paint_controls(ui);
+                } else if self.cx.fullscreen() {
+                    self.cx.set_fullscreen(false);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -591,17 +817,26 @@ impl App for Player {
                     self.tick(ui);
                 }
             }
-            Msg::PlayPause => self.toggle(ui),
-            Msg::Seek(v) => {
-                let us = (v as f64 * self.duration_us as f64) as i64;
-                self.seek_to(ui, us);
-            }
             Msg::Click(g) => {
                 if g == self.click_gen && self.click.take().is_some() {
                     self.toggle(ui);
                 }
             }
-            Msg::Open => self.ask(ui),
+            Msg::Hide(g) => {
+                if g == self.hide_gen {
+                    self.may_hide(ui);
+                }
+            }
+            Msg::Fade(g) => {
+                if g == self.fade_gen {
+                    self.fade_step(ui);
+                }
+            }
+            Msg::SignEnd(g) => {
+                if g == self.sign_gen && self.overlay.sign.take().is_some() {
+                    self.paint_controls(ui);
+                }
+            }
             Msg::Opened(Some(p)) => {
                 self.resume_after_dialog = false;
                 self.start(ui, p);
@@ -614,7 +849,6 @@ impl App for Player {
             }
             Msg::Dialog(m) => self.dialogs.update(ui, m),
             Msg::Canvas(CanvasEvent::Resized(_)) => {
-                ui.set_visible(self.controls, !self.cx.fullscreen());
                 self.video_area = None;
                 self.draw(ui);
             }
@@ -637,47 +871,36 @@ impl App for Player {
                     s.cv.notify_all();
                 }
             }
+            Msg::Canvas(CanvasEvent::PointerMove { pos, .. }) => self.pointer_moved(ui, pos),
+            Msg::Canvas(CanvasEvent::PointerDown {
+                pos,
+                button: MouseButton::Left,
+                ..
+            }) => self.pressed(ui, pos),
             Msg::Canvas(CanvasEvent::PointerUp {
                 pos,
                 button: MouseButton::Left,
-            }) => self.clicked(ui, pos),
-            Msg::Canvas(CanvasEvent::KeyDown { key, .. }) => match key {
-                Key::Char(' ') => self.toggle(ui),
-                Key::Char('f') | Key::Char('F') => self.cx.set_fullscreen(!self.cx.fullscreen()),
-                Key::Escape if self.cx.fullscreen() => self.cx.set_fullscreen(false),
-                Key::Char('o') | Key::Char('O') => {
-                    if let Some((out, _)) = self.sound {
-                        self.cx.set_setting(Setting::SoundOutput((out + 1) % 3));
-                    }
+            }) => self.released(ui, pos),
+            Msg::Canvas(CanvasEvent::PointerLeave) => {
+                self.pointer = None;
+                self.overlay.hover = None;
+                if self.overlay.scrub.is_none() {
+                    self.paint_controls(ui);
                 }
-                Key::Up | Key::Down => {
-                    if let Some((_, vol)) = self.sound {
-                        let v = if key == Key::Up {
-                            (vol + 10).min(100) / 10 * 10
-                        } else {
-                            vol.saturating_sub(1) / 10 * 10
-                        };
-                        self.cx.set_setting(Setting::Volume(v));
-                    }
-                }
-                Key::Left => {
-                    let p = self.position();
-                    self.seek_to(ui, p - 10_000_000);
-                }
-                Key::Right => {
-                    let p = self.position();
-                    self.seek_to(ui, p + 10_000_000);
-                }
-                _ => {}
-            },
+            }
+            Msg::Canvas(CanvasEvent::KeyDown { key, mods }) => self.key(ui, key, mods),
             Msg::Canvas(_) => {}
             Msg::Settings(st) => {
                 let new = (st.sound_output, st.volume);
                 let old = self.sound.replace(new);
-                if old.is_some_and(|o| o != new) {
+                if let Some(o) = old
+                    && o.0 != new.0
+                {
                     let text = sound_text(new);
                     println!("video: sound: {}", text);
-                    ui.set_text(self.status, &alloc::format!("Sound: {text}"));
+                    self.sign(ui, Sign::Text(alloc::format!("Sound: {text}")));
+                } else if old.is_some_and(|o| o.1 != new.1) {
+                    self.paint_controls(ui);
                 }
                 if let Some(s) = &self.shared {
                     s.state.lock().sound = self.sound_state();
@@ -688,17 +911,12 @@ impl App for Player {
     }
 }
 
-/// "headphone jack, 70 %".
-fn sound_text((out, vol): (u8, u8)) -> String {
-    let name = match out {
+/// "headphone jack" (the output's name).
+fn sound_text((out, _): (u8, u8)) -> &'static str {
+    match out {
         SOUND_HEADPHONES => "headphone jack",
         SOUND_HDMI => "HDMI",
-        _ => "automatic (HDMI if the monitor takes sound)",
-    };
-    if vol == 0 {
-        alloc::format!("{name}, muted")
-    } else {
-        alloc::format!("{name}, {vol} %")
+        _ => "automatic",
     }
 }
 
@@ -728,8 +946,8 @@ fn main() -> i32 {
         return bench(args.get(1).map_or("/data/videos/test.mp4", String::as_str));
     }
     vibe_app::run(
-        WindowOptions::new("Video", 960, 600)
-            .min_size(480, 320)
+        WindowOptions::new("Video", 960, 540)
+            .min_size(480, 270)
             .app("Video", Icon::Play),
         Player::new,
     )

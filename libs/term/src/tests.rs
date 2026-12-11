@@ -966,3 +966,18 @@ fn incremental_paint_is_small() {
     assert!(b.needs_paint());
     assert!(!b.paint(&mut s.canvas(), &mut g, 2300).is_empty());
 }
+
+#[test]
+fn accent_recolours_the_cursor_and_selection_only() {
+    for base in [Scheme::dark(), Scheme::light()] {
+        // The preset's own accent changes nothing.
+        assert_eq!(base.with_accent(base.cursor), base);
+        let blue = vibe_gfx::Color::hex(0x5B9DF0);
+        let s = base.with_accent(blue);
+        assert_eq!(s.cursor, blue);
+        assert_ne!(s.selection, base.selection);
+        assert!(s.selection.is_opaque() && s.cursor_text.is_opaque());
+        // Colour 6 stays cyan, and so do the text and background.
+        assert_eq!((s.ansi, s.fg, s.bg), (base.ansi, base.fg, base.bg));
+    }
+}

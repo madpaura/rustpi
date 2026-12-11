@@ -74,8 +74,8 @@ impl Engine {
                     c.greeted = true;
                     c.name = app_name;
                     c.icon = if icon == NO_ICON { Icon::Grid } else { Icon::ALL.get(icon as usize).copied().unwrap_or(Icon::Grid) };
-                    let (w, h, dark) = (self.screen.w as u32, self.screen.h as u32, self.look.dark);
-                    self.send(client, Event::Welcome { version: vibe_proto::VERSION, screen_width: w, screen_height: h, dark });
+                    let (w, h, dark, accent) = (self.screen.w as u32, self.screen.h as u32, self.look.dark, self.accent);
+                    self.send(client, Event::Welcome { version: vibe_proto::VERSION, screen_width: w, screen_height: h, dark, accent });
                 }
                 other => {
                     if let Request::AttachBuffer { buffer, .. } = other {
@@ -323,9 +323,13 @@ impl Engine {
             title_dirty: true,
             snap: None,
             scaled: None,
+            snap_gen: 0,
             snap_dirty: true,
             dying: false,
             video: None,
+            video_refit: None,
+            video_before: None,
+            video_alpha: Rect::EMPTY,
             seq,
         };
         let want = w.clamp_content(Size::new(dim(s[0]), dim(s[1])));
@@ -372,7 +376,15 @@ impl Engine {
         self.stats.commits += 1;
         let bounds = Rect::new(0, 0, b.w, b.h);
         let resized = self.wins[i].pixels.size() != bounds.size();
-        let full = self.wins[i].full_copy || resized;
+        // Drawn at the size it was given: the interim video place of a mode change ends here.
+        let refit_ends = self.wins[i].video_refit.is_some() && bounds.size() == self.wins[i].sent_size;
+        // Pixels over the video plane keep their alpha (see `Window::video_alpha`); a new
+        // area re-reads the whole buffer under the new rule.
+        let keep = match self.wins[i].video {
+            Some(v) if self.wins[i].video_refit.is_none() || refit_ends => v.area.intersect(&bounds),
+            _ => Rect::EMPTY,
+        };
+        let full = self.wins[i].full_copy || resized || keep != self.wins[i].video_alpha;
         if resized {
             self.wins[i].pixels = Surface::new(b.w, b.h);
         }
@@ -391,14 +403,17 @@ impl Engine {
                 if !mem.read(client, b.handle, off, row) {
                     return false;
                 }
-                // The copy is made opaque so windows can be culled and blitted as copies.
+                // The copy is made opaque so windows can be culled and blitted as copies, except
+                // over the video plane, where the client's alpha shows the picture through.
                 // Client pixels are untrusted: channels above alpha (not premultiplied) are
                 // clamped first, so blending can never overflow.
-                for p in row.iter_mut() {
+                let (k0, k1) = if y >= keep.y && y < keep.bottom() { (keep.x, keep.right()) } else { (0, 0) };
+                for (x, p) in (r.x..).zip(row.iter_mut()) {
                     let a = *p >> 24;
                     if a != 255 {
                         let ch = |s: u32| ((*p >> s) & 255).min(a) << s;
-                        *p = blend_over(bg, a << 24 | ch(16) | ch(8) | ch(0));
+                        let clamped = a << 24 | ch(16) | ch(8) | ch(0);
+                        *p = if x >= k0 && x < k1 { clamped } else { blend_over(bg, clamped) };
                     }
                 }
             }
@@ -432,6 +447,18 @@ impl Engine {
         w.frame_cb = true;
         w.snap_dirty = true;
         w.configure_wait = false;
+        // Drawn at the size it was given: its own video area holds from now on.
+        if keep != w.video_alpha {
+            screen_damage.add(keep);
+            screen_damage.add(w.video_alpha);
+            w.video_alpha = keep;
+        }
+        if refit_ends {
+            // The hole moves from the interim place to the client's.
+            for r in [w.video_refit.take(), w.video.map(|v| v.area)].into_iter().flatten() {
+                screen_damage.add(r);
+            }
+        }
         let pending = w.configure_pending;
         if !w.mapped {
             self.map_window(i);

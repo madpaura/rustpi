@@ -150,12 +150,15 @@ fn win_size(t: &Terminal, px: Size) -> WinSize {
     }
 }
 
-fn scheme(dark: bool) -> Scheme {
+/// The terminal's colours: the light or dark preset with the desktop's accent (cursor,
+/// selection).
+fn scheme(dark: bool, accent: Color) -> Scheme {
     if dark {
         Scheme::dark()
     } else {
         Scheme::light()
     }
+    .with_accent(accent)
 }
 
 impl App_ {
@@ -167,7 +170,7 @@ impl App_ {
         start_ms: u64,
     ) -> App_ {
         let mut term = term;
-        term.set_scheme(scheme(cx.dark()));
+        term.set_scheme(scheme(cx.dark(), ui.theme().colors.accent));
         let mut a = App_ {
             cx: cx.clone(),
             term,
@@ -633,7 +636,8 @@ impl App for App_ {
             }
             Msg::AfterKey => self.frame(),
             Msg::Theme(dark) => {
-                let s = scheme(dark);
+                // Also an accent change: the toolkit's theme already has the new one.
+                let s = scheme(dark, ui.theme().colors.accent);
                 self.term.set_scheme(s);
                 self.frame();
             }

@@ -58,10 +58,16 @@ impl Engine {
         }
         let content = self.wins[i].content_rect(&self.look);
         let moved = old.map(|o| o.area) != v.map(|n| n.area);
+        let shown = self.wins[i].video_area();
         self.wins[i].video = v;
+        if v.is_none() {
+            self.wins[i].video_refit = None;
+            self.wins[i].video_before = None;
+        }
         if moved && self.wins[i].drawn() {
-            for a in [old, v].into_iter().flatten() {
-                self.damage.add(a.area.translate(content.x, content.y));
+            let now = self.wins[i].video_area();
+            for a in [old.map(|o| o.area), v.map(|n| n.area), shown, now].into_iter().flatten() {
+                self.damage.add(a.translate(content.x, content.y));
             }
         }
     }
@@ -344,6 +350,17 @@ impl Engine {
             w.anim = None;
             return;
         }
+        // On the display's planes the motion is macOS's: a slower genie into the dock, a zoom.
+        let dur = if self.anim_planes {
+            match kind {
+                AnimKind::Open => 240,
+                AnimKind::Close => 200,
+                AnimKind::Minimize | AnimKind::Unminimize => 480,
+            }
+        } else {
+            dur
+        };
+        let w = &mut self.wins[i];
         w.anim = Some(Anim { kind, start: now, dur, target });
         w.snap_dirty = true;
         w.anim_rect = w.visual_bounds();
@@ -427,7 +444,19 @@ impl Engine {
         let dur = if mode == Mode::Fullscreen || self.wins[i].mode == Mode::Fullscreen { 0 } else { self.anim_dur(GEO_MS) };
         self.damage_win(i);
         let now = self.now;
+        let look = self.look;
         let w = &mut self.wins[i];
+        // A video keeps its place in the new size until the client has drawn at it: the area
+        // it had at that size before, else the picture letterboxed in the whole content.
+        if let Some(v) = w.video {
+            let old = (w.content_size(&look), w.video_area().unwrap_or(v.area));
+            let new = crate::window::content_of(target, decor_for(mode, &look)).size();
+            w.video_refit = Some(match w.video_before {
+                Some((size, area)) if size == new => area,
+                _ => crate::window::letterbox(v.crop, new),
+            });
+            w.video_before = Some(old);
+        }
         w.mode = mode;
         w.title_dirty = true;
         w.snap_dirty = true;
@@ -559,7 +588,10 @@ impl Engine {
             if let Some(a) = self.wins[i].anim {
                 let old = self.wins[i].anim_rect;
                 self.damage.add(old);
-                if let Some((r, _)) = Engine::anim_geom(&self.wins[i], now) {
+                if self.anim_planes {
+                    // The window left the framebuffer once (above); the display moves it.
+                    self.wins[i].anim_rect = Rect::EMPTY;
+                } else if let Some((r, _)) = Engine::anim_geom(&self.wins[i], now) {
                     let vis = r.outset(self.look.reach);
                     self.damage.add(vis);
                     self.wins[i].anim_rect = vis;

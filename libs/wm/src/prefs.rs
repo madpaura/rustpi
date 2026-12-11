@@ -18,6 +18,8 @@
 //! | `wallpaper_minutes` | slideshow interval in minutes, `0` (never) .. `1440` | `0` |
 //! | `window_style` | `lagoon`, `bay` | `lagoon` |
 //! | `dock` | the Bay dock's apps, launcher names separated by commas | `Files,Terminal,Editor,Calculator,System Monitor,Settings` |
+//! | `gpu_animations` | the same booleans: windows animate on the display's hardware where it can | `true` |
+//! | `accent` | `teal`, `blue`, `purple`, `pink`, `red`, `orange`, `yellow`, `green`, `graphite` | `teal` |
 //!
 //! Parsing is total and tolerant: garbage (binary bytes, lines without `=`, bad values, a file
 //! larger than [`MAX_FILE`]) is skipped with a warning and the setting keeps its default, so
@@ -71,6 +73,10 @@ pub const KEY_WALLPAPER_MINUTES: &str = "wallpaper_minutes";
 pub const KEY_WINDOW_STYLE: &str = "window_style";
 /// Key of the Bay dock's pinned apps.
 pub const KEY_DOCK: &str = "dock";
+/// Key of the accent colour.
+pub const KEY_ACCENT: &str = "accent";
+/// Key of the display-animation switch.
+pub const KEY_GPU_ANIM: &str = "gpu_animations";
 
 /// The file's names for the sound outputs, by [`Settings::sound_output`] value.
 pub const SOUND_OUTPUT_NAMES: [&str; 3] = ["auto", "headphones", "hdmi"];
@@ -316,6 +322,11 @@ pub fn entry(s: &Setting) -> (&'static str, String) {
             String::from(vibe_proto::WINDOW_STYLES.get(*v as usize).copied().unwrap_or("lagoon")),
         ),
         Setting::DockPins(v) => (KEY_DOCK, v.clone()),
+        Setting::GpuAnim(v) => (KEY_GPU_ANIM, b(*v)),
+        Setting::Accent(v) => (
+            KEY_ACCENT,
+            String::from(vibe_proto::ACCENTS.get(*v as usize).copied().unwrap_or("teal")),
+        ),
     }
 }
 
@@ -411,6 +422,19 @@ pub fn apply_file(p: &Prefs, s: &mut Settings, warnings: &mut Vec<String>) {
             s.dock_pins = v.trim().to_string();
         } else {
             bad(KEY_DOCK, v);
+        }
+    }
+    if let Some(v) = p.get(KEY_GPU_ANIM) {
+        match parse_bool(v) {
+            Some(on) => s.gpu_anim = on,
+            None => bad(KEY_GPU_ANIM, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_ACCENT) {
+        let low = v.trim().to_ascii_lowercase();
+        match vibe_proto::ACCENTS.iter().position(|n| *n == low) {
+            Some(k) => s.accent = k as u8,
+            None => bad(KEY_ACCENT, v),
         }
     }
 }
@@ -873,6 +897,16 @@ mod tests {
         assert_eq!(r.settings.window_style, vibe_proto::WINDOW_LAGOON);
         store(&mut p, &Setting::WindowStyle(vibe_proto::WINDOW_BAY));
         assert!(p.to_text().contains("window_style = bay\n"));
+        // The accent: by name, a bad one keeps teal.
+        assert_eq!(resolve(Some(b"accent = Purple\n"), &Overrides::default()).settings.accent, 2);
+        let r = resolve(Some(b"accent = mauve\n"), &Overrides::default());
+        assert_eq!((r.settings.accent, r.file_warnings.len()), (0, 1));
+        assert!(!resolve(Some(b"gpu_animations = off\n"), &Overrides::default()).settings.gpu_anim);
+        assert!(resolve(None, &Overrides::default()).settings.gpu_anim);
+        store(&mut p, &Setting::GpuAnim(false));
+        assert!(p.to_text().contains("gpu_animations = false\n"));
+        store(&mut p, &Setting::Accent(8));
+        assert!(p.to_text().contains("accent = graphite\n"));
         // The dock: names as written; empty pins nothing.
         let r = resolve(Some(b"dock = Files, Video\n"), &Overrides::default());
         assert_eq!(r.settings.dock_pins, "Files, Video");

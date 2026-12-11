@@ -148,6 +148,7 @@ mod cursor;
 mod dock;
 mod engine;
 mod frost;
+mod genie;
 mod input;
 pub mod keymap;
 mod look;
@@ -289,6 +290,10 @@ pub struct Config {
     pub window_style: u8,
     /// The Bay dock's pinned apps ([`vibe_proto::Settings::dock_pins`]).
     pub dock_pins: alloc::string::String,
+    /// The accent colour ([`vibe_proto::Settings::accent`]; an unknown one means teal).
+    pub accent: u8,
+    /// Window animations on the display where it can ([`vibe_proto::Settings::gpu_anim`]).
+    pub gpu_anim: bool,
 }
 
 /// The network as the Bay top bar shows it ([`Engine::set_network`]).
@@ -350,8 +355,25 @@ impl Default for Config {
             wallpaper_minutes: 0,
             window_style: vibe_proto::WINDOW_LAGOON,
             dock_pins: alloc::string::String::from(vibe_proto::DEFAULT_DOCK_PINS),
+            accent: 0,
+            gpu_anim: true,
         }
     }
+}
+
+/// A part of an animating window's snapshot on the display ([`Engine::anim_planes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimPlane {
+    /// The window ([`Engine::anim_snapshot`]).
+    pub window: u32,
+    /// Its snapshot's generation (a new one must be sent again).
+    pub snap: u32,
+    /// In the snapshot.
+    pub src: Rect,
+    /// On screen (inside it).
+    pub dst: Rect,
+    /// Opacity, 255 opaque.
+    pub alpha: u8,
 }
 
 /// What the display's video plane should show ([`Engine::video_out`]).

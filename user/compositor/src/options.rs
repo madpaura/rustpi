@@ -21,6 +21,8 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 /// | `perfpanel` | (measurement) offset every other CPU sample so each status period repaints the panel's gauges: with `perf`, one panel-tick frame per 2 s window |
 /// | `wmlog` | log the window list (geometry, state) whenever it changes (tests) |
 /// | `debugkeys` | Ctrl+Alt+Shift+F12 crashes the compositor on purpose (restart tests) |
+/// | `gpuanim=off` | animate windows on the CPU even where the display could (`animplanes`) |
+///
 /// The board's identity (the raspberry or the banana, `vibe_brand::Identity`) is not an option:
 /// it comes from the board's model ([`identity`]); `wallpaper=rustpi|banana` names it only where
 /// the model does not (QEMU).
@@ -33,6 +35,8 @@ pub struct Options {
     pub perf_panel: bool,
     pub wmlog: bool,
     pub debug_keys: bool,
+    /// `gpuanim=off`: window animations on the CPU only.
+    pub no_gpu_anim: bool,
 }
 
 impl Options {
@@ -41,6 +45,7 @@ impl Options {
         for a in args {
             match a.split_once('=') {
                 Some(("cursor", "sw")) => o.sw_cursor = true,
+                Some(("gpuanim", "off")) => o.no_gpu_anim = true,
                 _ => match a {
                     "swcursor" => o.sw_cursor = true,
                     "bootanim" => o.boot_anim = true,
