@@ -322,6 +322,7 @@ fn main() -> i32 {
         wallpaper_minutes: settings.wallpaper_minutes,
         window_style: settings.window_style,
         accent: settings.accent,
+        gpu_anim: settings.gpu_anim,
         dock_pins: settings.dock_pins.clone(),
         apps: if opts.rustpi {
             // The About entry opens "About RustPi" there.
@@ -436,7 +437,7 @@ fn main() -> i32 {
     {
         c.anim = Some(animplanes::AnimPlanes::new(m));
         c.eng.set_anim_planes(true);
-        println!("compositor: window animations on the display's planes (gpuanim=off: CPU)");
+        println!("compositor: window animations can run on the display's planes (Settings -> Appearance; gpuanim=off: never)");
     }
     c.net_changed();
     c.setup_cursor();

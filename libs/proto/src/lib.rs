@@ -102,7 +102,8 @@
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
 //! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), then the accent colour
-//! ([`Setting::Accent`], tag 13), last. The accent also rides on `Welcome` and `ThemeChanged`
+//! ([`Setting::Accent`], tag 13), then the display-animation switch ([`Setting::GpuAnim`],
+//! tag 14) and whether the display can ([`Settings::gpu_anim_available`]), last. The accent also rides on `Welcome` and `ThemeChanged`
 //! (a byte after `dark`), so every client's toolkit follows it.
 //!
 //! ## Display: resolution and UI scale
@@ -723,6 +724,11 @@ pub struct Settings {
     pub dock_pins: String,
     /// The accent colour of buttons, toggles, selections and focus: an index into [`ACCENTS`].
     pub accent: u8,
+    /// Window animations on the display's hardware (scaled by it, no CPU drawing per frame)
+    /// where it can: the user's choice.
+    pub gpu_anim: bool,
+    /// The display can animate windows itself (reported by the compositor; not a preference).
+    pub gpu_anim_available: bool,
 }
 
 /// Longest [`Settings::dock_pins`] text.
@@ -813,6 +819,8 @@ impl Default for Settings {
             window_style: WINDOW_LAGOON,
             dock_pins: String::from(DEFAULT_DOCK_PINS),
             accent: 0,
+            gpu_anim: true,
+            gpu_anim_available: false,
         }
     }
 }
@@ -835,6 +843,7 @@ impl Settings {
             Setting::WindowStyle(v) => self.window_style = *v,
             Setting::DockPins(v) => self.dock_pins = v.clone(),
             Setting::Accent(v) => self.accent = *v,
+            Setting::GpuAnim(v) => self.gpu_anim = *v,
         }
     }
 
@@ -890,6 +899,8 @@ pub enum Setting {
     DockPins(String),
     /// The accent colour: an index into [`ACCENTS`] (others are rejected).
     Accent(u8),
+    /// Window animations on the display's hardware where it can ([`Settings::gpu_anim`]).
+    GpuAnim(bool),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1536,6 +1547,10 @@ impl Setting {
                 w.u8(13);
                 w.u8(*v);
             }
+            Setting::GpuAnim(v) => {
+                w.u8(14);
+                w.bool(*v);
+            }
         }
         Ok(())
     }
@@ -1556,6 +1571,7 @@ impl Setting {
             11 => Setting::WindowStyle(r.u8()?),
             12 => Setting::DockPins(r.str(MAX_DOCK_PINS)?),
             13 => Setting::Accent(r.u8()?),
+            14 => Setting::GpuAnim(r.bool()?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1992,6 +2008,8 @@ impl Event {
                 w.u8(settings.window_style);
                 w.str(&settings.dock_pins, MAX_DOCK_PINS)?;
                 w.u8(settings.accent);
+                w.bool(settings.gpu_anim);
+                w.bool(settings.gpu_anim_available);
             }
             Event::VideoSupport { ok } => {
                 w.u8(18);
@@ -2085,6 +2103,8 @@ impl Event {
                     window_style: r.u8()?,
                     dock_pins: r.str(MAX_DOCK_PINS)?,
                     accent: r.u8()?,
+                    gpu_anim: r.bool()?,
+                    gpu_anim_available: r.bool()?,
                 },
             },
             18 => Event::VideoSupport { ok: r.bool()? },

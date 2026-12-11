@@ -290,6 +290,8 @@ pub struct Config {
     pub dock_pins: alloc::string::String,
     /// The accent colour ([`vibe_proto::Settings::accent`]; an unknown one means teal).
     pub accent: u8,
+    /// Window animations on the display where it can ([`vibe_proto::Settings::gpu_anim`]).
+    pub gpu_anim: bool,
 }
 
 /// The network as the Bay top bar shows it ([`Engine::set_network`]).
@@ -352,6 +354,7 @@ impl Default for Config {
             window_style: vibe_proto::WINDOW_LAGOON,
             dock_pins: alloc::string::String::from(vibe_proto::DEFAULT_DOCK_PINS),
             accent: 0,
+            gpu_anim: true,
         }
     }
 }

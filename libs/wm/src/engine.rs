@@ -82,8 +82,11 @@ pub struct Engine {
     pub(crate) sw_cursor: bool,
     /// The display has a video plane (set by the host).
     pub(crate) video_plane: bool,
-    /// Windows animate on the display's planes (set by the host): see [`Engine::anim_planes`].
+    /// Windows animate on the display's planes: the host can ([`Engine::set_anim_planes`]) and
+    /// the user wants it ([`vibe_proto::Settings::gpu_anim`]). See [`Engine::anim_planes`].
     pub(crate) anim_planes: bool,
+    pub(crate) anim_capable: bool,
+    pub(crate) gpu_anim: bool,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -251,6 +254,8 @@ impl Engine {
             sw_cursor: cfg.software_cursor,
             video_plane: false,
             anim_planes: false,
+            anim_capable: false,
+            gpu_anim: cfg.gpu_anim,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -701,6 +706,8 @@ impl Engine {
             window_style: self.look.style,
             dock_pins: self.dock_pins.clone(),
             accent: self.accent,
+            gpu_anim: self.gpu_anim,
+            gpu_anim_available: self.anim_capable,
         }
     }
 
@@ -787,6 +794,15 @@ impl Engine {
                 if c {
                     self.dock_pins = v.clone();
                     self.dirty_panel();
+                    self.broadcast_settings();
+                }
+                c
+            }
+            Setting::GpuAnim(v) => {
+                let c = *v != self.gpu_anim;
+                if c {
+                    self.gpu_anim = *v;
+                    self.apply_anim_planes();
                     self.broadcast_settings();
                 }
                 c
@@ -1132,8 +1148,26 @@ impl Engine {
     /// the framebuffer and [`Engine::anim_planes`] says where its snapshot goes each frame, so a
     /// frame of animation repaints nothing. Openings zoom in, closings out, minimizing into the
     /// dock is a genie.
+    /// `on`: the host can (the switch in Settings decides whether it does).
     pub fn set_anim_planes(&mut self, on: bool) {
-        self.anim_planes = on;
+        self.anim_capable = on;
+        self.apply_anim_planes();
+        self.broadcast_settings();
+    }
+
+    fn apply_anim_planes(&mut self) {
+        let on = self.anim_capable && self.gpu_anim;
+        if on != self.anim_planes {
+            self.anim_planes = on;
+            // A window animating now is drawn the other way from the next frame.
+            for w in &mut self.wins {
+                if w.anim.is_some() {
+                    w.anim_rect = w.visual_bounds();
+                    w.snap_dirty = true;
+                }
+            }
+            self.damage_all();
+        }
     }
 
     /// Where animating windows' snapshots go now, bottom to top (empty unless

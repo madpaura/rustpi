@@ -22,6 +22,8 @@ pub struct Ids {
     pub theme_caption: WidgetId,
     pub window_style: WidgetId,
     pub motion: WidgetId,
+    pub gpu_anim: WidgetId,
+    pub gpu_anim_hint: WidgetId,
     pub layout: WidgetId,
     pub layout_hint: WidgetId,
     pub test_field: WidgetId,
@@ -215,6 +217,21 @@ fn appearance(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId
                             .bind(&mut ids.motion);
                     },
                 );
+                setting_row(
+                    b,
+                    "Animate windows on the display hardware",
+                    "Opening, closing and minimizing (a genie into the dock) scaled by the display itself: \
+                     smooth, and no work for the processor.",
+                    |b| {
+                        b.switch(s.gpu_anim && s.gpu_anim_available)
+                            .on_toggle(Msg::GpuAnim)
+                            .bind(&mut ids.gpu_anim);
+                    },
+                );
+                b.caption(crate::GPU_ANIM_HINT)
+                    .wrap()
+                    .visible(!s.gpu_anim_available)
+                    .bind(&mut ids.gpu_anim_hint);
             });
             // Last, so the cards above keep their places.
             b.card().spacing(10).children(|b| {
