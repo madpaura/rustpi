@@ -148,6 +148,7 @@ mod cursor;
 mod dock;
 mod engine;
 mod frost;
+mod genie;
 mod input;
 pub mod keymap;
 mod look;
@@ -353,6 +354,21 @@ impl Default for Config {
             accent: 0,
         }
     }
+}
+
+/// A part of an animating window's snapshot on the display ([`Engine::anim_planes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimPlane {
+    /// The window ([`Engine::anim_snapshot`]).
+    pub window: u32,
+    /// Its snapshot's generation (a new one must be sent again).
+    pub snap: u32,
+    /// In the snapshot.
+    pub src: Rect,
+    /// On screen (inside it).
+    pub dst: Rect,
+    /// Opacity, 255 opaque.
+    pub alpha: u8,
 }
 
 /// What the display's video plane should show ([`Engine::video_out`]).

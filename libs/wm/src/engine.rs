@@ -82,6 +82,8 @@ pub struct Engine {
     pub(crate) sw_cursor: bool,
     /// The display has a video plane (set by the host).
     pub(crate) video_plane: bool,
+    /// Windows animate on the display's planes (set by the host): see [`Engine::anim_planes`].
+    pub(crate) anim_planes: bool,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -248,6 +250,7 @@ impl Engine {
             reduce_motion: cfg.reduce_motion,
             sw_cursor: cfg.software_cursor,
             video_plane: false,
+            anim_planes: false,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -1122,6 +1125,50 @@ impl Engine {
     /// [`vibe_proto::Request::VideoQuery`]; `VideoShow` is refused without one).
     pub fn set_video_plane(&mut self, on: bool) {
         self.video_plane = on;
+    }
+
+    /// Animates windows on the display's planes (the host can show ARGB pictures over the
+    /// framebuffer, `vibe_abi::display::VIDEO_ABOVE`): an animating window is then left out of
+    /// the framebuffer and [`Engine::anim_planes`] says where its snapshot goes each frame, so a
+    /// frame of animation repaints nothing. Openings zoom in, closings out, minimizing into the
+    /// dock is a genie.
+    pub fn set_anim_planes(&mut self, on: bool) {
+        self.anim_planes = on;
+    }
+
+    /// Where animating windows' snapshots go now, bottom to top (empty unless
+    /// [`Engine::set_anim_planes`]): window id (as [`Engine::anim_snapshot`] takes it), the
+    /// snapshot's generation, and its parts on screen.
+    pub fn anim_planes(&self) -> Vec<crate::AnimPlane> {
+        let mut out = Vec::new();
+        if !self.anim_planes {
+            return out;
+        }
+        let screen = Rect::new(0, 0, self.screen.w, self.screen.h);
+        let mut parts = Vec::new();
+        for w in &self.wins {
+            let (Some(a), Some(_)) = (w.anim, w.snap.as_ref()) else { continue };
+            let p = crate::look::progress(a.start, a.dur, self.now);
+            let e = crate::look::ease_out(p);
+            parts.clear();
+            match a.kind {
+                crate::window::AnimKind::Open => parts.extend(crate::genie::zoom(w.frame, 0.85 + 0.15 * e, (e * 255.0) as u8, screen)),
+                crate::window::AnimKind::Close => parts.extend(crate::genie::zoom(w.frame, 1.0 - 0.1 * e, ((1.0 - e) * 255.0) as u8, screen)),
+                crate::window::AnimKind::Minimize => crate::genie::genie(w.frame, a.target, p, screen, &mut parts),
+                crate::window::AnimKind::Unminimize => crate::genie::genie(w.frame, a.target, 1.0 - p, screen, &mut parts),
+            }
+            for part in &parts {
+                out.push(crate::AnimPlane { window: w.id, snap: w.snap_gen, src: part.src, dst: part.dst, alpha: part.alpha });
+            }
+        }
+        out
+    }
+
+    /// The snapshot of animating window `id` ([`Engine::anim_planes`]): premultiplied pixels
+    /// of its frame, transparent around the rounded corners, and its generation.
+    pub fn anim_snapshot(&self, id: u32) -> Option<(&vibe_gfx::Surface<'static>, u32)> {
+        let w = self.wins.iter().find(|w| w.id == id)?;
+        Some((w.snap.as_ref()?, w.snap_gen))
     }
 
     /// The videos to show on the display's video planes now, bottom to top (at most `max`,

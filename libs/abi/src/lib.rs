@@ -337,6 +337,9 @@ pub mod sys {
     /// top), each scaled by the hardware into its `dst`, all under the framebuffer, which then
     /// blends with per-pixel alpha: the pictures show where the framebuffer is transparent
     /// (premultiplied `0x00000000`). `n == 0` removes them (the framebuffer is opaque again).
+    /// ARGB pictures with `display::VIDEO_ABOVE` go over the framebuffer instead (and under the
+    /// cursor), blended with their own alpha times their fade: a compositor animates windows
+    /// with them, the display scaling and fading them each frame.
     /// Each picture is a buffer from `VC_BUFFER` (needs `READ`); the display keeps it alive
     /// while shown. The list replaces the previous one at the next frame. The hardware's line
     /// memory may not hold them all: the topmost that fit are shown, their count returned.
@@ -1010,11 +1013,21 @@ pub mod display {
     /// `DisplayInfo::flags`: the display has a video plane (`DISPLAY_VIDEO`).
     pub const FLAG_VIDEO_PLANE: u32 = 1 << 5;
     /// `DISPLAY_VIDEO`: the most planes in one list.
-    pub const VIDEO_PLANES_MAX: usize = 4;
+    pub const VIDEO_PLANES_MAX: usize = 40;
     /// `VideoPlane::format`: 8-bit Y, then U and V at half resolution both ways (I420).
     pub const VIDEO_I420: u32 = 1;
-    /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601.
+    /// `VideoPlane::format`: 32-bit premultiplied `0xAARRGGBB` (the framebuffer's format), one
+    /// plane: `offsets[0]`, `pitches[0]` (bytes). Any position and size.
+    pub const VIDEO_ARGB: u32 = 2;
+    /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601 (I420 only).
     pub const VIDEO_BT709: u32 = 1;
+    /// `VideoPlane::flags`: over the framebuffer (a window animating on the display), else
+    /// under it. Planes over it come after the ones under it in the list.
+    pub const VIDEO_ABOVE: u32 = 1 << 1;
+    /// `VideoPlane::flags` bits 8..16: how far the plane is faded out (0 opaque, 255 invisible);
+    /// its own alpha (ARGB) is multiplied by what is left.
+    pub const VIDEO_FADE_SHIFT: u32 = 8;
+    pub const VIDEO_FADE_MASK: u32 = 0xff << VIDEO_FADE_SHIFT;
     /// `DISPLAY_FRAMEBUFFER` cache modes. Default: normal write-back cacheable memory — what
     /// the host reads (coherent with the guest's caches on HVF/KVM, irrelevant under TCG) and
     /// by far the fastest to draw into.

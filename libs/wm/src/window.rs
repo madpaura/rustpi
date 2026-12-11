@@ -129,6 +129,9 @@ pub(crate) struct Window {
     pub snap_dirty: bool,
     /// The snapshot scaled to the current animation size.
     pub scaled: Option<Surface<'static>>,
+    /// Counts the snapshots made ([`Window::snap`]): the host re-sends a new one to the display
+    /// when animating on its planes.
+    pub snap_gen: u32,
     /// Destroyed by its client: only its close animation remains.
     pub dying: bool,
     /// Taskbar order (creation sequence).

@@ -323,6 +323,7 @@ impl Engine {
             title_dirty: true,
             snap: None,
             scaled: None,
+            snap_gen: 0,
             snap_dirty: true,
             dying: false,
             video: None,

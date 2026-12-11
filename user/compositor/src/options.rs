@@ -21,6 +21,7 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 /// | `perfpanel` | (measurement) offset every other CPU sample so each status period repaints the panel's gauges: with `perf`, one panel-tick frame per 2 s window |
 /// | `wmlog` | log the window list (geometry, state) whenever it changes (tests) |
 /// | `debugkeys` | Ctrl+Alt+Shift+F12 crashes the compositor on purpose (restart tests) |
+/// | `gpuanim=off` | animate windows on the CPU even where the display could (`animplanes`) |
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
     /// `wallpaper=rustpi`: the RustPi wallpaper (the Raspberry Pi's default command line).
@@ -32,6 +33,8 @@ pub struct Options {
     pub perf_panel: bool,
     pub wmlog: bool,
     pub debug_keys: bool,
+    /// `gpuanim=off`: window animations on the CPU only.
+    pub no_gpu_anim: bool,
 }
 
 impl Options {
@@ -41,6 +44,7 @@ impl Options {
             match a.split_once('=') {
                 Some(("cursor", "sw")) => o.sw_cursor = true,
                 Some(("wallpaper", "rustpi")) => o.rustpi = true,
+                Some(("gpuanim", "off")) => o.no_gpu_anim = true,
                 _ => match a {
                     "swcursor" => o.sw_cursor = true,
                     "bootanim" => o.boot_anim = true,
