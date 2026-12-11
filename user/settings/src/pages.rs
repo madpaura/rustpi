@@ -50,6 +50,7 @@ pub struct Ids {
     pub bt: crate::bluetooth::BtIds,
     pub sound: crate::sound::SoundIds,
     pub wall: crate::wallpaper::WallIds,
+    pub accent: crate::accent::Ids,
 }
 
 /// The UI scales offered, as on the segmented control.
@@ -227,6 +228,7 @@ fn appearance(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId
                     .on_select(Msg::WindowStyle)
                     .bind(&mut ids.window_style);
             });
+            crate::accent::build(b, &mut ids.accent, s.accent);
         },
     )
 }

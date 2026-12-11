@@ -152,6 +152,8 @@ pub struct Engine {
     pub(crate) popup: crate::popup::Popup,
     /// Bay: the dock's pinned apps, launcher names separated by commas.
     pub(crate) dock_pins: String,
+    /// The accent colour (an index into [`vibe_proto::ACCENTS`]).
+    pub(crate) accent: u8,
     /// Bay: the network as the top bar shows it.
     pub(crate) net: crate::NetStatus,
     pub(crate) calendar: Calendar,
@@ -235,7 +237,7 @@ impl Engine {
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
         let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
         let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
-        let look = Look::new(fonts, cfg.dark, cfg.window_style, scale);
+        let look = Look::new(fonts, cfg.dark, cfg.window_style, cfg.accent, scale);
         let corner_r = look.radius - look.line;
         let mut kbd = Keyboard::new(cfg.layout);
         kbd.repeat_delay = cfg.repeat_delay_ms;
@@ -265,7 +267,7 @@ impl Engine {
             frost_dirty: true,
             corner: corner_mask(corner_r),
             corner_r,
-            cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
+            cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale), cfg.accent),
             cursor_base: cfg.cursor_size,
             boot_screen: cfg.boot_screen.unwrap_or(screen),
             fixed_resolution: cfg.fixed_resolution,
@@ -305,6 +307,7 @@ impl Engine {
             menu: Menu::new(),
             popup: crate::popup::Popup::new(),
             dock_pins: cfg.dock_pins.clone(),
+            accent: if (cfg.accent as usize) < vibe_proto::ACCENTS.len() { cfg.accent } else { 0 },
             net: crate::NetStatus::default(),
             calendar: Calendar::new(),
             switcher: Switcher::new(),
@@ -374,13 +377,13 @@ impl Engine {
         if scale == old {
             return;
         }
-        self.look = Look::new(self.fonts, self.look.dark, self.look.style, scale);
+        self.look = Look::new(self.fonts, self.look.dark, self.look.style, self.accent, scale);
         self.corner_r = self.look.radius - self.look.line;
         self.corner = corner_mask(self.corner_r);
         self.glyphs = GlyphCache::new(glyph_budget(scale));
         self.icons = IconCache::new();
         self.shadows = ShadowCache::new(6);
-        self.cursors = CursorSet::new(cursor_px(self.cursor_base, scale));
+        self.cursors = CursorSet::new(cursor_px(self.cursor_base, scale), self.accent);
         self.cursor_changed = true;
         self.panel.place(self.screen, scale, self.look.is_bay());
         self.place_launcher();
@@ -511,7 +514,12 @@ impl Engine {
         if dark == self.look.dark {
             return;
         }
-        self.look = Look::new(self.fonts, dark, self.look.style, self.look.s);
+        self.look = Look::new(self.fonts, dark, self.look.style, self.accent, self.look.s);
+        self.theme_changed();
+    }
+
+    /// Repaints everything in the new colours and tells every client (light/dark or accent).
+    fn theme_changed(&mut self) {
         self.wallpaper_theme_changed();
         for w in &mut self.wins {
             w.title_dirty = true;
@@ -522,12 +530,32 @@ impl Engine {
         self.menu.dirty = true;
         self.calendar.dirty = true;
         self.switcher.dirty = true;
+        let (dark, accent) = (self.look.dark, self.accent);
         let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.greeted).map(|c| c.id).collect();
         for c in ids {
-            self.send(c, Event::ThemeChanged { dark });
+            self.send(c, Event::ThemeChanged { dark, accent });
         }
         self.damage_all();
         self.broadcast_settings();
+    }
+
+    /// The accent colour ([`vibe_proto::Settings::accent`]).
+    pub fn accent(&self) -> u8 {
+        self.accent
+    }
+
+    /// Switches the accent colour (an index into [`vibe_proto::ACCENTS`]; others are ignored):
+    /// the shell and every client recolour.
+    pub fn set_accent(&mut self, accent: u8) {
+        if accent == self.accent || accent as usize >= vibe_proto::ACCENTS.len() {
+            return;
+        }
+        self.accent = accent;
+        self.look = Look::new(self.fonts, self.look.dark, self.look.style, accent, self.look.s);
+        // The busy cursor's arc is in the accent colour.
+        self.cursors = CursorSet::new(cursor_px(self.cursor_base, self.look.s), accent);
+        self.cursor_changed = true;
+        self.theme_changed();
     }
 
     /// The window style ([`vibe_proto::WINDOW_LAGOON`] or [`vibe_proto::WINDOW_BAY`]).
@@ -542,7 +570,7 @@ impl Engine {
         if style == self.look.style || style > vibe_proto::WINDOW_BAY {
             return;
         }
-        self.look = Look::new(self.fonts, self.look.dark, style, self.look.s);
+        self.look = Look::new(self.fonts, self.look.dark, style, self.accent, self.look.s);
         self.corner_r = self.look.radius - self.look.line;
         self.corner = corner_mask(self.corner_r);
         self.frost_dirty = true;
@@ -669,6 +697,7 @@ impl Engine {
             wallpaper_minutes: self.wall.minutes,
             window_style: self.look.style,
             dock_pins: self.dock_pins.clone(),
+            accent: self.accent,
         }
     }
 
@@ -757,6 +786,14 @@ impl Engine {
                     self.dirty_panel();
                     self.broadcast_settings();
                 }
+                c
+            }
+            Setting::Accent(v) => {
+                if *v as usize >= vibe_proto::ACCENTS.len() {
+                    return false;
+                }
+                let c = *v != self.accent;
+                self.set_accent(*v);
                 c
             }
             Setting::WindowStyle(v) => {
@@ -1105,7 +1142,7 @@ impl Engine {
                 return None;
             }
             let content = w.content_rect(&self.look);
-            let area = v.area.translate(content.x, content.y);
+            let area = w.video_area().unwrap_or(v.area).translate(content.x, content.y);
             let vis = area.intersect(&content).intersect(&screen);
             if vis.w < 4 || vis.h < 4 {
                 return None;

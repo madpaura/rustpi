@@ -442,7 +442,7 @@ impl Client {
                     self.awaiting_frame = false;
                     self.frames += 1;
                 }
-                PEvent::ThemeChanged { dark } => self.app.set_dark(dark),
+                PEvent::ThemeChanged { dark, .. } => self.app.set_dark(dark),
                 PEvent::Welcome { .. } | PEvent::Error { .. } => {}
                 ref other => {
                     let mut evs = Vec::new();

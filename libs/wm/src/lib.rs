@@ -287,6 +287,8 @@ pub struct Config {
     pub window_style: u8,
     /// The Bay dock's pinned apps ([`vibe_proto::Settings::dock_pins`]).
     pub dock_pins: alloc::string::String,
+    /// The accent colour ([`vibe_proto::Settings::accent`]; an unknown one means teal).
+    pub accent: u8,
 }
 
 /// The network as the Bay top bar shows it ([`Engine::set_network`]).
@@ -348,6 +350,7 @@ impl Default for Config {
             wallpaper_minutes: 0,
             window_style: vibe_proto::WINDOW_LAGOON,
             dock_pins: alloc::string::String::from(vibe_proto::DEFAULT_DOCK_PINS),
+            accent: 0,
         }
     }
 }

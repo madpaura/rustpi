@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+mod accent;
 mod bluetooth;
 mod clock;
 mod network;
@@ -69,6 +70,7 @@ pub enum Msg {
     Visible(bool),
     Tick(u32),
     Tile(bool, CanvasEvent),
+    Accent(CanvasEvent),
     Motion(bool),
     WindowStyle(usize),
     Layout(usize),
@@ -106,6 +108,9 @@ struct SettingsApp {
     dark: Palette,
     hover: [bool; 2],
     focus: [bool; 2],
+    /// The accent swatch under the pointer, and whether the row has the keyboard.
+    accent_hover: Option<u8>,
+    accent_focus: bool,
     tick_gen: u32,
     ticking: bool,
     /// The resolution choices shown in the dropdown.
@@ -147,6 +152,8 @@ impl SettingsApp {
             dark,
             hover: [false; 2],
             focus: [false; 2],
+            accent_hover: None,
+            accent_focus: false,
             tick_gen: 0,
             ticking: false,
             modes: alloc::vec::Vec::new(),
@@ -252,6 +259,7 @@ impl SettingsApp {
         if first || old.dark != s.dark {
             ui.set_text(self.ids.theme_caption, theme_caption(s.dark));
         }
+        let recolour = first || old.accent != s.accent || old.dark != s.dark;
         ui.set_checked(self.ids.motion, s.reduce_motion);
         ui.set_selected(self.ids.window_style, Some((s.window_style as usize).min(1)));
         ui.set_selected(self.ids.layout, Some(if s.layout == "fr" { 1 } else { 0 }));
@@ -277,6 +285,17 @@ impl SettingsApp {
                 ui.set_text(self.ids.time, &clock::time_text(&t, h24));
                 ui.set_text(self.ids.date, &clock::date_text(&t));
             }
+        }
+        if recolour {
+            let a = self.settings.accent;
+            ui.set_text(self.ids.accent.name, &accent::name(a));
+            // The theme previews show the chosen accent too.
+            if let Ok(f) = vibe_app::fonts() {
+                self.light = Theme::light(f).with_accent(a).colors;
+                self.dark = Theme::dark(f).with_accent(a).colors;
+            }
+            self.redraw_accents(ui);
+            self.redraw_tiles(ui);
         }
     }
 
@@ -399,6 +418,61 @@ impl SettingsApp {
         }
     }
 
+    fn redraw_accents(&mut self, ui: &mut Ui<Msg>) {
+        let st = accent::State {
+            selected: self.settings.accent,
+            hover: self.accent_hover,
+            focused: self.accent_focus,
+            dark: self.settings.dark,
+        };
+        ui.draw_canvas(self.ids.accent.row, |d| accent::draw(d, &st));
+    }
+
+    fn accent_event(&mut self, ui: &mut Ui<Msg>, ev: CanvasEvent) {
+        let n = vibe_proto::ACCENTS.len() as u8;
+        let pick = |a: &mut Self, i: u8| {
+            if i != a.settings.accent {
+                a.set(Setting::Accent(i));
+            }
+        };
+        match ev {
+            CanvasEvent::Resized(_) => self.redraw_accents(ui),
+            CanvasEvent::PointerMove { pos, .. } => {
+                let theme = ui.theme();
+                let h = accent::at(pos.x, |v| theme.px(v));
+                if h != self.accent_hover {
+                    self.accent_hover = h;
+                    self.redraw_accents(ui);
+                }
+            }
+            CanvasEvent::PointerLeave => {
+                self.accent_hover = None;
+                self.redraw_accents(ui);
+            }
+            CanvasEvent::PointerUp { pos, .. } => {
+                let theme = ui.theme();
+                if let Some(i) = accent::at(pos.x, |v| theme.px(v)) {
+                    pick(self, i);
+                }
+            }
+            CanvasEvent::Focus(on) => {
+                self.accent_focus = on;
+                self.redraw_accents(ui);
+            }
+            CanvasEvent::KeyDown { key, .. } => {
+                let a = self.settings.accent;
+                match key {
+                    Key::Left => pick(self, (a + n - 1) % n),
+                    Key::Right => pick(self, (a + 1) % n),
+                    Key::Home => pick(self, 0),
+                    Key::End => pick(self, n - 1),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn refresh_storage(&mut self, ui: &mut Ui<Msg>) {
         let ids = &self.ids;
         // `/data` must be its own filesystem: the system image has no such directory, but
@@ -499,6 +573,7 @@ impl App for SettingsApp {
                 }
             }
             Msg::Tile(dark, ev) => self.tile_event(ui, dark, ev),
+            Msg::Accent(ev) => self.accent_event(ui, ev),
             Msg::AboutLogo(CanvasEvent::Resized(_)) => {
                 ui.draw_canvas(self.ids.about_logo, |d| {
                     let s = d.size().w.min(d.size().h) as f32;

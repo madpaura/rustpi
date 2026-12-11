@@ -138,6 +138,8 @@ pub struct Connection {
     pub screen: Size,
     /// Desktop theme (`Welcome`, then [`Event::ThemeChanged`]).
     pub dark: bool,
+    /// The desktop's accent colour (`Welcome`, then [`Event::ThemeChanged`]).
+    pub accent: u8,
     /// The desktop's UI scale (100 % until [`Connection::fetch_settings`], then kept up to
     /// date by [`Event::FullSettings`]).
     pub scale: Scale,
@@ -169,6 +171,7 @@ impl Connection {
             ch,
             screen: Size::new(0, 0),
             dark: false,
+            accent: 0,
             scale: Scale::ONE,
             settings: None,
             pending: VecDeque::new(),
@@ -202,10 +205,12 @@ impl Connection {
                     screen_width,
                     screen_height,
                     dark,
+                    accent,
                     ..
                 } => {
                     c.screen = Size::new(screen_width as i32, screen_height as i32);
                     c.dark = dark;
+                    c.accent = accent;
                     return Ok(c);
                 }
                 Event::Error { .. } => return Err(Error::BAD_STATE),
@@ -272,9 +277,10 @@ impl Connection {
                     // The compositor never sends handles; drop any.
                     self.rhandles.clear();
                     match Event::decode(&self.rbuf, &[]) {
-                        Ok(Event::ThemeChanged { dark }) => {
+                        Ok(Event::ThemeChanged { dark, accent }) => {
                             self.dark = dark;
-                            return Ok(Some(Event::ThemeChanged { dark }));
+                            self.accent = accent;
+                            return Ok(Some(Event::ThemeChanged { dark, accent }));
                         }
                         Ok(Event::FullSettings { settings }) => {
                             self.scale = Scale::new(settings.scale).unwrap_or(Scale::ONE);

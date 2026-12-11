@@ -63,12 +63,26 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
     );
     assert!(r.eng.dark());
     let ev = r.take(other);
-    assert!(ev.contains(&Event::ThemeChanged { dark: true }));
+    assert!(ev.contains(&Event::ThemeChanged { dark: true, accent: 0 }));
     assert!(settings_events(&ev).is_empty(), "not subscribed");
     let s = settings_events(&r.take(sub));
     assert_eq!(s.len(), 1);
     assert!(s[0].dark);
     assert_eq!(changed(&mut r), vec![Setting::Dark(true)]);
+
+    // Accent: everyone recolours (ThemeChanged carries it), it is saved; unknown is refused.
+    r.req(other, Request::SetSetting { setting: Setting::Accent(3) });
+    assert_eq!(r.eng.accent(), 3);
+    assert!(r.take(other).contains(&Event::ThemeChanged { dark: true, accent: 3 }));
+    assert_eq!(settings_events(&r.take(sub)).last().map(|s| s.accent), Some(3));
+    assert_eq!(changed(&mut r), vec![Setting::Accent(3)]);
+    r.req(other, Request::SetSetting { setting: Setting::Accent(vibe_proto::ACCENTS.len() as u8) });
+    assert_eq!(r.eng.accent(), 3);
+    r.take(other);
+    r.req(other, Request::SetSetting { setting: Setting::Accent(0) });
+    r.take(other);
+    r.take(sub);
+    changed(&mut r);
 
     // Layout by alias, normalized for persistence; subsequent keys use it.
     r.req(
@@ -146,6 +160,7 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             wallpaper_minutes: 0,
             window_style: vibe_proto::WINDOW_LAGOON,
             dock_pins: vibe_proto::DEFAULT_DOCK_PINS.into(),
+            accent: 0,
         }
     );
 
