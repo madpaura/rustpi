@@ -72,6 +72,7 @@ pub enum Msg {
     Tile(bool, CanvasEvent),
     Accent(CanvasEvent),
     Motion(bool),
+    GpuAnim(bool),
     WindowStyle(usize),
     Layout(usize),
     Typed,
@@ -261,6 +262,9 @@ impl SettingsApp {
         }
         let recolour = first || old.accent != s.accent || old.dark != s.dark;
         ui.set_checked(self.ids.motion, s.reduce_motion);
+        ui.set_checked(self.ids.gpu_anim, s.gpu_anim && s.gpu_anim_available);
+        ui.set_enabled(self.ids.gpu_anim, s.gpu_anim_available);
+        ui.set_visible(self.ids.gpu_anim_hint, !s.gpu_anim_available);
         ui.set_selected(self.ids.window_style, Some((s.window_style as usize).min(1)));
         ui.set_selected(self.ids.layout, Some(if s.layout == "fr" { 1 } else { 0 }));
         ui.set_text(self.ids.layout_hint, layout_hint(&s.layout));
@@ -523,6 +527,10 @@ impl SettingsApp {
 
 const PREFS: &str = "/data/etc/desktop.conf";
 
+/// Under the display-animation switch when the display cannot.
+pub(crate) const GPU_ANIM_HINT: &str =
+    "This display cannot: windows animate on the processor (a Raspberry Pi's HDMI output can).";
+
 fn theme_caption(dark: bool) -> &'static str {
     if dark {
         "Dark: deep lagoon colours, easy on the eyes at night."
@@ -599,6 +607,7 @@ impl App for SettingsApp {
             }
             Msg::AboutLogo(_) => {}
             Msg::Motion(on) => self.set(Setting::ReduceMotion(on)),
+            Msg::GpuAnim(on) => self.set(Setting::GpuAnim(on)),
             Msg::WindowStyle(i) => {
                 if i <= vibe_proto::WINDOW_BAY as usize && i as u8 != self.settings.window_style {
                     self.set(Setting::WindowStyle(i as u8));

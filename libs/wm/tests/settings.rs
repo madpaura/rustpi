@@ -79,6 +79,15 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
     r.req(other, Request::SetSetting { setting: Setting::Accent(vibe_proto::ACCENTS.len() as u8) });
     assert_eq!(r.eng.accent(), 3);
     r.take(other);
+    // Display animations: saved, reported with whether the display can.
+    r.eng.set_anim_planes(true);
+    r.req(other, Request::SetSetting { setting: Setting::GpuAnim(false) });
+    let st = settings_events(&r.take(sub));
+    assert_eq!(st.last().map(|s| (s.gpu_anim, s.gpu_anim_available)), Some((false, true)));
+    assert_eq!(changed(&mut r), vec![Setting::GpuAnim(false)]);
+    r.req(other, Request::SetSetting { setting: Setting::GpuAnim(true) });
+    r.eng.set_anim_planes(false);
+    changed(&mut r);
     r.req(other, Request::SetSetting { setting: Setting::Accent(0) });
     r.take(other);
     r.take(sub);
@@ -161,6 +170,8 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             window_style: vibe_proto::WINDOW_LAGOON,
             dock_pins: vibe_proto::DEFAULT_DOCK_PINS.into(),
             accent: 0,
+            gpu_anim: true,
+            gpu_anim_available: false,
         }
     );
 
