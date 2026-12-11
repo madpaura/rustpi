@@ -95,7 +95,7 @@ Ethernet during the tests.
 | Undervoltage and throttling warnings on screen | Know when the power supply is weak | **done** |
 | ACT/PWR LED control | The green LED as disk activity or a heartbeat | **done** (`led`, `actled=`) |
 | Shutdown button on a GPIO | A clean power-off from a button | **done** (`powerbutton=`; a real press untested) |
-| USB boot and network boot | Boot without an SD card (the Pi 3 B supports both) | network boot **works** (booted twice with a bootcode-only card, PC cabled to the Pi); USB boot **to do**: see below |
+| USB boot and network boot | Boot without an SD card (the Pi 3 B supports both) | **done**: both booted on the bench Model B with a bootcode-only card (USB: the release image on a stick, `/data` on it; network: PC cabled to the Pi) |
 
 ## Other boards on the same chip family
 
@@ -122,9 +122,9 @@ Written without a board, from the chips' Linux drivers; the same card image boot
 
 ## To do
 
-- **USB boot on the Pi 3 Model B (parked 2026-12-11).** With the bootcode-only card and the 0.9.0
-  image on a Transcend JetFlash TS2GJFV90 (2 GB), the screen stays blank: the firmware never loads
-  `start.elf` from the stick (no rainbow screen), with or without Ethernet, in other ports too.
-  Network boot with the same card works, and the stick's image is fine (QEMU, `fsck`). Next: another
-  stick (the Pi 3's USB boot is known to reject some), then `bootcode.bin`'s UART log (a copy with
-  `BOOT_UART=1` on the card, a 3.3 V serial adapter on GPIO 14/15).
+- A real press of the power button (`powerbutton=PIN`) on the board.
+- The Model B+ code on a B+ (or the LAN7800 driver with a USB adapter on the Model B).
+- SD card: DMA writes by default (`sddmawrite`, checked in QEMU only), 50 MHz high speed (CMD6
+  status read failed with a CRC error on the test card).
+- USB boot: the first try on the bench Model B stayed blank and a later one booted; the cause of the
+  blank try (stick wake-up time, port, Ethernet plugged in) is not known.

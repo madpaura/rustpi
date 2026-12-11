@@ -89,7 +89,7 @@ Every driver below was written for this port, in Rust:
 | Wired network | the on-board LAN9514 Ethernet (the B+'s LAN7515 or a LAN7800 USB adapter: experimental); network boot |
 | WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join, the saved network rejoined at boot, interrupt driven |
 | Bluetooth | the BCM43430A1 over the PL011 UART: Bluetooth LE keyboards and mice (HID over GATT), pairing, reconnect |
-| Storage | SD card (SDHOST), read by DMA at 25 MHz: the persistent `/data` volume on the card's second partition, sized to the card at first boot (or on a USB stick) |
+| Storage | SD card (SDHOST), read by DMA at 25 MHz: the persistent `/data` volume on the card's second partition, sized to the card at first boot; or boot from a USB stick, `/data` on it |
 | Header | GPIO 2–27 with edge interrupts, PWM 0/1, I2C bus 1, SPI0, the mini UART: commands and Rust libraries for each ([docs/gpio.md](docs/gpio.md)) |
 | LEDs and power | ACT and PWR LEDs (off, on, disk activity, heartbeat), a power button on any header pin |
 | Clock and entropy | NTP, a DS3231/DS1307 clock chip on I2C if fitted, hardware random number generator |
@@ -104,9 +104,8 @@ Every driver below was written for this port, in Rust:
 - A **Raspberry Pi 3 Model B** (the **B+** boots the same card with experimental drivers for its
   WiFi, Bluetooth and Ethernet, not yet run on one: [docs/rpi3-b-plus.md](docs/rpi3-b-plus.md); other
   models are not supported yet)
-- The boot files can also come over the **network** (with a small bootcode-only card on the
-  Model B), and the image is made to boot from a **USB stick** (not yet working on the bench Model
-  B): [docs/rpi3-boot.md](docs/rpi3-boot.md)
+- The same image also boots from a **USB stick**, and the boot files can come over the
+  **network** (on the Model B, with a small bootcode-only card): [docs/rpi3-boot.md](docs/rpi3-boot.md)
 - A microSD card of 1 GB or more (everything on it is erased)
 - An HDMI screen, and a USB keyboard and mouse (Bluetooth ones can be paired later)
 
@@ -223,7 +222,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
-| 0.9.0 | network boot; desktop in 1.8 s; WiFi and wired icons in the top bar (WiFi on/off); CPU clock on demand, power warning; SD card by DMA; header PWM, I2C, SPI, UART; USB serial adapters; clock chip; hardware H.264/JPEG encoding, JPEG wallpapers; LEDs, power button; Pi 3 B+ (experimental) |
+| 0.9.0 | USB-stick and network boot; desktop in 1.8 s; WiFi and wired icons in the top bar (WiFi on/off); CPU clock on demand, power warning; SD card by DMA; header PWM, I2C, SPI, UART; USB serial adapters; clock chip; hardware H.264/JPEG encoding, JPEG wallpapers; LEDs, power button; Pi 3 B+ (experimental) |
 | 0.8.0 | Bay desktop (top bar, app dock, menus, Control Centre, app icons, frosted glass); Ember wallpaper; GPIO for programs (`gpio`, `vibe_rt::gpio`) |
 | 0.7.1 | the desktop in 2.6 s; JTAG cards; gdb leaves the Pi running |
 | 0.7.0 | wallpapers and slideshow, the Benchmark app, USB and network fixes |

@@ -7,7 +7,7 @@ data partition when the board booted from a card, else the USB stick's.
 | From | Model B+ | Model B |
 |---|---|---|
 | SD card | yes | yes |
-| USB stick, no card | yes (built in) | needs the boot bit set, or a bootcode-only card; not yet working on the bench board (below) |
+| USB stick, no card | yes (built in) | needs the boot bit set, or a bootcode-only card |
 | Network, no card | yes (built in) | the same |
 
 ## USB stick
@@ -24,10 +24,10 @@ data partition when the board booted from a card, else the USB stick's.
 3. At the first boot the stick's data partition grows to fill the stick (it is only done while
    that partition is still blank and last) and is formatted as `/data`.
 
-**Status on the Model B (December 2026):** with a bootcode-only card and a Transcend JetFlash 2 GB
-stick, the screen stays blank: the firmware never loads `start.elf` from the stick. The same card
-boots over the network, and the stick's image is good. Some sticks do not work with the Pi 3's USB
-boot: try another, and tell us which one works.
+Checked on a Model B with a bootcode-only card and a Transcend JetFlash 2 GB stick. If the screen
+stays blank (no rainbow: the firmware did not find the stick), power off and try again, without the
+Ethernet cable (the firmware then goes on to try the network) or in another port; some sticks do not
+work with the Pi 3's USB boot at all.
 
 ## The Model B: letting it boot without a card
 
