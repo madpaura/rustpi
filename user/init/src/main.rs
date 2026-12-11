@@ -52,6 +52,8 @@
 
 extern crate alloc;
 
+mod button;
+
 use alloc::vec::Vec;
 
 use vibe_rt::abi::{obj, rights, signals};
@@ -418,8 +420,30 @@ fn main() {
     // Wall clock from the network on a machine without a real-time clock (`/bin/ntp` exits at
     // once where the clock already runs). Its authority: `MANAGE` only (setting the clock);
     // its output goes to the console. Not in test boots (above): those never reach the net.
+    // An I2C clock chip (DS3231/DS1307, `/bin/rtc`) gives the time at once, before the
+    // network: `rtc --boot` sets the clock from it (MANAGE only) and lets the bus go; ntp then
+    // keeps correcting it and writes each answer back (`--rtc`). A Raspberry Pi only.
+    let mut from_rtc = false;
+    if value(&args, "rtc") != Some("off") && vibe_rt::gpio::available() && vibe_rt::fs::stat("/bin/rtc").is_ok() {
+        let mut cmd = Command::new("/bin/rtc").arg("--boot");
+        if let Some(c) = console.as_ref() {
+            for _ in 0..2 {
+                if let Ok(d) = c.duplicate(rights::SAME) {
+                    cmd = cmd.handle(d);
+                }
+            }
+        }
+        if let Some(r) = root.as_ref().and_then(|r| r.duplicate(rights::BASIC | rights::MANAGE).ok()) {
+            cmd = cmd.handle(r);
+        }
+        // Bounded: each I2C transfer has a timeout of its own.
+        from_rtc = cmd.spawn().and_then(|p| p.wait()).is_ok_and(|s| s == 0);
+    }
     if value(&args, "ntp") != Some("off") && vibe_rt::fs::stat("/bin/ntp").is_ok() {
         let mut cmd = Command::new("/bin/ntp");
+        if from_rtc {
+            cmd = cmd.arg("--rtc");
+        }
         if let Some(c) = console.as_ref() {
             for _ in 0..2 {
                 if let Ok(d) = c.duplicate(rights::SAME) {
@@ -460,10 +484,15 @@ fn main() {
     if shell.is_none() && session.as_ref().is_none_or(|s| s.proc.is_none()) {
         println!("init: nothing to run; idle");
     }
+    // A power button on a header pin, when the command line names one.
+    let mut button = button::Button::open(value(&args, "powerbutton"));
     // Reap: the shell ending powers off; a session ending is restarted; sshd is served.
     let mut items = Vec::new();
     loop {
         items.clear();
+        if let Some(b) = &button {
+            items.push(b.wait_item());
+        }
         if let Some(sh) = &shell {
             items.push(wait_item(sh, signals::TERMINATED));
         }
@@ -477,7 +506,10 @@ fn main() {
             vibe_rt::time::sleep(Duration::from_secs(3600));
             continue;
         }
-        let deadline = sshd.as_ref().and_then(|m| m.deadline());
+        let deadline = [sshd.as_ref().and_then(|m| m.deadline()), button.as_ref().and_then(|b| b.deadline())]
+            .into_iter()
+            .flatten()
+            .min();
         match handle::wait_many(&mut items, deadline) {
             Ok(_) | Err(vibe_rt::Error::TIMED_OUT) => {}
             Err(e) => {
@@ -509,8 +541,15 @@ fn main() {
                 continue;
             }
         }
+        if let Some(b) = button.as_mut()
+            && b.service(Instant::now())
+        {
+            println!("init: power button pressed, powering off");
+            poweroff(root);
+        }
+        let first = button.is_some() as usize;
         if let Some(sh) = &shell
-            && items[0].observed & signals::TERMINATED != 0
+            && items.get(first).is_some_and(|it| it.observed & signals::TERMINATED != 0)
         {
             let code = sh.try_wait().ok().flatten().unwrap_or(0);
             println!("init: shell exited with {}, powering off", code);

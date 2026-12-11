@@ -1,7 +1,7 @@
 //! ntp: sets the wall clock from the network on a machine without a real-time clock (the
 //! Raspberry Pi), with SNTP (RFC 4330: one request, one answer, no clock discipline).
 //!
-//! `ntp [--once] [SERVER...]` (default servers: pool.ntp.org, time.cloudflare.com,
+//! `ntp [--once] [--rtc] [SERVER...]` (default servers: pool.ntp.org, time.cloudflare.com,
 //! time.google.com). init starts it at boot with a resource carrying `MANAGE` (setting the
 //! clock needs it). It waits for the network to be configured (a net watch: no polling), asks
 //! the servers in turn, sets the clock, then checks again every hour; after a failure it
@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use vibe_abi::obj;
+use vibe_rt::process::Command;
 use vibe_rt::net::{self, Ipv4Addr, Resolver, SocketAddr, UdpSocket};
 use vibe_rt::time::{self, Instant};
 use vibe_rt::{println, process, start};
@@ -40,6 +41,9 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 fn main() -> i32 {
     let args: Vec<&str> = process::args().skip(1).collect();
     let once = args.contains(&"--once");
+    // `--rtc`: init set the clock from an I2C clock chip (`rtc --boot`): keep it right from the
+    // network all the same, and write each answer back to the chip.
+    let rtc = args.contains(&"--rtc");
     let named: Vec<&str> = args
         .iter()
         .copied()
@@ -50,7 +54,7 @@ fn main() -> i32 {
     } else {
         &named
     };
-    if time::wall_clock_ns().is_ok() {
+    if time::wall_clock_ns().is_ok() && !rtc {
         println!("ntp: the clock already runs (hardware RTC): nothing to do");
         return 0;
     }
@@ -90,6 +94,10 @@ fn main() -> i32 {
                                 alloc::string::String::new()
                             }
                         );
+                        if rtc {
+                            // The chip keeps what the network says.
+                            let _ = Command::new("/bin/rtc").arg("set").spawn().and_then(|p| p.wait());
+                        }
                     }
                     Err(vibe_rt::Error::UNSUPPORTED) => {
                         println!("ntp: a hardware clock keeps the time: nothing to do");

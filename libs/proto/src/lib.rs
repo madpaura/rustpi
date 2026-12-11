@@ -754,17 +754,20 @@ pub const MAX_WALLPAPER_MINUTES: u16 = 24 * 60;
 /// The slideshow intervals the Settings app offers (0: never).
 pub const WALLPAPER_MINUTES: [u16; 6] = [0, 1, 5, 15, 30, 60];
 
-/// A wallpaper picture's file name if `name` is the path of one: `WALLPAPER_DIR/NAME.png`
-/// (any case of `.png`), one path component, no control characters, at most
-/// [`MAX_WALLPAPER_NAME`] bytes in all.
+/// A wallpaper picture's file name if `name` is the path of one: `WALLPAPER_DIR/NAME.png`,
+/// `.jpg` or `.jpeg` (any case; JPEG pictures need the Raspberry Pi's hardware decoder), one
+/// path component, no control characters, at most [`MAX_WALLPAPER_NAME`] bytes in all.
 pub fn wallpaper_picture(name: &str) -> Option<&str> {
     let file = name.strip_prefix(WALLPAPER_DIR)?.strip_prefix('/')?;
+    let ends = |ext: &str| {
+        file.len() > ext.len()
+            && file.is_char_boundary(file.len() - ext.len())
+            && file[file.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    };
     let ok = name.len() <= MAX_WALLPAPER_NAME
         && !file.contains('/')
         && !file.starts_with('.')
-        && file.len() > 4
-        && file.is_char_boundary(file.len() - 4)
-        && file[file.len() - 4..].eq_ignore_ascii_case(".png")
+        && (ends(".png") || ends(".jpg") || ends(".jpeg"))
         && !file.chars().any(char::is_control);
     ok.then_some(file)
 }

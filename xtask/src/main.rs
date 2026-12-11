@@ -101,13 +101,21 @@ commands:
                         fills the card at first boot); `-o FILE` to write it elsewhere, `--firmware
                         DIR` for other boot firmware files, `--jtag` to keep the JTAG pins on
                         (`rpi3-jtag log`/`gdb` on a card boot), `--remote-input` for `xtask input`,
-                        `capture` and `demo` (debug cards only: no authentication)
-  rpi3-flash DEVICE     build that image and write it to an SD card (Linux: /dev/sdX or
-                        /dev/mmcblkN, removable and unmounted; asks before erasing; `--image FILE`
+                        `capture` and `demo` (debug cards only: no authentication). The same image
+                        boots from a USB stick (data=mmc0p2,sda2); `--program-usb-boot` sets a Pi 3
+                        B's one-time USB/network boot bit at its first boot (PERMANENT);
+                        `--bootcode-only` writes rustpi-bootcode-only.img instead: a card that only
+                        hands the boot to a USB stick or the network (nothing permanent)
+  rpi3-flash DEVICE     build that image and write it to an SD card or a USB stick (Linux: /dev/sdX
+                        or /dev/mmcblkN, removable and unmounted; asks before erasing; `--image FILE`
                         writes an existing image, `--yes` skips the question)
+  rpi3-netboot          network boot: the boot files in target/vibeos/<profile>/tftp (`-d DIR`) and
+                        the `sudo dnsmasq ...` command (proxy DHCP + TFTP on the default route's
+                        interface, `--interface IF`) that serves them; docs/rpi3-boot.md
   rpi3-sd OUTDIR        build and write a Raspberry Pi 3 FAT boot partition directory: kernel8.img,
                         system.img, config.txt, cmdline.txt; `--firmware FWDIR` also copies bootcode.bin,
-                        start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo from FWDIR
+                        start.elf, fixup.dat, bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo (and
+                        bcm2710-rpi-3-b-plus.dtb for a B+, when there) from FWDIR
                         (nothing is downloaded); `--release` for the release profile; `--jtag` writes
                         the JTAG boot card instead (jtagstub.img parks core 0 for `rpi3-jtag boot`)
   bpi-m5-sd OUTDIR      build the Banana Pi BPI-M5 boot files for a card that already boots mainline
@@ -769,6 +777,8 @@ fn check_rpi3(o: &Opts) -> Result<(), String> {
 fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
     let mut dev = false;
     let mut jtag = false;
+    let mut program_usb_boot = false;
+    let mut bootcode_only = false;
     let mut out = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
@@ -776,6 +786,8 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
         match a.as_str() {
             "--dev" => dev = true,
             "--jtag" => jtag = true,
+            "--program-usb-boot" => program_usb_boot = true,
+            "--bootcode-only" => bootcode_only = true,
             "-o" | "--output" => {
                 out = Some(PathBuf::from(it.next().ok_or("-o needs a file name")?));
             }
@@ -785,6 +797,33 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
     let mut o = parse(&rest)?;
     o.board = Board::Rpi3;
     o.release = !dev;
+    if bootcode_only {
+        // Nothing to build: the card only hands the boot to a USB stick or the network.
+        let boot_fw = o
+            .firmware
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+        let img = rpi3card::bootcode_image(&boot_fw)?;
+        let out = out.unwrap_or_else(|| root().join("target").join("vibeos").join("rustpi-bootcode-only.img"));
+        let gz = rpi3card::write(&out, &img)?;
+        eprintln!(
+            "xtask: bootcode-only card {} ({} MiB; {}): in a Pi 3 Model B it boots a USB stick \
+             holding the RustPi image, else the network (`cargo xtask rpi3-netboot`)",
+            out.display(),
+            img.len() >> 20,
+            gz.display()
+        );
+        return Ok(out);
+    }
+    if program_usb_boot {
+        eprintln!(
+            "xtask: --program-usb-boot: the first boot from this card PERMANENTLY sets the Pi 3 \
+             Model B's USB/network boot bit (one-time-programmable memory, it cannot be undone; \
+             the SD card still comes first). Remove `program_usb_boot_mode=1` from config.txt \
+             afterwards. A B+ needs none of this."
+        );
+    }
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -794,7 +833,7 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
         .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
-    let img = rpi3card::image(&read(&kernel)?, &read(&system)?, &cmd, &boot_fw, jtag)?;
+    let img = rpi3card::image(&read(&kernel)?, &read(&system)?, &cmd, &boot_fw, jtag, program_usb_boot)?;
     let out = out.unwrap_or_else(|| {
         root()
             .join("target")
@@ -820,6 +859,85 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
         "xtask: next: `cargo xtask rpi3-flash /dev/sdX` (Linux), or write the .img.gz with Raspberry Pi Imager / balenaEtcher"
     );
     Ok(out)
+}
+
+/// `cargo xtask rpi3-netboot [-d DIR] [--interface IF] [--dev] [build options]`: the files a Pi 3
+/// fetches over TFTP to boot from the network, and the `dnsmasq` command that serves them (proxy
+/// DHCP: the router keeps handing out addresses; dnsmasq only tells the Pi where to boot from).
+fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
+    let mut dev = false;
+    let mut dir = None;
+    let mut iface = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dev" => dev = true,
+            "-d" | "--dir" => dir = Some(PathBuf::from(it.next().ok_or("-d needs a directory")?)),
+            "--interface" => iface = Some(it.next().ok_or("--interface needs a name")?.clone()),
+            _ => rest.push(a.clone()),
+        }
+    }
+    let mut o = parse(&rest)?;
+    o.board = Board::Rpi3;
+    o.release = !dev;
+    let kernel = build(&o)?;
+    let system = userland::image_path(&root(), o.release);
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    // No SD card when booting from the network: `/data` is a USB stick's data partition (the
+    // card image on a stick), else a whole stick formatted as vibe-fs.
+    let cmd = cmdline(&o, &rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda"));
+    let boot_fw = o
+        .firmware
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+    let dir = dir.unwrap_or_else(|| {
+        root().join("target").join("vibeos").join(if o.release { "release" } else { "debug" }).join("tftp")
+    });
+    rpi3card::netboot_dir(&dir, &read(&kernel)?, &read(&system)?, &cmd, &boot_fw)?;
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    eprintln!("xtask: network boot files in {} (command line \"{cmd}\")", dir.display());
+    // The interface of the default route and its network, for the proxy DHCP range.
+    let route = Command::new("ip").args(["-4", "route", "show", "default"]).output().ok();
+    let route = route.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let iface = iface.or_else(|| {
+        let w: Vec<&str> = route.split_whitespace().collect();
+        w.iter().position(|x| *x == "dev").and_then(|i| w.get(i + 1)).map(|s| s.to_string())
+    });
+    let Some(iface) = iface else {
+        return Err("no default route: give --interface NAME (the PC's interface on the Pi's network)".into());
+    };
+    let addr = Command::new("ip").args(["-4", "-o", "addr", "show", "dev", &iface]).output().ok();
+    let addr = addr.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let net = addr
+        .split_whitespace()
+        .skip_while(|w| *w != "inet")
+        .nth(1)
+        .and_then(|cidr| {
+            let (a, p) = cidr.split_once('/')?;
+            let ip: std::net::Ipv4Addr = a.parse().ok()?;
+            let p: u32 = p.parse().ok().filter(|p| *p <= 32)?;
+            let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+            Some(std::net::Ipv4Addr::from(u32::from(ip) & mask))
+        })
+        .ok_or_else(|| format!("{iface} has no IPv4 address"))?;
+    eprintln!("xtask: serve them (root needed for DHCP and TFTP ports; Ctrl-C stops it):");
+    // dnsmasq then runs as this user: the files are under the home directory, which its own
+    // unprivileged user may not be able to read.
+    let user = std::env::var("USER").unwrap_or_else(|_| String::from("nobody"));
+    println!(
+        "sudo dnsmasq --no-daemon --port=0 --interface={iface} --bind-dynamic --user={user} \\\n  \
+         --dhcp-range={net},proxy --log-dhcp --pxe-service=0,\"Raspberry Pi Boot\" \\\n  \
+         --enable-tftp --tftp-single-port --tftp-root={}",
+        dir.display()
+    );
+    eprintln!(
+        "xtask: the Pi boots from it with no SD card once its USB/network boot bit is set \
+         (`rpi3-image --program-usb-boot`, permanent) or with a bootcode-only card \
+         (`rpi3-image --bootcode-only`); a B+ needs neither. Its Ethernet must be on {iface}'s network."
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `cargo xtask rpi3-flash DEVICE [--image FILE] [--yes] [rpi3-image options]`.
@@ -1533,6 +1651,7 @@ fn main() -> ExitCode {
         "bpi-m5-sd" => Some(bpi_m5_sd(&args[1..])),
         "bpi-m5-image" => Some(bpi_m5_image(&args[1..])),
         "rpi3-image" => Some(rpi3_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
+        "rpi3-netboot" => Some(rpi3_netboot_cmd(&args[1..])),
         "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
         "capture" => Some(capture::main(&args[1..])),

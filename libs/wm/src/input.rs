@@ -367,7 +367,9 @@ impl Engine {
             // Its own button only closes it (so the button toggles it).
             let own = match (kind, hit) {
                 (crate::popup::Kind::App, Hit::Panel(PanelHit::AppMenu)) | (crate::popup::Kind::Window, Hit::Panel(PanelHit::WinMenu)) => true,
-                (crate::popup::Kind::Control, Hit::Panel(PanelHit::Control | PanelHit::Net)) => true,
+                (crate::popup::Kind::Control, Hit::Panel(PanelHit::Control)) => true,
+                (crate::popup::Kind::Wifi, Hit::Panel(PanelHit::Net)) => true,
+                (crate::popup::Kind::Wired, Hit::Panel(PanelHit::Wired)) => true,
                 (crate::popup::Kind::Sound, Hit::Panel(PanelHit::Volume)) => true,
                 (crate::popup::Kind::Dock(k), Hit::Panel(PanelHit::Task(t))) => k == t && !left,
                 _ => false,
@@ -668,7 +670,9 @@ impl Engine {
             ShellTarget::Panel(PanelHit::Task(key)) if self.look.is_bay() => self.dock_click(key),
             ShellTarget::Panel(PanelHit::AppMenu) => self.toggle_popup(crate::popup::Kind::App, PanelHit::AppMenu),
             ShellTarget::Panel(PanelHit::WinMenu) => self.toggle_popup(crate::popup::Kind::Window, PanelHit::WinMenu),
-            ShellTarget::Panel(PanelHit::Control | PanelHit::Net) => self.toggle_popup(crate::popup::Kind::Control, PanelHit::Control),
+            ShellTarget::Panel(PanelHit::Control) => self.toggle_popup(crate::popup::Kind::Control, PanelHit::Control),
+            ShellTarget::Panel(PanelHit::Net) => self.toggle_popup(crate::popup::Kind::Wifi, PanelHit::Net),
+            ShellTarget::Panel(PanelHit::Wired) => self.toggle_popup(crate::popup::Kind::Wired, PanelHit::Wired),
             ShellTarget::Panel(PanelHit::Volume) => self.toggle_popup(crate::popup::Kind::Sound, PanelHit::Volume),
             ShellTarget::Popup(i) => self.popup_activate(i),
             ShellTarget::Panel(PanelHit::Task(id)) => {
@@ -737,6 +741,12 @@ impl Engine {
     /// restored if minimized) or is still starting (nothing: a second click must not open a
     /// second copy before the first one shows).
     pub(crate) fn start_app(&mut self, k: usize) {
+        self.start_app_with(k, &[]);
+    }
+
+    /// [`start_app`](Self::start_app) with extra arguments for a new instance (an open
+    /// `single` app only comes forward).
+    pub(crate) fn start_app_with(&mut self, k: usize, args: &[&str]) {
         let Some(a) = self.apps.get(k) else { return };
         if a.single {
             if let Some(id) = self.app_window(&a.command) {
@@ -753,7 +763,14 @@ impl Engine {
                 return;
             }
         }
-        self.actions.push_back(HostAction::Launch { command: a.command.clone() });
+        if args.is_empty() {
+            self.actions.push_back(HostAction::Launch { command: a.command.clone() });
+        } else {
+            self.actions.push_back(HostAction::LaunchWith {
+                command: a.command.clone(),
+                args: args.iter().map(|s| alloc::string::String::from(*s)).collect(),
+            });
+        }
     }
 
     /// The top window of a client launched as `command`.

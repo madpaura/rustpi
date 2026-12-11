@@ -142,6 +142,12 @@ pub fn name(nr: u64) -> &'static str {
         sys::SPI_TRANSFER => "spi_transfer",
         sys::PWM_OPEN => "pwm_open",
         sys::PWM_SET => "pwm_set",
+        sys::UART_OPEN => "uart_open",
+        sys::UART_CONFIG => "uart_config",
+        sys::UART_READ => "uart_read",
+        sys::UART_WRITE => "uart_write",
+        sys::UART_PENDING => "uart_pending",
+        sys::LED => "led",
         _ => "?",
     }
 }

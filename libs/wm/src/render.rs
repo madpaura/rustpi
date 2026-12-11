@@ -323,7 +323,7 @@ impl Engine {
                 clock: self.clock_face,
                 layout: self.kbd.layout(),
                 volume: self.volume,
-                net: self.net,
+                net: &self.net,
                 popup: self.popup.open.then_some(self.popup.kind),
             };
             render_panel(&mut self.panel, &st, &look, &mut self.glyphs, &mut self.icons);

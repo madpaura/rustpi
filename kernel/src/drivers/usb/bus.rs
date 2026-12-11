@@ -20,7 +20,7 @@ use core::time::Duration;
 use super::hcd::{
     self, DeviceId, EndpointDesc, Hcd, HubInfo, NewDevice, PipeId, Route, Speed, Tt, XferError,
 };
-use super::{hid, smsc95xx, storage};
+use super::{hid, lan78xx, serial, smsc95xx, storage};
 use crate::sync::Event;
 use crate::{info, sched, warn};
 use vibe_usb::desc::{
@@ -88,7 +88,16 @@ struct Device {
     hub: Option<Hub>,
     hids: Vec<hid::Handle>,
     storage: Vec<storage::Handle>,
-    eth: Option<smsc95xx::Handle>,
+    eth: Option<Eth>,
+    serial: Option<serial::Handle>,
+}
+
+/// The board's (or an adapter's) Ethernet chip.
+enum Eth {
+    /// The Model B's LAN9514.
+    Smsc(smsc95xx::Handle),
+    /// The Model B+'s LAN7515 (a LAN7800 behind its hub), or a LAN7800 adapter.
+    Lan78xx(lan78xx::Handle),
 }
 
 struct Manager {
@@ -370,6 +379,7 @@ impl Manager {
             hids: Vec::new(),
             storage: Vec::new(),
             eth: None,
+            serial: None,
         };
         let is_hub = dd.class == class::HUB
             || cfg
@@ -388,7 +398,13 @@ impl Manager {
             dev.hub = self.hub_attach(&dev, &cfg);
         } else if smsc95xx::matches(dd.vendor, dd.product) {
             if let Some(iface) = cfg.interfaces.iter().flatten().next() {
-                dev.eth = smsc95xx::attach(&dev.usb, iface);
+                dev.eth = smsc95xx::attach(&dev.usb, iface).map(Eth::Smsc);
+            }
+        } else if let Some(kind) = vibe_usb::serial::identify(dd.vendor, dd.product, &cfg) {
+            dev.serial = serial::attach(&dev.usb, &cfg, kind);
+        } else if lan78xx::matches(dd.vendor, dd.product) {
+            if let Some(iface) = cfg.interfaces.iter().flatten().next() {
+                dev.eth = lan78xx::attach(&dev.usb, iface).map(Eth::Lan78xx);
             }
         } else {
             for iface in cfg.interfaces.iter().flatten() {
@@ -614,8 +630,13 @@ impl Manager {
         for h in d.storage {
             storage::detach(h);
         }
-        if let Some(h) = d.eth {
-            smsc95xx::detach(h);
+        if let Some(h) = d.serial {
+            serial::detach(h);
+        }
+        match d.eth {
+            Some(Eth::Smsc(h)) => smsc95xx::detach(h),
+            Some(Eth::Lan78xx(h)) => lan78xx::detach(h),
+            None => {}
         }
         if let Some(Hub {
             pipe: Some((p, _pipe)),
@@ -662,6 +683,8 @@ fn usb_kind(
     match (vendor, product) {
         (0x0424, 0x9514) => return "SMSC LAN9514 hub",
         (0x0424, 0xec00) => return "SMSC LAN9514 Ethernet",
+        (0x0424, 0x2514) => return "Microchip LAN7515 hub",
+        (0x0424, 0x7800) => return "Microchip LAN7800 Ethernet",
         _ => {}
     }
     let iface = cfg.interfaces.iter().flatten().next().map(|i| i.class);

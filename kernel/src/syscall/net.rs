@@ -528,6 +528,7 @@ pub fn info() -> NetInfo {
     if crate::drivers::net::has_choice() {
         ni.flags |= nabi::FLAG_CHOICE;
     }
+    ni.flags |= crate::drivers::net::summary();
     ni.flags |= crate::drivers::net::prefer() << nabi::PREFER_SHIFT;
     if let Some((a, p)) = i.addr {
         ni.flags |= nabi::FLAG_CONFIGURED;
@@ -676,6 +677,11 @@ fn wifi(res: u64, op: u64, buf: u64, len: u64) -> SysResult {
         w::OP_LEAVE => {
             require_net_admin(hv(res)?)?;
             dev.ok_or(Error::NET_DOWN)?.leave();
+            Ok(0)
+        }
+        w::OP_POWER => {
+            require_net_admin(hv(res)?)?;
+            dev.ok_or(Error::NET_DOWN)?.set_power(len != 0);
             Ok(0)
         }
         _ => Err(Error::INVALID),

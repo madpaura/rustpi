@@ -16,7 +16,8 @@
 //! * A startup resource with exactly the secret store's launch rights (the launcher's
 //!   `secrets` capability, given to `/bin/terminal /bin/agent` only) is moved into the program
 //!   it starts and kept nowhere else; a plain `terminal` (a shell) never has one. Likewise a
-//!   resource with exactly the `network` capability's rights (`/bin/terminal /bin/wifi`).
+//!   resource with exactly the `network` capability's rights (`/bin/terminal /bin/wifi`), or the
+//!   `media` capability's (`/bin/terminal /bin/vcenc test`).
 
 #![no_std]
 #![no_main]
@@ -690,6 +691,7 @@ fn main() -> i32 {
         vibe_rt::secret::take_for_launch()
             .into_iter()
             .chain(vibe_rt::wifi::take_admin_for_launch())
+            .chain(vibe_rt::vc::take_media_for_launch())
             .collect()
     };
     let sess = match Session::spawn_with(cmd, Some(win_size(&term, px)), extra) {

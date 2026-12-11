@@ -6,7 +6,8 @@
 
 RustPi is a port of [vibeOS](https://github.com/DimitriFourny/vibeOS) (upstream, MIT) to real
 hardware: a Raspberry Pi 3 Model B (BCM2837, four Cortex-A53 cores, 1 GiB). It boots from its
-own SD card to a full desktop with WiFi, Bluetooth, USB, SSH and hardware-decoded 1080p video.
+own SD card (or over the network) to a full desktop with WiFi, Bluetooth, USB, SSH and
+hardware-decoded 1080p video, and gives your programs the 40-pin header: GPIO, PWM, I2C, SPI and UART.
 Like vibeOS, it uses no third-party code (the Pi's own closed firmware files aside). The port was
 written by **Claude Opus 5.5** in Claude Code, directed and tested on the bench Pi by Vishwa.
 
@@ -19,7 +20,8 @@ mouse, wired Ethernet and persistent storage: see [On the Banana Pi](#on-the-ban
 - [On the Banana Pi](#on-the-banana-pi): the BPI-M5 and BPI-M2 Pro, what works so far
 - [Getting started](#getting-started): install from the release image, or build from source
 - [Development](#development): QEMU, the JTAG loop, tests
-- [GPIO, PWM, I2C, SPI](docs/gpio.md): the header from the shell and from your own programs
+- [GPIO, PWM, I2C, SPI, UART, LEDs](docs/gpio.md): the header from the shell and from your own programs
+- [Booting from the network or a USB stick](docs/rpi3-boot.md)
 - [The port in numbers](#the-port-in-numbers)
 - [Releases](#releases)
 
@@ -40,39 +42,44 @@ Big Buck Bunny and Sintel, © Blender Foundation (CC BY 3.0).
 
 ### Boot
 
-Measured on the bench Pi 3B booted from its card (kernel entry = 0):
+Measured on the bench Pi 3B booted from its card (kernel entry = 0; RustPi 0.9.0, the WiFi row 0.7.1):
 
 | Milestone | Time |
 |---|---|
 | All four CPUs online | 0.09 s |
 | Kernel ready, first program running | 0.98 s |
-| Desktop on screen | **2.6 s** (5.8 s with a 4K photo as wallpaper) |
+| Desktop on screen | **1.8 s** (2.6 s in 0.7.1; 5.8 s with a 4K PNG photo as wallpaper, 1.8 s more for a 12 MP JPEG) |
 | WiFi joined (saved network), address by DHCP | 5.3 s, 6.5 s |
 
 ### Performance
 
-Measured with `bench` (release build, RustPi 0.7.1, Raspberry Pi 3 Model B Rev 1.2). Run it
-yourself: `bench` in a terminal, or the Benchmark app.
+Measured with `bench` (release build, RustPi 0.9.0, Raspberry Pi 3 Model B Rev 1.2; the disk and
+network rows on 0.7.1: disk numbers depend mostly on the card or stick). Run it yourself: `bench` in
+a terminal, or the Benchmark app.
 
 | Area | Measurement | Result |
 |---|---|---|
-| CPU | SHA-256, 1 core / 4 cores together | 38.8 MB/s / 155 MB/s (3.99× scaling) |
-| CPU | inflate (gzip decompression), 1 core | 72.6 MB/s |
-| CPU | sort 1M u32 keys, 1 core | 9.10 Mkeys/s |
-| Memory | read / fill / copy 64 MiB, 1 core | 1.92 / 1.52 / 0.97 GB/s |
-| Memory | load latency L1 / L2 / RAM | 5.83 / 17.7 / 194 ns |
+| CPU | SHA-256, 1 core / 4 cores together | 38.4 MB/s / 155 MB/s (4.04× scaling) |
+| CPU | inflate (gzip decompression), 1 core | 72.7 MB/s |
+| CPU | sort 1M u32 keys, 1 core | 9.08 Mkeys/s |
+| Memory | read / fill / copy 64 MiB, 1 core | 1.96 / 1.52 / 0.90 GB/s |
+| Memory | load latency L1 / L2 / RAM | 5.83 / 17.5 / 193 ns |
 | System | null system call | 216 ns |
-| System | channel round trip, across CPUs | 8.89 µs |
-| System | thread start + join / process start + exit + wait | 30 µs / 0.07 ms |
+| System | channel round trip, across CPUs | 8.57 µs |
+| System | thread start + join / process start + exit + wait | 28 µs / 0.07 ms |
 | Disk | sequential read / write + sync (USB 2.0 stick as `/data`) | 30.6 / 6.78 MB/s |
-| Disk | create 1000 files of 1 KiB | 16,217 files/s |
+| Disk | create 1000 files of 1 KiB | 16,573 files/s |
 | Network | TCP loopback | 62.5 MB/s, 10,012 connections/s |
 | Network | TCP over WiFi to a PC: download / upload | 28.0 / 17.9 Mbit/s |
-| Crypto | ChaCha20-Poly1305 (TLS, SSH) / AES-128-GCM | 73.5 / 18.3 MB/s |
-| Crypto | X25519 / Ed25519 sign / Ed25519 verify | 1911 / 1675 / 1548 ops/s |
-| Graphics | window blend, full frame: scalar / NEON | 60.1 / 113 Mpx/s |
-| Graphics | translucent fill, full frame: scalar / NEON | 99.0 / 218 Mpx/s |
+| Crypto | ChaCha20-Poly1305 (TLS, SSH) / AES-128-GCM | 73.5 / 18.4 MB/s |
+| Crypto | X25519 / Ed25519 sign / Ed25519 verify | 1916 / 1675 / 1554 ops/s |
+| Graphics | window blend, full frame: scalar / NEON | 61.3 / 117 Mpx/s |
+| Graphics | translucent fill, full frame: scalar / NEON | 99.5 / 221 Mpx/s |
 | Video | H.264 decode on the VideoCore | two 1080p videos at once, zero copies |
+| Video | H.264 / JPEG encode on the VideoCore | 60 frames of 640×360 in 2.3 s / 1280×720 in 0.2 s |
+| Pictures | JPEG decode on the VideoCore | 1280×720 in 97 ms; a 12 MP photo as the wallpaper in 1.8 s |
+| Power | ARM clock idle / busy (on demand) | 600 MHz / 1.2 GHz, back up as soon as a CPU has work |
+| Disk | SD card reads by DMA vs by the CPU | +12 % sequential, +15 % random, the CPU asleep meanwhile |
 
 ### Hardware support
 
@@ -80,15 +87,17 @@ Every driver below was written for this port, in Rust:
 
 | Area | Support |
 |---|---|
-| CPU | 4 × Cortex-A53 at 1.2 GHz, spin-table SMP, BCM2836 interrupt controllers, clocks, watchdog reset and power-off |
+| CPU | 4 × Cortex-A53, clock on demand (600 MHz idle, 1.2 GHz busy), spin-table SMP, BCM2836 interrupt controllers, watchdog reset and power-off, an under-voltage and throttling warning on the panel |
 | Display | HVS hardware planes with page flips and a hardware cursor, HDMI modes from EDID (switched live up to 1920×1080), UI scale 100–200 % |
-| Video and sound | VCHIQ and MMAL: H.264 decoded by the VideoCore and shown on video planes (zero copy, several videos at once); AAC decoded in Rust; sound to HDMI or the headphone jack |
-| USB | DWC2 host controller with split transactions through the LAN9514 hub: keyboards, mice (HID), USB sticks (mass storage) |
-| Wired network | the on-board LAN9514 Ethernet |
+| Video and sound | VCHIQ and MMAL: H.264 decoded by the VideoCore and shown on video planes (zero copy, several videos at once); H.264 and JPEG encoded and JPEG decoded by the VideoCore (JPEG wallpapers); AAC decoded in Rust; sound to HDMI or the headphone jack |
+| USB | DWC2 host controller with split transactions through the LAN9514 hub: keyboards, mice (HID), USB sticks (mass storage), serial adapters (FTDI, CP210x, CH340/CH341, CDC-ACM) |
+| Wired network | the on-board LAN9514 Ethernet (the B+'s LAN7515 or a LAN7800 USB adapter: experimental); network boot |
 | WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join, the saved network rejoined at boot, interrupt driven |
 | Bluetooth | the BCM43430A1 over the PL011 UART: Bluetooth LE keyboards and mice (HID over GATT), pairing, reconnect |
-| Storage | SD card (SDHOST): the persistent `/data` volume on the card's second partition, sized to the card at first boot (or on a USB stick) |
-| Clock and entropy | NTP (the Pi has no RTC), hardware random number generator |
+| Storage | SD card (SDHOST), read by DMA at 25 MHz: the persistent `/data` volume on the card's second partition, sized to the card at first boot; or boot from a USB stick, `/data` on it |
+| Header | GPIO 2–27 with edge interrupts, PWM 0/1, I2C bus 1, SPI0, the mini UART: commands and Rust libraries for each ([docs/gpio.md](docs/gpio.md)) |
+| LEDs and power | ACT and PWR LEDs (off, on, disk activity, heartbeat), a power button on any header pin |
+| Clock and entropy | NTP, a DS3231/DS1307 clock chip on I2C if fitted, hardware random number generator |
 | Tools | `hwinfo`, `wifi`, `bt`, `dmesg`, `htop`, `bench`, plus everything vibeOS has: shell, TLS 1.3 `curl`/`wget`, editor, files, system monitor, SSH server, ... |
 
 ![A tour: System Monitor, htop, a download, Files and the theme switch](docs/media/rustpi-desktop-tour.gif)
@@ -143,12 +152,16 @@ over its serial console. The hardware facts, with their sources and what the boa
 
 ### What you need
 
-- A **Raspberry Pi 3 Model B** (the B+ and other models are not supported yet; Pi 4 and 5 are next)
+- A **Raspberry Pi 3 Model B** (the **B+** boots the same card with experimental drivers for its
+  WiFi, Bluetooth and Ethernet, not yet run on one: [docs/rpi3-b-plus.md](docs/rpi3-b-plus.md); other
+  models are not supported yet)
   - Or, work in progress, a **Banana Pi BPI-M5 or BPI-M2 Pro** (see
     [On the Banana Pi](#on-the-banana-pi)). There is no release image for it:
     `cargo xtask bpi-m5-image --bootloader Armbian_...Bananapim5...img.xz` makes the card image,
     with the bootloader taken from an Armbian image you downloaded (or `bpi-m5-sd` for a card
     that already boots U-Boot): [BPI-M5 guide](docs/bpi-m5.md)
+- The same image also boots from a **USB stick**, and the boot files can come over the
+  **network** (on the Model B, with a small bootcode-only card): [docs/rpi3-boot.md](docs/rpi3-boot.md)
 - A microSD card of 1 GB or more (everything on it is erased)
 - An HDMI screen, and a USB keyboard and mouse (Bluetooth ones can be paired later)
 
@@ -208,7 +221,7 @@ ones on the card's boot partition.
 |---|---|
 | Rainbow screen, nothing else | The card's boot partition lacks a file: write the image again. |
 | Black screen, green LED blinking a pattern | The Pi cannot read the card: try another card or reader. |
-| Settings → Storage says "No disk attached" | `cmdline.txt` on the boot partition must say `data=mmc0p2`. |
+| Settings → Storage says "No disk attached" | `cmdline.txt` on the boot partition must say `data=mmc0p2,sda2`. |
 | WiFi lists no networks | The WiFi firmware is missing from the build: see [firmware/rpi3](firmware/rpi3/README.md). |
 | Anything else | Connect a 3.3 V USB-serial adapter to GPIO14/15 and GND (115200 8N1): the kernel log and a shell. |
 
@@ -273,6 +286,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
+| 0.9.0 | USB-stick and network boot; desktop in 1.8 s; WiFi and wired icons in the top bar (WiFi on/off); CPU clock on demand, power warning; SD card by DMA; header PWM, I2C, SPI, UART; USB serial adapters; clock chip; hardware H.264/JPEG encoding, JPEG wallpapers; LEDs, power button; Pi 3 B+ (experimental) |
 | 0.8.0 | Bay desktop (top bar, app dock, menus, Control Centre, app icons, frosted glass); Ember wallpaper; GPIO for programs (`gpio`, `vibe_rt::gpio`) |
 | 0.7.1 | the desktop in 2.6 s; JTAG cards; gdb leaves the Pi running |
 | 0.7.0 | wallpapers and slideshow, the Benchmark app, USB and network fixes |

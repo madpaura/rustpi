@@ -137,7 +137,7 @@ impl SettingsApp {
         let remote = remote::RemotePage::new(core::mem::take(&mut ids.remote), cx);
         let bt = bluetooth::BtPage::new(core::mem::take(&mut ids.bt), cx, net.admin());
         let identity = pages::identity();
-        let wall = wallpaper::WallPage::new(core::mem::take(&mut ids.wall), identity);
+        let wall = wallpaper::WallPage::new(core::mem::take(&mut ids.wall), identity, net.media());
         cx.watch_settings(|s| Msg::Settings(s.clone()));
         cx.on_visibility(Msg::Visible);
         let mut a = SettingsApp {

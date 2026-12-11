@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use vibe_gfx::{
-    draw_text, draw_text_elided, measure, BlitMode, Canvas, Color, Filter, GlyphCache, Point, Rect, Size, Surface,
-    TextStyle,
+    draw_text, draw_text_elided, measure, BlitMode, Canvas, Color, Filter, GlyphCache, Point, PointF, Rect, Size,
+    Surface, TextStyle,
 };
 use vibe_ui::{Icon, IconCache, Scale};
 
@@ -164,11 +164,13 @@ pub(crate) enum PanelHit {
     Status,
     Clock,
     Power,
-    /// Bay's top bar: the focused app's menu, the Window menu, the network and sound status,
-    /// the Control Centre.
+    /// Bay's top bar: the focused app's menu, the Window menu, the WiFi and wired network
+    /// status (each only with its device), sound, the Control Centre.
     AppMenu,
     WinMenu,
+    /// The WiFi icon.
     Net,
+    Wired,
     Volume,
     Control,
 }
@@ -220,6 +222,9 @@ pub(crate) struct Panel {
     pub app_w: i32,
     /// Bay: the hovered tile's name above it (key, screen rect, picture).
     pub label: Option<(u32, Rect, Surface<'static>)>,
+    /// Bay: the top bar shows a WiFi icon / a wired network icon (the devices exist).
+    pub has_wifi: bool,
+    pub has_wired: bool,
 }
 
 const P_BTN: i32 = 38;
@@ -250,6 +255,8 @@ impl Panel {
             app_icons: AppIcons::new(),
             slots: Vec::new(),
             app_w: 0,
+            has_wifi: false,
+            has_wired: false,
             label: None,
         };
         p.place(screen, s, bay);
@@ -323,10 +330,17 @@ impl Panel {
         let (c, w) = (self.clock_rect(), self.px(30));
         Rect::new(c.x - (k + 1) * (w + self.px(2)), 0, w, self.top.h)
     }
+    /// Bay: the network icons' slots (WiFi right of wired), after the Control Centre and sound.
+    fn wifi_slot(&self) -> Option<i32> {
+        self.has_wifi.then_some(2)
+    }
+    fn wired_slot(&self) -> Option<i32> {
+        self.has_wired.then_some(2 + self.has_wifi as i32)
+    }
     pub fn layout_rect(&self) -> Rect {
         let c = self.clock_rect();
         if self.bay {
-            let n = self.top_icon(2);
+            let n = self.top_icon(1 + self.has_wifi as i32 + self.has_wired as i32);
             return Rect::new(n.x - self.px(4 + 36), 0, self.px(36), self.top.h);
         }
         Rect::new(c.x - self.px(4 + 40), self.y0(), self.px(40), self.px(P_BTN))
@@ -364,6 +378,7 @@ impl Panel {
                     | PanelHit::AppMenu
                     | PanelHit::WinMenu
                     | PanelHit::Net
+                    | PanelHit::Wired
                     | PanelHit::Volume
                     | PanelHit::Control
             )
@@ -388,10 +403,16 @@ impl Panel {
             PanelHit::Power => Some(self.power_btn()),
             PanelHit::AppMenu if self.bay => Some(self.app_rect()),
             PanelHit::WinMenu if self.bay => Some(self.win_menu_rect()),
-            PanelHit::Net if self.bay => Some(self.top_icon(2)),
+            PanelHit::Net if self.bay => self.wifi_slot().map(|k| self.top_icon(k)),
+            PanelHit::Wired if self.bay => self.wired_slot().map(|k| self.top_icon(k)),
             PanelHit::Volume if self.bay => Some(self.top_icon(1)),
             PanelHit::Control if self.bay => Some(self.top_icon(0)),
-            PanelHit::AppMenu | PanelHit::WinMenu | PanelHit::Net | PanelHit::Volume | PanelHit::Control => None,
+            PanelHit::AppMenu
+            | PanelHit::WinMenu
+            | PanelHit::Net
+            | PanelHit::Wired
+            | PanelHit::Volume
+            | PanelHit::Control => None,
         }
     }
 
@@ -470,6 +491,7 @@ impl Panel {
                 PanelHit::Control,
                 PanelHit::Volume,
                 PanelHit::Net,
+                PanelHit::Wired,
                 PanelHit::Layout,
                 PanelHit::Status,
             ];
@@ -513,7 +535,7 @@ pub(crate) struct PanelState<'a> {
     pub layout: Layout,
     /// Bay: the sound volume, the network, the open popup menu.
     pub volume: u8,
-    pub net: crate::NetStatus,
+    pub net: &'a crate::NetStatus,
     pub popup: Option<crate::popup::Kind>,
 }
 
@@ -592,6 +614,7 @@ pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &
         c.fill_rounded_rect(sr, pxf(10.0), bg);
     }
     let mem = (st.status.mem_used.min(st.status.mem_total).saturating_mul(100)).checked_div(st.status.mem_total).unwrap_or(0) as i32;
+    power_bolt(&mut c, sr, st.status.power, look);
     for (k, (icon, v)) in [(Icon::Cpu, st.status.cpu.min(100) as i32), (Icon::Memory, mem)].iter().enumerate() {
         let x = sr.x + px(6) + k as i32 * px(30);
         icons.draw_centered(&mut c, *icon, Rect::new(x, sr.y, px(16), sr.h), px(16), colors.text_dim);
@@ -637,6 +660,14 @@ fn redraw_area(cache: &mut Surface<'static>, size: Size, dirty: bool, part: Rect
     if dirty { Rect::new(0, 0, size.w, size.h) } else { part }
 }
 
+/// How a network icon looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetLook {
+    Up,
+    Down,
+    Off,
+}
+
 /// Bay: the top bar's items over its glass (drawn by the compositor).
 fn render_top(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCache, icons: &mut IconCache) {
     let area = redraw_area(&mut p.top_cache, p.top.size(), p.dirty, p.top_part);
@@ -646,7 +677,8 @@ fn render_top(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCach
     }
     let (hover, pressed) = (p.hover, p.pressed);
     let (pw, cr, lr, sr, ar) = (p.power_btn(), p.clock_rect(), p.layout_rect(), p.status_rect(), p.app_rect());
-    let (wr, nr, vr, ccr) = (p.win_menu_rect(), p.top_icon(2), p.top_icon(1), p.top_icon(0));
+    let (wr, vr, ccr) = (p.win_menu_rect(), p.top_icon(1), p.top_icon(0));
+    let (wifi_r, wired_r) = (p.item_rect(PanelHit::Net), p.item_rect(PanelHit::Wired));
     let colors = look.ui.colors;
     let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
     let mut c = p.top_cache.canvas();
@@ -686,13 +718,36 @@ fn render_top(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCach
     text_centered(&mut c, g, &s, wr, "Window");
     // Network, sound, Control Centre.
     let cc_open = st.popup == Some(Kind::Control);
-    pill(&mut c, PanelHit::Net, nr, false);
-    let (ni, nc) = match (st.net.present, st.net.up, st.net.wireless) {
-        (true, true, true) => (Icon::Wifi, text),
-        (true, true, false) => (Icon::Network, text),
-        (_, _, w) => (if w { Icon::Wifi } else { Icon::Network }, text.fade(90)),
+    // Each network device: solid when connected, faded and struck through when not (WiFi
+    // switched off: fainter still).
+    let net_icon = |c: &mut Canvas<'_>, icons: &mut IconCache, icon: Icon, r: Rect, state: NetLook| {
+        let col = match state {
+            NetLook::Up => text,
+            NetLook::Down => text.fade(110),
+            NetLook::Off => text.fade(70),
+        };
+        icons.draw_centered(c, icon, r, px(15), col);
+        if state != NetLook::Up {
+            // A slash over the icon.
+            let (cx, cy, h) = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32, pxf(8.0));
+            c.draw_line(PointF::new(cx - h, cy - h), PointF::new(cx + h, cy + h), pxf(1.5), col);
+        }
     };
-    icons.draw_centered(&mut c, ni, nr, px(15), nc);
+    if let Some(nr) = wifi_r {
+        pill(&mut c, PanelHit::Net, nr, st.popup == Some(Kind::Wifi));
+        let w = st.net.wifi.as_ref();
+        let state = match w {
+            Some(w) if !w.on => NetLook::Off,
+            Some(w) if w.connected => NetLook::Up,
+            _ => NetLook::Down,
+        };
+        net_icon(&mut c, icons, Icon::Wifi, nr, state);
+    }
+    if let Some(er) = wired_r {
+        pill(&mut c, PanelHit::Wired, er, st.popup == Some(Kind::Wired));
+        let state = if st.net.wired == Some(true) { NetLook::Up } else { NetLook::Down };
+        net_icon(&mut c, icons, Icon::Network, er, state);
+    }
     pill(&mut c, PanelHit::Volume, vr, st.popup == Some(Kind::Sound));
     icons.draw_centered(&mut c, if st.volume == 0 { Icon::VolumeMute } else { Icon::Volume }, vr, px(15), text);
     pill(&mut c, PanelHit::Control, ccr, cc_open);
@@ -708,6 +763,7 @@ fn render_top(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCach
     // Meters: CPU and memory as two small horizontal bars.
     pill(&mut c, PanelHit::Status, sr, false);
     let mem = (st.status.mem_used.min(st.status.mem_total).saturating_mul(100)).checked_div(st.status.mem_total).unwrap_or(0) as i32;
+    power_bolt(&mut c, sr, st.status.power, look);
     for (k, (icon, v)) in [(Icon::Cpu, st.status.cpu.min(100) as i32), (Icon::Memory, mem)].iter().enumerate() {
         let x = sr.x + px(4) + k as i32 * px(28);
         icons.draw_centered(&mut c, *icon, Rect::new(x, sr.y, px(13), sr.h), px(13), text);
@@ -794,6 +850,25 @@ pub(crate) fn render_label(look: &Look, g: &mut GlyphCache, name: &str) -> Surfa
         text_centered(&mut c, g, &st, r, name);
     }
     s
+}
+
+/// A lightning bolt in the meters' top-right corner when the supply is weak: yellow when an
+/// under-voltage happened since boot, red while it happens (or the CPU is throttled) now.
+fn power_bolt(c: &mut Canvas<'_>, r: Rect, power: u8, look: &Look) {
+    if power == 0 {
+        return;
+    }
+    let col = if power >= 2 { look.ui.colors.danger } else { look.ui.colors.warning };
+    let (s, x, y) = (look.pxf(9.0), (r.right() - look.px(9)) as f32, (r.y + look.px(3)) as f32);
+    let mut p = vibe_gfx::Path::new();
+    p.move_to(x + s * 0.55, y)
+        .line_to(x, y + s * 0.6)
+        .line_to(x + s * 0.42, y + s * 0.6)
+        .line_to(x + s * 0.3, y + s * 1.1)
+        .line_to(x + s * 0.9, y + s * 0.45)
+        .line_to(x + s * 0.48, y + s * 0.45)
+        .close();
+    c.fill_path(&p, col);
 }
 
 /// The running dot under a dock tile (brighter for the focused window).

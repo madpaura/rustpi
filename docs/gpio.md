@@ -14,6 +14,9 @@ Pi, and how it all works underneath.
 - [PWM](#pwm)
 - [I2C](#i2c)
 - [SPI](#spi)
+- [UART](#uart) (and [USB serial adapters](#usb-serial-adapters))
+- [The board's LEDs](#the-boards-leds), [a power button](#a-power-button)
+- [A real-time clock](#a-real-time-clock)
 - [Building and running your program](#building-and-running-your-program)
 - [Errors](#errors)
 - [How it works](#how-it-works)
@@ -419,6 +422,82 @@ the FIFO is refilled; SPI devices do not mind.
 runs at up to 400 MHz. RustPi asks the firmware for the measured rate before each transfer, so
 the speed you set is the speed on the wire.
 
+## UART
+
+A serial port on the header: **TXD on GPIO 14** (header pin 8), **RXD on GPIO 15** (pin 10),
+8 data bits, no parity, 1 stop bit, 300 to 1 000 000 baud, 3.3 V levels. Cross the wires: the
+Pi's TXD to the device's RX, RXD to its TX, plus GND. A 5 V device needs a level shifter, an
+RS-232 port a converter (MAX3232).
+
+```sh
+uart -b 9600 listen          # print what a GPS module sends, until Ctrl-C
+uart send hello              # "hello" and a newline at 115200
+uart test                    # the baud rate checked by timing; with TXD wired to RXD, the data
+```
+
+```rust
+use vibe_rt::uart::Uart;
+use vibe_rt::time::{Duration, Instant};
+
+let mut port = Uart::open(115_200)?;
+port.write_all(b"AT\r\n")?;
+let mut buf = [0u8; 64];
+let n = port.read(&mut buf, Some(Instant::after(Duration::from_secs(1))))?;  // TIMED_OUT if silent
+port.set_baud(9600)?;
+port.flush()?;                // wait until everything queued has gone out
+```
+
+| | |
+|---|---|
+| `Uart::open(baud)` | The port at `baud`, 8N1. |
+| `read(buf, deadline)`, `try_read(buf)` | Received bytes (a 4 KiB queue fills while you are busy). |
+| `write_all(data)`, `flush()` | Sending (a 4 KiB queue; `flush` waits until it is on the wire). |
+| `set_baud(baud)`, `baud()` | The rate the divider gives, within a few percent. |
+
+The port is the Pi's **mini UART**. Its baud rate is divided from the core clock, which the Pi 3
+changes with the CPU's speed, so **while a port is open the CPU stays at full speed** (1.2 GHz)
+and the rate holds. The full UART belongs to Bluetooth, which is on by default; with Bluetooth
+off (`bt=off`) GPIO 14/15 carry the serial console instead and the port refuses to open
+(`ACCESS`).
+
+### USB serial adapters
+
+A USB serial cable or board is a serial port too, with the same commands and library: **port
+1** is the first one plugged in, **2** the next, and so on (`hwinfo` lists them as
+`serial.usb1`...). Supported: FTDI cables (FT232R, FT2232, FT232H, FT-X), Silicon Labs CP210x,
+WCH CH340/CH341, and CDC-ACM boards (Arduino Uno/Leonardo/Mega, Raspberry Pi Pico, most
+microcontroller boards). No wiring to the header, no level shifter: the adapter does that.
+
+```sh
+uart -p 1 -b 9600 listen     # an Arduino's Serial.println at 9600
+uart -p 1 send hello
+```
+
+```rust
+let port = Uart::open_port(1, 115_200)?;    // NOT_FOUND: no adapter with that number
+```
+
+Opening a CDC-ACM board raises DTR, which resets an Arduino Uno: wait about two seconds before
+expecting its first line. An adapter unplugged while open makes every call fail with
+`PEER_CLOSED`. Rates: FTDI and CH340 give the closest their dividers can (within 3 % up to
+460800 baud), CP210x and CDC-ACM the rate asked.
+
+## A real-time clock
+
+The Pi has no clock that runs without power: at boot the time comes from the network (`ntp`).
+A **DS3231** (or DS1307) module on the I2C pins keeps it instead: VCC to 3V3 (pin 1), GND, SDA
+to pin 3, SCL to pin 5.
+
+```sh
+rtc          # the chip's time and the system's
+rtc set      # writes the system's time into the chip
+```
+
+At boot `init` runs `rtc --boot` before the network comes up: if a chip at address 0x68 holds a
+valid time, the system clock is set from it at once. `ntp` then keeps correcting it from the
+network and writes each correction back into the chip. The I2C bus is free for your programs
+again as soon as `rtc` has read the time. `rtc=off` on the kernel command line skips it.
+
 ## Building and running your program
 
 A RustPi program is a `no_std` Rust binary on `vibe-rt`, built for `aarch64-unknown-none`.
@@ -478,6 +557,31 @@ the GPIO interrupt, so pulls read 0 and `watch` returns `UNSUPPORTED`. On QEMU's
 `virt` machine there is no GPIO at all: every call returns `UNSUPPORTED`, which a program
 should handle (`gpio::available()`).
 
+## The board's LEDs
+
+The green **ACT** LED shows disk activity by default and the red **PWR** LED stays as the
+firmware set it. Change them from the shell or a program (until the next boot), or for every
+boot with `actled=` / `pwrled=` in the card's `cmdline.txt`:
+
+```sh
+led                     # both, and their modes
+led act heartbeat       # off | on | disk | heartbeat | keep
+led pwr off
+```
+
+```rust
+vibe_rt::led::set(vibe_rt::led::ACT, vibe_rt::led::MODE_HEARTBEAT)?;
+```
+
+## A power button
+
+A push button between a header pin and ground powers RustPi off cleanly (as `poweroff`: `/data`
+is written out first) when `powerbutton=PIN` is on the kernel command line (the card's
+`cmdline.txt`). Hold it for a tenth of a second. GPIO 3 (pin 5, ground next to it on pin 6) is
+the usual choice: a halted Pi 3 also starts again when GPIO 3 is pulled low, so one button turns
+it off and on. While it is the power button, that pin is not available to programs: GPIO 3 is
+I2C's SDA, so no I2C (nor the clock chip) then. A button to 3.3 V instead: `powerbutton=PIN,high`.
+
 ## Errors
 
 Calls return `vibe_rt::Result`. The errors you can see:
@@ -533,8 +637,8 @@ your program ── vibe_rt::gpio::Pin ── syscalls GPIO_* ── kernel Gpio
 ## Limits
 
 - One I2C bus (bus 1, 7-bit addresses, no repeated start), one SPI bus (SPI0, up to 4096 bytes a
-  transfer, no DMA), two PWM channels on fixed pins (18 and 19). No 1-Wire or UART for programs
-  yet.
+  transfer, no DMA), two PWM channels on fixed pins (18 and 19), one UART (the mini UART: no
+  parity or hardware flow control). No 1-Wire yet.
 - PWM and the headphone jack's sound exclude each other (they share the hardware).
 - Edges are counted, not queued: `events` tells how many happened and when the last one was,
   not each one's time.
@@ -550,6 +654,8 @@ gpio test        # on the Pi: pulls, output read-back, ownership, edges and waki
 gpio test 5      # on another free pin
 pwm test         # 25/50/75/0/100 % duty, measured by sampling GPIO 18 (nothing connected)
 i2c scan         # with nothing connected: no device answers (exit 1)
+uart test        # the baud rate from the time 1000 bytes take; with TXD wired to RXD, the data
+rtc              # with no chip connected: "no clock chip at 0x68" (exit 1)
 spi test         # a 4 KiB transfer's time against the clock; with MOSI wired to MISO, the data
 ```
 

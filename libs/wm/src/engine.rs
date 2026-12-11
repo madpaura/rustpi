@@ -836,9 +836,18 @@ impl Engine {
         if n == self.net {
             return;
         }
+        let icons = (n.wifi.is_some(), n.wired.is_some());
         self.net = n;
-        self.dirty_panel_item(crate::shell::PanelHit::Net);
-        if self.popup.open && self.popup.kind == crate::popup::Kind::Control {
+        if icons != (self.panel.has_wifi, self.panel.has_wired) {
+            // A device came or went: the top bar's right side moves.
+            (self.panel.has_wifi, self.panel.has_wired) = icons;
+            self.dirty_panel();
+        } else {
+            self.dirty_panel_item(crate::shell::PanelHit::Net);
+            self.dirty_panel_item(crate::shell::PanelHit::Wired);
+        }
+        use crate::popup::Kind;
+        if self.popup.open && matches!(self.popup.kind, Kind::Control | Kind::Wifi | Kind::Wired) {
             self.refresh_popup();
         }
     }
@@ -848,7 +857,7 @@ impl Engine {
         let old = self.status;
         self.status = s;
         let pct = |u: u64, t: u64| u.min(t).saturating_mul(100).checked_div(t).unwrap_or(0);
-        if old.cpu != s.cpu || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
+        if old.cpu != s.cpu || old.power != s.power || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
             self.dirty_panel_item(crate::shell::PanelHit::Status);
         }
     }
@@ -1171,6 +1180,8 @@ impl Engine {
             "control" => PanelHit::Control,
             "sound" => PanelHit::Volume,
             "quick" => PanelHit::Power,
+            "wifi" => PanelHit::Net,
+            "wired" => PanelHit::Wired,
             _ => return Rect::EMPTY,
         };
         if !self.panel.is_top(h) {

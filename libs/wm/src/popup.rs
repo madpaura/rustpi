@@ -26,6 +26,8 @@ pub(crate) enum Act {
     Open(usize),
     /// The launcher's app with this icon (System Settings, About).
     OpenIcon(Icon),
+    /// Settings at its Network page (`--page 3`).
+    NetworkSettings,
     Focus(u32),
     Minimize(u32),
     Zoom(u32),
@@ -41,6 +43,11 @@ pub(crate) enum Act {
     /// Pins / unpins apps-list entry `k`.
     Pin(usize),
     Unpin(usize),
+    /// Switches the WiFi radio on / off.
+    WifiPower(bool),
+    /// A row that only informs (a state, an address): drawn like an item, never highlighted
+    /// or chosen.
+    Nothing,
 }
 
 /// The right-hand side of an item.
@@ -84,7 +91,7 @@ impl Row {
         }
     }
     fn selectable(&self) -> bool {
-        matches!(self, Row::Item { enabled: true, .. } | Row::Slider { .. })
+        matches!(self, Row::Item { enabled: true, act, .. } if *act != Act::Nothing) || matches!(self, Row::Slider { .. })
     }
 }
 
@@ -96,6 +103,10 @@ pub(crate) enum Kind {
     Control,
     /// The speaker icon's: the volume and where sound goes.
     Sound,
+    /// The WiFi icon's: the switch and the connection.
+    Wifi,
+    /// The wired network icon's: the cable's state.
+    Wired,
     Dock(u32),
 }
 
@@ -266,8 +277,8 @@ pub(crate) fn render_popup(p: &mut Popup, look: &Look, g: &mut GlyphCache, icons
                 let st = style(look, 12.0, colors.text_dim);
                 draw_text_elided(&mut c, g, &st, Point::new(rr.x + px(10), baseline(&st, rr.y, rr.h)), t, (rr.w - px(20)) as f32);
             }
-            Row::Item { label, icon, enabled, mark, .. } => {
-                let lit = hot == Some(i) && *enabled;
+            Row::Item { label, icon, enabled, mark, act } => {
+                let lit = hot == Some(i) && *enabled && *act != Act::Nothing;
                 if lit {
                     c.fill_rounded_rect(*rr, pxf(6.0), colors.accent);
                 }

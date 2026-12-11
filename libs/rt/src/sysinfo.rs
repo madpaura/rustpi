@@ -22,6 +22,13 @@ pub fn system() -> Result<SysInfo> {
     Ok(unsafe { v.assume_init() })
 }
 
+/// The Raspberry Pi's supply and clock state (all zeros on other machines).
+pub fn power() -> Result<vibe_abi::PowerInfo> {
+    let mut v = vibe_abi::PowerInfo::default();
+    sys::sys_info(info::POWER, &mut v as *mut _ as *mut u8, size_of::<vibe_abi::PowerInfo>())?;
+    Ok(v)
+}
+
 fn list<T: Copy>(topic: u32, empty: T) -> Result<Vec<T>> {
     let mut cap = 32;
     loop {

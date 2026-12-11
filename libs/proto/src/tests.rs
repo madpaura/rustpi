@@ -498,6 +498,11 @@ fn wallpaper_names() {
     assert!(BUILTIN_WALLPAPERS.contains(&"rustpi") && BUILTIN_WALLPAPERS.contains(&"banana"));
     assert_eq!(wallpaper_picture("banana"), None);
     assert_eq!(wallpaper_picture("/data/wallpapers/a b.png"), Some("a b.png"));
+    assert_eq!(wallpaper_picture("/data/wallpapers/beach.JPG"), Some("beach.JPG"));
+    assert_eq!(wallpaper_picture("/data/wallpapers/beach.jpeg"), Some("beach.jpeg"));
+    for bad in ["/data/wallpapers/.jpg", "/data/wallpapers/.jpeg", "/data/wallpapers/x.gif", "/data/wallpapers/jpeg"] {
+        assert_eq!(wallpaper_picture(bad), None, "{bad}");
+    }
     for bad in [
         "",
         "Lagoon",
@@ -507,7 +512,7 @@ fn wallpaper_names() {
         "/data/wallpapers/",
         "/data/wallpapers/.png",
         "/data/wallpapers/.hidden.png",
-        "/data/wallpapers/x.jpg",
+        "/data/wallpapers/x.gif",
         "/data/wallpapers/sub/x.png",
         "/data/wallpapers/../etc/x.png",
         "/data/wallpapersx.png",

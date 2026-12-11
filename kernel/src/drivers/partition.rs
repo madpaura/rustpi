@@ -133,6 +133,95 @@ pub fn find(disk: &dyn BlockDevice, ty: &[u8; 16]) -> Option<vec::Vec<(usize, u6
     Some(out)
 }
 
+/// MBR type of a vibeOS data partition ("non-filesystem data"): what the Raspberry Pi card
+/// image has next to its FAT boot partition.
+pub const MBR_VIBE_DATA: u8 = 0xda;
+
+/// A vibe-fs superblock's signature (`vibe_fs`'s `SB_MAGIC`): a disk holding the volume itself
+/// (a whole USB stick as `/data`) is never read as a partition table.
+const VIBEFS_SIGNATURE: [u8; 8] = *b"VIBEFS\0\x01";
+
+/// A disk that appeared after boot (a USB stick) with an MBR, such as the Pi card image written
+/// to a stick to boot from USB: registers each vibeOS data partition (type 0xDA) as `NAMEn`
+/// (`sda2`) and returns them, to be offered to `/data`. A blank data partition that is the last
+/// one is first grown to the end of the disk, as the SD card's is (the only write outside a data
+/// partition, and only to its MBR entry). Nothing else on the disk is touched.
+pub fn scan_mbr(disk: &Arc<dyn BlockDevice>) -> vec::Vec<Arc<dyn BlockDevice>> {
+    let mut found = vec::Vec::new();
+    if disk.block_size() != 512 || disk.num_blocks() < 32 {
+        return found;
+    }
+    let mut head = vec![0u8; 16 * 512];
+    if disk.read_blocks(0, &mut head).is_err()
+        || head[..8] == VIBEFS_SIGNATURE
+        || head[4096..4104] == VIBEFS_SIGNATURE
+        || head[510..512] != [0x55, 0xaa]
+    {
+        return found;
+    }
+    let entry = |m: &[u8], i: usize| {
+        let e = &m[446 + 16 * i..446 + 16 * (i + 1)];
+        (e[4], le32(e, 8) as u64, le32(e, 12) as u64)
+    };
+    let mut mbr = head[..512].to_vec();
+    // A GPT's protective entry: the GPT scan's business.
+    if (0..4).any(|i| entry(&mbr, i).0 == 0xee) {
+        return found;
+    }
+    let blocks = disk.num_blocks();
+    grow_last(disk, &mut mbr, blocks);
+    for i in 0..4 {
+        let (ty, start, len) = entry(&mbr, i);
+        if ty != MBR_VIBE_DATA || len == 0 || start == 0 || start.checked_add(len).is_none_or(|e| e > blocks) {
+            continue;
+        }
+        let name = alloc::format!("{}{}", disk.name(), i + 1);
+        info!("{}: vibeOS data partition {} MiB at block {}", name, len / 2048, start);
+        let p: Arc<dyn BlockDevice> = Arc::new(Partition { disk: disk.clone(), name, start, blocks: len });
+        block::register(p.clone());
+        found.push(p);
+    }
+    found
+}
+
+/// The last partition, if a vibeOS data partition that is still blank (its first 8 KiB, both
+/// superblock slots, all zeros) with room after it: its MBR entry extended to the disk's end.
+fn grow_last(disk: &Arc<dyn BlockDevice>, mbr: &mut [u8], blocks: u64) {
+    if disk.read_only() {
+        return;
+    }
+    let last = (0..4)
+        .map(|i| {
+            let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
+            (i, e[4], le32(e, 8) as u64, le32(e, 12) as u64)
+        })
+        .filter(|&(_, ty, _, len)| ty != 0 && len != 0)
+        .max_by_key(|&(_, _, start, _)| start);
+    let Some((i, ty, start, len)) = last else { return };
+    let new_len = blocks.saturating_sub(start).min(u32::MAX as u64);
+    if ty != MBR_VIBE_DATA || start.saturating_add(len) > blocks || new_len < len + 2048 {
+        return;
+    }
+    let mut first = vec![0u8; 16 * 512];
+    if disk.read_blocks(start, &mut first).is_err() || first.iter().any(|&b| b != 0) {
+        return;
+    }
+    let off = 446 + 16 * i;
+    let mut grown = mbr.to_vec();
+    grown[off + 12..off + 16].copy_from_slice(&(new_len as u32).to_le_bytes());
+    grown[off + 5..off + 8].copy_from_slice(&[0xfe, 0xff, 0xff]); // CHS end: LBA only
+    if disk.write_blocks(0, &grown).is_ok() && disk.flush().is_ok() {
+        mbr.copy_from_slice(&grown);
+        info!(
+            "{}: data partition {} grown from {} MiB to {} MiB to fill the disk",
+            disk.name(),
+            i + 1,
+            len / 2048,
+            new_len / 2048
+        );
+    }
+}
+
 /// Late-init stage: registers the vibeOS partitions of every disk.
 pub fn init() {
     for disk in block::devices() {

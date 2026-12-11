@@ -1,5 +1,7 @@
 //! Wallpaper pictures, loaded off the frame loop: one thread reads and decodes a PNG
-//! ([`vibe_brand::wallpapers::picture`], scaled to the screen as it decodes) while the loop keeps
+//! ([`vibe_brand::wallpapers::picture`], scaled to the screen as it decodes) or a JPEG (the
+//! VideoCore's decoder, `vibe_rt::vcodec::decode_jpeg`, then
+//! [`vibe_brand::wallpapers::picture_i420`]; Raspberry Pi only) while the loop keeps
 //! drawing; the loop waits on the thread's handle and hands the result to the engine. A request
 //! made while a load runs waits for it (only the latest is kept). Also the slideshow's choice
 //! of the next wallpaper.
@@ -29,9 +31,11 @@ pub struct Done {
 pub struct Loader {
     job: Option<JoinHandle<Done>>,
     wanted: Option<(String, Size)>,
+    /// A resource reduced to `MEDIA` (JPEG pictures go through the VideoCore's decoder).
+    pub media: Option<vibe_rt::Handle>,
 }
 
-fn load(path: String, size: Size) -> Done {
+fn load(path: String, size: Size, media: Option<vibe_rt::Handle>) -> Done {
     let t0 = Instant::now();
     let mut bytes = 0;
     let picture = (|| {
@@ -41,6 +45,13 @@ fn load(path: String, size: Size) -> Done {
             return Err(alloc::format!("{} MiB, larger than {} MiB", len >> 20, MAX_FILE >> 20));
         }
         let data = fs::read(&path).map_err(|e| alloc::format!("{:?}", e))?;
+        if vibe_brand::wallpapers::is_jpeg(&data) {
+            let res = media.ok_or_else(|| String::from("a JPEG picture needs the Raspberry Pi's decoder"))?;
+            let (l, px) = vibe_rt::vcodec::decode_jpeg(&res, &data, vibe_brand::wallpapers::MAX_PICTURE_PIXELS)
+                .map_err(|e| alloc::format!("JPEG: {:?}", e))?;
+            return vibe_brand::wallpapers::picture_i420(&px, l.width, l.height, l.stride, l.rows, size)
+                .ok_or_else(|| String::from("JPEG: an unexpected picture layout"));
+        }
         vibe_brand::wallpapers::picture(&data, size).map_err(|e| e.to_string())
     })();
     Done {
@@ -62,7 +73,8 @@ impl Loader {
             return None;
         }
         let p = path.clone();
-        match thread::Builder::new().spawn(move || load(p, size)) {
+        let media = self.media_handle();
+        match thread::Builder::new().spawn(move || load(p, size, media)) {
             Ok(j) => {
                 self.job = Some(j);
                 None
@@ -70,9 +82,15 @@ impl Loader {
             Err(e) => {
                 vibe_rt::println!("compositor: wallpaper: cannot start a loader thread: {:?}", e);
                 // Loaded here instead (the frame loop pauses for it).
-                Some(load(path, size))
+                Some(load(path, size, self.media_handle()))
             }
         }
+    }
+
+    /// A duplicate of the media resource for one load.
+    fn media_handle(&self) -> Option<vibe_rt::Handle> {
+        let rights = vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA;
+        self.media.as_ref().and_then(|h| h.duplicate(rights).ok())
     }
 
     /// The running load's thread, to wait for (`TERMINATED`).

@@ -39,11 +39,12 @@ libs/term/     vibe-term     terminal emulator core: VT parser, screen model, re
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standard/hub descriptors, port status, HID
-                             report descriptors and report decoding to evdev events, HID usage -> Linux key codes
-                             and the pure half of the xHCI driver (`xhci/`: registers, TRBs, contexts, rings,
-                             host-tested against the specification); the kernel's USB host stack in
-                             `kernel/src/drivers/usb/` uses it: the host-controller interface `hcd.rs`, the Pi's
-                             DWC2 behind it (`dwc2_hcd.rs`), and xHCI (`xhci/`)
+                             report descriptors and report decoding to evdev events, HID usage -> Linux key codes,
+                             the LAN7800 Ethernet chip's bulk framing (`lan78xx`) and the pure half of the xHCI
+                             driver (`xhci/`: registers, TRBs, contexts, rings, host-tested against the
+                             specification); the kernel's USB host stack in `kernel/src/drivers/usb/` uses it: the
+                             host-controller interface `hcd.rs`, the Pi's DWC2 behind it (`dwc2_hcd.rs`), and
+                             xHCI (`xhci/`)
 libs/mmc/      vibe-mmc      SD/eMMC protocol (pure library, no alloc): commands, CID/CSD/SCR/EXT_CSD, the SD and
                              eMMC initialisation sequences, block I/O with stop and busy wait, recovery, the read
                              self-check, the MBR rule for vibeOS data partitions (type 0xDA) and their first-boot
@@ -108,7 +109,9 @@ libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII hand
                              (`version!`: the release number and the git commit xtask passes in
                              `VIBEOS_GIT`; `VIBEOS`: the upstream vibeOS release, credited in About), service control with init
                              (`initctl`: client, sshd's reporter, and the manager init runs), sound output on the
-                             Pi (`audio`: the firmware's `AUDS` VCHIQ service, paced by its completions)
+                             Pi (`audio`: the firmware's `AUDS` VCHIQ service, paced by its completions), the
+                             VideoCore's codecs through MMAL (`vcodec`: H.264/JPEG encoders, `decode_jpeg`; needs
+                             `MEDIA`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
@@ -116,6 +119,11 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
                              gpio (the Pi's header pins: info, get, set, toggle, blink, wait, watch, test),
                              pwm, i2c, spi (the header's PWM channels and buses: set, scan, get, xfer, test),
+                             uart, rtc (a serial port: the header's, or with `-p N` a USB serial adapter; an I2C
+                             clock chip, set at boot), vcenc (the VideoCore's H.264 and JPEG encoders and JPEG
+                             decoder through `vibe_rt::vcodec`, the Video app's decoder plumbing with other
+                             setups; launcher "Hardware encoder", capability `media`, which `/bin/terminal` hands
+                             to the one program it runs),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
@@ -129,7 +137,10 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input,
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
-                             image's /lib/firmware/brcm
+                             image's /lib/firmware/brcm (Model B, and the B+'s: experimental, `docs/rpi3-b-plus.md`:
+                             the WiFi driver reads the chip's cores from its enumeration ROM and boots the B's
+                             Cortex-M3 43430 or the B+'s Cortex-R4 43455; `drivers/usb/lan78xx.rs` the B+'s Ethernet;
+                             the Bluetooth patch by board; `hwinfo` `board.support`)
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
@@ -148,8 +159,8 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              that one right); `services` asks init to apply service settings now —
                              Settings -> Remote Login (a write-only duplicate of init's
                              service-control channel, `vibe_rt::initctl`); `media` opens the VideoCore's media
-                             services (hardware video decode, audio) — the Video entry (a resource handle with
-                             `MEDIA`); `secrets` uses the
+                             services (hardware video decode, audio, JPEG) — the Video, Hardware encoder and
+                             Settings entries (a resource handle with `MEDIA`); `secrets` uses the
                              protected secret store — the Agent entry only (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
                              program it starts, `vibe_rt::secret::take_for_launch`))
@@ -221,7 +232,12 @@ only on context switch between user threads.
   image, which loads `vibeos/kernel` + `vibeos/system.img` from the ESP and passes everything (bootargs from
   `vibeos/cmdline.txt`, initrd, GOP framebuffer, UEFI reservations) in the device tree. EDK2 must expose
   the DT (`-machine virt,acpi=off`); the kernel never parses ACPI. A GPT partition of type vibeOS data
-  (`kernel/src/drivers/partition.rs`) is a data disk like any other.
+  (`kernel/src/drivers/partition.rs`) is a data disk like any other, and so is an MBR partition of type
+  0xDA on a USB disk (`partition::scan_mbr`, named `sda2`; a disk holding a vibe-fs volume itself is never
+  read as a table; a blank last one grows to the disk's end, as the SD card's). `data=a,b` takes the first
+  of a list present at boot, else the first to appear: the Pi card image says `data=mmc0p2,sda2`, so it
+  boots from an SD card or a USB stick (`docs/rpi3-boot.md`: USB and network boot, `rpi3-netboot`,
+  `rpi3-image --bootcode-only`, and the permanent `--program-usb-boot`).
 
 ## Kernel architecture
 
@@ -266,7 +282,34 @@ userspace).
   GPIO owners; `GPIO_OPEN` takes, then checks). I2C/SPI transfers are interrupt-driven with a timeout,
   their dividers from the firmware's *measured* core clock (up to 400 MHz with `disable-bt`). PWM and
   the firmware's audio service (`AUDS`) exclude each other (`object::vc_service::audio_open`).
-  Userspace: `vibe_rt::{i2c,spi,pwm}`, `/bin/i2c`, `/bin/spi`, `/bin/pwm`.
+  Userspace: `vibe_rt::{i2c,spi,pwm}`, `/bin/i2c`, `/bin/spi`, `/bin/pwm`. `UartPort` (`UART_OPEN`..`UART_PENDING`,
+  181..=185, `drivers/bcm2835_uart1.rs`): the mini UART on GPIO 14/15 (free while Bluetooth has the PL011),
+  interrupt-driven 4 KiB queues, `READABLE`/`WRITABLE`; an open port holds the ARM clock at its maximum
+  (`bcm2835_clk::hold_max`: the core clock, which divides the baud rate, follows ARM turbo). The ARM clock is
+  on demand by default (`bcm2835_clk` governor: 600 MHz after a quiet second, back up when an idle CPU finds
+  work, no wake-ups while idle; `armclk=max|keep`). `SYS_INFO` `info::POWER` (`PowerInfo`): the firmware's
+  throttled/under-voltage bits, which the panel shows as a lightning bolt. `/bin/rtc` (an I2C DS3231/DS1307:
+  init runs `rtc --boot` before ntp, which then writes each sync back, `--rtc`). `vibe_rt::uart`, `/bin/uart`.
+  `UART_OPEN` ports 1 and up are USB serial adapters (`drivers/usb/serial.rs` behind the `drivers::serial::
+  SerialPort` trait the mini UART implements too; FTDI, CP210x, CH340/CH341, CDC-ACM; the chips' numbers in
+  `vibe_usb::serial`, host-tested), numbered as plugged in, `PEER_CLOSED` once unplugged; QEMU `raspi3b` gets a
+  looped-back FTDI (`xtask/src/qemu.rs`: an echo server on 127.0.0.1) and `gpio::usb_serial` tests it (QEMU's
+  model loses the packet ending an IN's NAK wait: the test allows one leading packet, cause not isolated).
+  DMA (`drivers/bcm2835_dma.rs`): channels from `brcm,dma-channel-mask` (`claim`), one control block per
+  `run`, its interrupt ends the wait; errors judged by `CS.ERROR` (QEMU's `DEBUG` keeps what is written). The
+  SD card (`drivers/sdhost.rs`) reads by DMA through a 64 KiB bounce buffer (a multi-block read's last three
+  words by the CPU, as Linux), writes by the CPU unless `sddmawrite` (DMA writes are checked on QEMU
+  `raspi3b` only); `sdpio` forces the CPU, `sdbench` compares the two on 32 MiB of reads. Its clock is divided
+  from the core clock's *maximum* (`bcm2835_clk::core_clock_max_hz`) and the core clock is held there while
+  blocks move (`hold_max`): exactly 25 MHz, never above (the old nominal divider reached 40 MHz under load).
+  High speed (CMD6, 50 MHz) is not done: the switch's status read failed with a CRC error on the test card.
+  LEDs (`drivers/leds.rs`, from the DT's `gpio-leds`): the Pi 3 B's ACT is the firmware's virtual GPIO (a
+  shared page, `SET_GPIO_VIRTBUF`), PWR an expander line; the B+'s ACT is GPIO 29. Modes off/on/disk/
+  heartbeat/keep (`vibe_abi::led`; ACT disk, PWR keep by default; `actled=`/`pwrled=`; syscall `LED`, 186,
+  no right needed; `/bin/led`); disk activity comes from `leds::activity()` in the SD and USB storage
+  drivers; the `leds` thread sleeps unless something is due. Power button: init's `powerbutton=PIN[,high]`
+  (`user/init/src/button.rs`: an input with pull-up, both edges, held 100 ms, then the clean power-off; the
+  pin is init's from then on).
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
   reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied
@@ -297,7 +340,12 @@ userspace).
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
   Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
   the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`. Name
-  resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. Whoever shows
+  resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. The WiFi
+  radio has a switch (`wifi::OP_POWER`, `NET_ADMIN`; returns at once, a kernel thread brings the firmware
+  down/up, remembers the choice in the kernel record `sys-wifi-off` and rejoins the saved network): while off,
+  scans and joins fail with `BAD_STATE`, nothing is joined at boot, and a WiFi preference falls back to the
+  cable (`drivers::net::allowed`). `NetInfo::flags` also carries every device's presence and link and the
+  switch (`FLAG_WIRED_*`, `FLAG_WIFI_*`), and the watch fires on them. Whoever shows
   the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes, never for traffic)
   instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in `vibe_http::netconf`;
   written by Settings, applied by init): defaults (DHCP) < the file < the command line. Memory: no network
@@ -382,8 +430,13 @@ userspace).
   client was launched as, else the entry named like the client (optionally followed by a detail); click
   starts / brings forward / cycles / minimizes, middle click starts another, right click opens its menu.
   Popups (`popup.rs`, one at a time): the top bar's app and Window menus, the Control Centre (switches,
-  volume, output, network from the compositor's net watch: `Engine::set_network`) and the speaker's Sound
-  menu.
+  volume, output, network from the compositor's net watch: `Engine::set_network`), the speaker's Sound
+  menu, and one icon and menu per network device, each shown only when it exists (`NetStatus::wifi`/`wired`,
+  from `NetInfo`'s `FLAG_WIRED_*`/`FLAG_WIFI_*` and `wifi::status`): solid when connected, faded and struck
+  through when not (WiFi off: fainter). The WiFi menu has the radio's switch (`HostAction::WifiPower`; the
+  compositor calls `wifi::set_power` with its root resource reduced to `NET_ADMIN`), the network, signal
+  and address; the wired one the cable's state; both open Settings at its Network page
+  (`HostAction::LaunchWith`: the entry's command and grants, the engine's own fixed arguments).
 - **Video app**: a click plays/pauses (after the double-click interval), a double click or F toggles
   fullscreen (`Context::set_fullscreen`; the controls hide), Escape leaves it; while the open dialog is up
   the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty area keeps the
@@ -393,16 +446,19 @@ userspace).
   Raspberry Pi, `banana` on a Banana Pi, by `vibe_brand::Identity` from the hardware report's `board.model`,
   which also picks the logo, the boot animation and the texts; without a known model `wallpaper=` names the
   identity): a built-in one
-  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember, RustPi Banana (`banana`); drawn by `vibe_brand::wallpapers`) or a PNG picture
-  in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`; nothing else, so a client
-  cannot point the compositor at other files). Pictures are decoded by a compositor thread
+  (`vibe_proto::BUILTIN_WALLPAPERS`: Lagoon, RustPi, Ember, RustPi Banana (`banana`); drawn by
+  `vibe_brand::wallpapers`) or a picture
+  in `/data/wallpapers` (`vibe_proto::wallpaper_picture`: one file name, `.png`, `.jpg` or `.jpeg`; nothing
+  else, so a client cannot point the compositor at other files; JPEGs are decoded by the VideoCore,
+  `vibe_rt::vcodec::decode_jpeg` then `vibe_brand::wallpapers::picture_i420`, so only on a Raspberry Pi: the
+  compositor and Settings, given `media`, hold resources reduced to `MEDIA`). Pictures are decoded by a compositor thread
   (`user/compositor/src/wallload.rs`, waited on in the loop; seconds for a 4K photo on the Pi) straight into
   `vibe_gfx::resample` (cover: scaled by the larger ratio, centred crop; triangle filter, premultiplied),
   then the engine (`libs/wm/src/wallpaper.rs`) fades to it (400 ms; at once with reduce motion). Until the
   first picture arrives a plain colour shows; one that cannot be read gives way to the built-in default,
   reported but not saved. The slideshow (`wallpaper_minutes` > 0) moves through the pictures by name
   (without any, the built-in ones) and saves nothing. Settings -> Appearance: thumbnails (made on a worker
-  thread, cached in `/data/wallpapers/.thumbs`), "Add picture…" (copies a PNG in), "Remove", the interval.
+  thread, cached in `/data/wallpapers/.thumbs`), "Add picture…" (copies a PNG or JPEG in), "Remove", the interval.
 - **Calendar**: clicking the panel clock opens a month calendar (`libs/wm/src/calendar.rs`; weeks from
   Monday, today from the wall clock, "the date is not set" without one); the arrows, the wheel, Left/Right
   (month), Up/Down (year) page it, the month's title or Home go back to today; it follows midnight.

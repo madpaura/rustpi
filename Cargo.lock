@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "about"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-brand",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "agent"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-agent",
  "vibe-http",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "bench"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
  "vibe-flate",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "benchmark"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-rt",
@@ -44,14 +44,14 @@ dependencies = [
 
 [[package]]
 name = "bt"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "calc"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-gfx",
@@ -61,14 +61,14 @@ dependencies = [
 
 [[package]]
 name = "cksum"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "compositor"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-brand",
  "vibe-flate",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "curl"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-http",
  "vibe-rt",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "cut"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "diff"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -105,14 +105,14 @@ dependencies = [
 
 [[package]]
 name = "dmesg"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "editor"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-rt",
@@ -121,21 +121,21 @@ dependencies = [
 
 [[package]]
 name = "env"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "false"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "files"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-rt",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "find"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "sh",
  "vibe-rt",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "gfxdemo"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-gfx",
  "vibe-rt",
@@ -160,14 +160,14 @@ dependencies = [
 
 [[package]]
 name = "gpio"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "grep"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "gunzip"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "gzip",
  "vibe-rt",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "gzip"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-flate",
  "vibe-rt",
@@ -191,56 +191,63 @@ dependencies = [
 
 [[package]]
 name = "head"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "host"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "htop"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "hwinfo"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "i2c"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "ifconfig"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "init"
-version = "0.8.0"
+version = "0.9.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "led"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "monitor"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-gfx",
@@ -250,14 +257,14 @@ dependencies = [
 
 [[package]]
 name = "nc"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "ntp"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-abi",
  "vibe-rt",
@@ -265,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "patch"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -273,21 +280,28 @@ dependencies = [
 
 [[package]]
 name = "ping"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "pwm"
-version = "0.8.0"
+version = "0.9.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "rtc"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "sed"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -295,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-brand",
@@ -310,14 +324,14 @@ dependencies = [
 
 [[package]]
 name = "sh"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "simdbench"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
  "vibe-flate",
@@ -327,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "sort"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -335,14 +349,14 @@ dependencies = [
 
 [[package]]
 name = "spi"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "sshd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
  "vibe-rt",
@@ -351,14 +365,14 @@ dependencies = [
 
 [[package]]
 name = "tail"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "tar"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "gzip",
  "vibe-archive",
@@ -368,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-gfx",
@@ -379,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "tests"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "benchmark",
  "vibe-agent",
@@ -397,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "tr"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -405,14 +419,21 @@ dependencies = [
 
 [[package]]
 name = "true"
-version = "0.8.0"
+version = "0.9.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "uart"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "uniq"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
  "vibe-text",
@@ -420,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "unzip"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "gzip",
  "vibe-archive",
@@ -429,19 +450,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcenc"
+version = "0.9.0"
+dependencies = [
+ "vibe-mmal",
+ "vibe-rt",
+]
+
+[[package]]
 name = "vibe-aac"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-mp4",
 ]
 
 [[package]]
 name = "vibe-abi"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-agent"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
  "vibe-http",
@@ -450,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-app"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-gfx",
  "vibe-proto",
@@ -460,14 +489,14 @@ dependencies = [
 
 [[package]]
 name = "vibe-archive"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-flate",
 ]
 
 [[package]]
 name = "vibe-brand"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-flate",
  "vibe-gfx",
@@ -477,63 +506,63 @@ dependencies = [
 
 [[package]]
 name = "vibe-bt"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
 ]
 
 [[package]]
 name = "vibe-crypto"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
 ]
 
 [[package]]
 name = "vibe-efi"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-fdt",
 ]
 
 [[package]]
 name = "vibe-fdt"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-flate"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-fs"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-gfx"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-gmac"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-html"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-http",
 ]
 
 [[package]]
 name = "vibe-http"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-json"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-kernel"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-abi",
  "vibe-bt",
@@ -548,47 +577,48 @@ dependencies = [
 
 [[package]]
 name = "vibe-mmal"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-mmc"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-mp4"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-net"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
 ]
 
 [[package]]
 name = "vibe-png"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-flate",
 ]
 
 [[package]]
 name = "vibe-proto"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-rt"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-abi",
  "vibe-crypto",
  "vibe-http",
+ "vibe-mmal",
  "vibe-tls",
 ]
 
 [[package]]
 name = "vibe-ssh"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
  "vibe-ssh",
@@ -596,18 +626,18 @@ dependencies = [
 
 [[package]]
 name = "vibe-term"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-gfx",
 ]
 
 [[package]]
 name = "vibe-text"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-tls"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
  "vibe-tls",
@@ -615,18 +645,18 @@ dependencies = [
 
 [[package]]
 name = "vibe-ui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-gfx",
 ]
 
 [[package]]
 name = "vibe-usb"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-wm"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-brand",
  "vibe-gfx",
@@ -636,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "video"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-aac",
  "vibe-app",
@@ -649,14 +679,14 @@ dependencies = [
 
 [[package]]
 name = "wc"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "web"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-flate",
  "vibe-html",
@@ -666,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "wget"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-http",
  "vibe-rt",
@@ -674,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "widgets"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-app",
  "vibe-rt",
@@ -683,14 +713,14 @@ dependencies = [
 
 [[package]]
 name = "wifi"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-rt",
 ]
 
 [[package]]
 name = "xtask"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-abi",
  "vibe-agent",
@@ -707,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "zcat"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "gzip",
  "vibe-rt",

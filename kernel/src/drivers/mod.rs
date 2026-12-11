@@ -32,11 +32,13 @@
 //! absent.
 
 pub mod bcm2835_clk;
+pub mod bcm2835_dma;
 pub mod bcm2835_fb;
 pub mod bcm2835_gpio;
 pub mod bcm2835_i2c;
 pub mod bcm2835_pwm;
 pub mod bcm2835_spi;
+pub mod bcm2835_uart1;
 pub mod bcm2835_hvs;
 pub mod bcm2835_mbox;
 pub mod bcm2835_rng;
@@ -51,6 +53,7 @@ pub mod fw_cfg;
 #[cfg(feature = "selftest")]
 mod gfxdemo;
 pub mod input;
+pub mod leds;
 pub mod lfb;
 pub mod mmc;
 pub mod meson_clk;
@@ -67,6 +70,7 @@ pub mod pci;
 pub mod rtc;
 pub mod sdhci;
 pub mod sdhost;
+pub mod serial;
 pub mod usb;
 pub mod vchiq;
 pub mod vcsm;

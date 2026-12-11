@@ -82,7 +82,12 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::RANDOM => crate::random::fill_user(usize_arg(a[0]), usize_arg(a[1])).map(|()| a[1]),
         sys::VC_OPEN..=sys::VC_BUFFER => super::vc::call(nr, a),
         sys::GPIO_OPEN..=sys::GPIO_INFO => super::gpio::call(nr, a),
-        sys::I2C_OPEN..=sys::PWM_SET => super::bus::call(nr, a),
+        sys::I2C_OPEN..=sys::UART_PENDING => super::bus::call(nr, a),
+        sys::LED => {
+            let which = u32::try_from(a[0]).map_err(|_| Error::INVALID)?;
+            let mode = u32::try_from(a[1]).map_err(|_| Error::INVALID)?;
+            crate::drivers::leds::set(which, mode).map(u64::from)
+        }
         _ => Err(Error::NOSYS),
     }
 }
@@ -790,6 +795,10 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
                 ipis,
             };
             put_info(buf as u64, len as u64, &si)
+        }
+        info::POWER => {
+            let pi = crate::hwinfo::power();
+            put_info(buf as u64, len as u64, &pi)
         }
         info::MEMORY => {
             let (hist, _) = mm::frame::fragmentation();
