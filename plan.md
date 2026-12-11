@@ -95,7 +95,7 @@ Ethernet during the tests.
 | Undervoltage and throttling warnings on screen | Know when the power supply is weak | **done** |
 | ACT/PWR LED control | The green LED as disk activity or a heartbeat | **done** (`led`, `actled=`) |
 | Shutdown button on a GPIO | A clean power-off from a button | **done** (`powerbutton=`; a real press untested) |
-| USB boot and network boot | Boot without an SD card (the Pi 3 B supports both) | **done in software** (`docs/rpi3-boot.md`; not yet booted on the board) |
+| USB boot and network boot | Boot without an SD card (the Pi 3 B supports both) | network boot **works** (booted twice with a bootcode-only card, PC cabled to the Pi); USB boot **to do**: see below |
 
 ## Other boards on the same chip family
 
@@ -119,3 +119,12 @@ Written without a board, from the chips' Linux drivers; the same card image boot
 - Not done: 5 GHz channel lists (the firmware's defaults, from the CLM, apply), the 43455's
   save/restore power states, PoE HAT fan, the B+'s 1.4 GHz thermal soft limit (the firmware
   handles it).
+
+## To do
+
+- **USB boot on the Pi 3 Model B (parked 2026-12-11).** With the bootcode-only card and the 0.9.0
+  image on a Transcend JetFlash TS2GJFV90 (2 GB), the screen stays blank: the firmware never loads
+  `start.elf` from the stick (no rainbow screen), with or without Ethernet, in other ports too.
+  Network boot with the same card works, and the stick's image is fine (QEMU, `fsck`). Next: another
+  stick (the Pi 3's USB boot is known to reject some), then `bootcode.bin`'s UART log (a copy with
+  `BOOT_UART=1` on the card, a 3.3 V serial adapter on GPIO 14/15).
