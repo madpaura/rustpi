@@ -405,6 +405,12 @@ pub struct VideoPicture {
     /// The memory (kept alive while shown).
     pub buffer: Arc<crate::drivers::vcsm::VcBuffer>,
     pub bt709: bool,
+    /// One premultiplied ARGB plane (`offsets[0]`, `pitches[0]`), else I420.
+    pub argb: bool,
+    /// Over the framebuffer (an animating window), else under it.
+    pub above: bool,
+    /// The plane's own opacity, multiplied with its per-pixel alpha (255: as drawn).
+    pub alpha: u8,
     /// Picture size; Y, U, V byte offsets in the buffer and their pitches.
     pub width: u32,
     pub height: u32,

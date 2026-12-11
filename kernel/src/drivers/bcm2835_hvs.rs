@@ -68,10 +68,11 @@ const fn dispctrl(chan: usize) -> usize {
 }
 const DISPCTRL_ENABLE: u32 = 1 << 31;
 
-/// Our three lists: word offsets in list memory, room for two planes and the end word each.
-const SLOT_BASE: u32 = 0xe00;
-/// Room for a scaled video plane (up to 32 words), the screen, the cursor and the end.
-const SLOT_WORDS: u32 = (vibe_abi::display::VIDEO_PLANES_MAX as u32) * 32 + 16;
+/// Our three lists: word offsets in list memory (well above the firmware's, near 0x664), and
+/// their size: the screen, the cursor and the end (15 words) and about 400 words of planes (a
+/// scaled video takes up to 32, an animating window's strip about 10).
+const SLOT_BASE: u32 = 0xb00;
+const SLOT_WORDS: u32 = 420;
 const SLOTS: usize = 3;
 
 /// Plane control word 0 and position word 2 fields.
@@ -146,6 +147,8 @@ struct State {
     cursor: Cursor,
     /// The firmware's list pointer was found replaced (logged once).
     lost: bool,
+    /// Planes were left out of a full display list (logged once).
+    overflow_logged: bool,
     /// The firmware's own list is on the channel (start-up, a mode switch): the next list we
     /// write replaces it, which is no surprise.
     adopting: bool,
@@ -371,6 +374,7 @@ impl Hvs {
                     img: 0,
                 },
                 lost: false,
+                overflow_logged: false,
                 adopting: true,
                 video: Vec::new(),
                 video_prev: Vec::new(),
@@ -446,13 +450,24 @@ impl Hvs {
             n += 1;
         };
         let p = st.plane;
-        // Video planes bottom to top, each with its line memory.
-        let video = !st.video.is_empty();
-        for (pic, lbm) in &st.video {
-            for v in video::plane(pic, FILTER_AT, *lbm).iter() {
+        // Planes under the screen bottom to top, each with its line memory (the list keeps
+        // room for the screen, the cursor and the end: planes that would not fit are left out).
+        let room = SLOT_WORDS as usize - 2 * PLANE_WORDS - 1;
+        let video = st.video.iter().any(|(p, _)| !p.above);
+        let mut used = 0;
+        let mut dropped = 0;
+        for (pic, lbm) in st.video.iter().filter(|(p, _)| !p.above) {
+            let words = video::plane(pic, FILTER_AT, *lbm);
+            if used + words.len() > room {
+                dropped += 1;
+                continue;
+            }
+            used += words.len();
+            for v in words.iter() {
                 push(*v);
             }
         }
+        // Planes over it (windows animating) are pushed after the screen.
         push(p[0]);
         push(p[1]);
         // Over video planes the screen blends with its own (premultiplied) alpha.
@@ -465,6 +480,21 @@ impl Hvs {
         push(st.bus[buf]);
         push(CONTEXT);
         push(p[6]);
+        for (pic, lbm) in st.video.iter().filter(|(p, _)| p.above) {
+            let words = video::plane(pic, FILTER_AT, *lbm);
+            if used + words.len() > room {
+                dropped += 1;
+                continue;
+            }
+            used += words.len();
+            for v in words.iter() {
+                push(*v);
+            }
+        }
+        if dropped > 0 && !st.overflow_logged {
+            st.overflow_logged = true;
+            warn!("hvs: {} planes left out: the display list is full", dropped);
+        }
         if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height) {
             push(p[0]);
             push((0xff << 24) | (c.y << 12) | c.x);
@@ -652,7 +682,7 @@ impl Hvs {
 /// The HVS's video plane: a scaled 3-plane YUV 4:2:0 picture (the layout Linux's vc4 driver
 /// uses on this HVS generation).
 mod video {
-    use super::{CONTEXT, CTL0_SIZE_SHIFT, CTL0_UNITY, CTL0_VALID};
+    use super::{CONTEXT, CTL0_ORDER_RGBA, CTL0_SIZE_SHIFT, CTL0_UNITY, CTL0_VALID, FORMAT_RGBA8888, POS2_ALPHA_PREMULT};
     use crate::drivers::display::VideoPicture;
 
     const FORMAT_YUV420_3PLANE: u32 = 8;
@@ -727,6 +757,90 @@ mod video {
         [luma, chroma]
     }
 
+    /// An ARGB plane's one channel.
+    fn argb_channel(p: &VideoPicture) -> Channel {
+        let (sw, sh) = (p.src.w << 16, p.src.h << 16);
+        Channel {
+            src_w: sw,
+            src_h: sh,
+            x: scaling(sw, p.dst.w),
+            y: scaling(sh, p.dst.h),
+        }
+    }
+
+    /// An ARGB plane's line memory (0: no vertical scaling): a line of what the horizontal
+    /// scaler reads, 8 words a pixel with trapezoidal vertical scaling, else 16 (Linux).
+    fn argb_lbm(p: &VideoPicture, c: &Channel) -> u32 {
+        if c.y == Scaling::None {
+            return 0;
+        }
+        let per_line = if c.x == Scaling::Tpz { p.dst.w } else { p.src.w };
+        let mult = if c.y == Scaling::Tpz { 8 } else { 16 };
+        ((per_line * mult).div_ceil(64) * 64 / 2).div_ceil(32) * 32
+    }
+
+    /// Mixes the plane's own alpha with the pixels' (`POS2`).
+    const POS2_ALPHA_MIX: u32 = 1 << 28;
+
+    /// An ARGB plane's words (premultiplied pixels, per-pixel alpha times `p.alpha`).
+    fn argb_plane(p: &VideoPicture, filter: u32, lbm: u32) -> heapless_words::Words {
+        let c = argb_channel(p);
+        let unity = c.x == Scaling::None && c.y == Scaling::None;
+        let scl = scl_field(c.x, c.y);
+        let mut w = heapless_words::Words::new();
+        w.push(
+            CTL0_VALID
+                | FORMAT_RGBA8888
+                | CTL0_ORDER_RGBA
+                | if unity { CTL0_UNITY } else { 0 }
+                | scl << SCL0_SHIFT
+                | scl << SCL1_SHIFT,
+        );
+        w.push((p.alpha as u32) << 24 | p.dst.y << 12 | p.dst.x);
+        if !unity {
+            w.push(p.dst.h << 16 | p.dst.w);
+        }
+        let mix = if p.alpha < 255 { POS2_ALPHA_MIX } else { 0 };
+        w.push(POS2_ALPHA_PREMULT | mix | p.src.h << 16 | p.src.w);
+        w.push(CONTEXT);
+        w.push(
+            p.buffer
+                .bus
+                .wrapping_add(p.offsets[0] + p.src.y * p.pitches[0] + p.src.x * 4),
+        );
+        w.push(CONTEXT);
+        w.push(p.pitches[0] & 0xffff);
+        if argb_lbm(p, &c) > 0 {
+            w.push(lbm);
+        }
+        if c.x == Scaling::Ppf {
+            w.push(ppf(c.src_w, p.dst.w, false));
+        }
+        if c.y == Scaling::Ppf {
+            w.push(ppf(c.src_h, p.dst.h, false));
+            w.push(CONTEXT);
+        }
+        if c.x == Scaling::Tpz {
+            for v in tpz(c.src_w, p.dst.w) {
+                w.push(v);
+            }
+        }
+        if c.y == Scaling::Tpz {
+            for v in tpz(c.src_h, p.dst.h) {
+                w.push(v);
+            }
+            w.push(CONTEXT);
+        }
+        if c.x == Scaling::Ppf || c.y == Scaling::Ppf {
+            for _ in 0..4 {
+                w.push(filter & 0x3fff);
+            }
+        }
+        let n = w.len() as u32;
+        w.set(0, w.get(0) | n << CTL0_SIZE_SHIFT);
+        w
+    }
+
     /// Line buffer words the plane needs (0: no vertical scaling).
     fn lbm_words(p: &VideoPicture, c: &[Channel; 2]) -> u32 {
         if c[0].y == Scaling::None && c[1].y == Scaling::None {
@@ -759,6 +873,11 @@ mod video {
     /// does 2 pixels a cycle, per plane.
     pub fn load(p: &VideoPicture) -> (u64, u64) {
         let dst_h = p.dst.h.max(1) as u64;
+        if p.argb {
+            // One 4-byte plane, read once per output line it feeds; a pixel a cycle.
+            let (w, h) = (p.src.w as u64, p.src.h as u64);
+            return (w * h * 4 * h.div_ceil(dst_h), p.dst.w as u64 * p.dst.h as u64);
+        }
         let mut bus = 0;
         for (w, h) in [
             (p.src.w, p.src.h),
@@ -774,6 +893,9 @@ mod video {
 
     /// The line memory `p` needs (words).
     pub fn lbm_need(p: &VideoPicture) -> u32 {
+        if p.argb {
+            return argb_lbm(p, &argb_channel(p));
+        }
         lbm_words(p, &channels(p))
     }
 
@@ -802,6 +924,9 @@ mod video {
 
     /// The list words of the plane; `filter` is the kernel's word offset in list memory.
     pub fn plane(p: &VideoPicture, filter: u32, lbm: u32) -> heapless_words::Words {
+        if p.argb {
+            return argb_plane(p, filter, lbm);
+        }
         let c = channels(p);
         let unity = c[0].x == Scaling::None && c[0].y == Scaling::None;
         let mut w = heapless_words::Words::new();
@@ -1206,10 +1331,13 @@ impl DisplayDevice for Hvs {
         true
     }
 
-    fn set_video(&self, pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
+    fn set_video(&self, mut pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
         if pics.len() > vibe_abi::display::VIDEO_PLANES_MAX {
             return Err(DisplayError::InvalidArgument);
         }
+        // Under the screen, then over it (each group in the caller's order): the top of the
+        // list (over the screen) gets line memory first.
+        pics.sort_by_key(|p| p.above);
         // From the top down, each plane takes line memory and a share of what the HVS and the
         // memory bus can do per second; a plane that does not fit is left out (over budget,
         // the HVS cannot fetch the screen in time and the picture drops out altogether).

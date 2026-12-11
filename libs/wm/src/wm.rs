@@ -350,6 +350,17 @@ impl Engine {
             w.anim = None;
             return;
         }
+        // On the display's planes the motion is macOS's: a slower genie into the dock, a zoom.
+        let dur = if self.anim_planes {
+            match kind {
+                AnimKind::Open => 240,
+                AnimKind::Close => 200,
+                AnimKind::Minimize | AnimKind::Unminimize => 480,
+            }
+        } else {
+            dur
+        };
+        let w = &mut self.wins[i];
         w.anim = Some(Anim { kind, start: now, dur, target });
         w.snap_dirty = true;
         w.anim_rect = w.visual_bounds();
@@ -577,7 +588,10 @@ impl Engine {
             if let Some(a) = self.wins[i].anim {
                 let old = self.wins[i].anim_rect;
                 self.damage.add(old);
-                if let Some((r, _)) = Engine::anim_geom(&self.wins[i], now) {
+                if self.anim_planes {
+                    // The window left the framebuffer once (above); the display moves it.
+                    self.wins[i].anim_rect = Rect::EMPTY;
+                } else if let Some((r, _)) = Engine::anim_geom(&self.wins[i], now) {
                     let vis = r.outset(self.look.reach);
                     self.damage.add(vis);
                     self.wins[i].anim_rect = vis;

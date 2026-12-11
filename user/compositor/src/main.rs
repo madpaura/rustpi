@@ -29,6 +29,7 @@
 
 extern crate alloc;
 
+mod animplanes;
 mod clients;
 mod input;
 mod options;
@@ -196,6 +197,9 @@ struct Compositor {
     /// What the display's video planes show (as last set), and how many fit.
     video: Vec<vibe_wm::VideoOut>,
     video_shown: usize,
+    /// Windows animating on the display (`gpuanim`), and what the display was last given.
+    anim: Option<animplanes::AnimPlanes>,
+    anim_last: Vec<vibe_wm::AnimPlane>,
     /// Last logged window list and launcher / switcher state (`wmlog`).
     wm_seen: (Vec<vibe_wm::WindowInfo>, bool, bool),
     /// Debug builds with `--screencast`: the capture server ([`screencast`]).
@@ -406,6 +410,8 @@ fn main() -> i32 {
         resyncs: 0,
         video: Vec::new(),
         video_shown: 0,
+        anim: None,
+        anim_last: Vec::new(),
         start_ns,
         wm_seen: (Vec::new(), false, false),
         #[cfg(feature = "screencast")]
@@ -421,6 +427,17 @@ fn main() -> i32 {
     c.wall.media = c.root.as_ref().and_then(|r| {
         r.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok()
     });
+    // Window animations on the display's planes: its memory comes through `MEDIA` too.
+    if info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE != 0
+        && !c.opts.no_gpu_anim
+        && let Some(m) = c.root.as_ref().and_then(|r| {
+            r.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok()
+        })
+    {
+        c.anim = Some(animplanes::AnimPlanes::new(m));
+        c.eng.set_anim_planes(true);
+        println!("compositor: window animations on the display's planes (gpuanim=off: CPU)");
+    }
     c.net_changed();
     c.setup_cursor();
     c.run()
@@ -719,7 +736,8 @@ impl Compositor {
     /// Puts what the engine wants on the display's video planes, when that changed.
     fn sync_video(&mut self) {
         let want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
-        if want == self.video {
+        let anim = if self.anim.is_some() { self.eng.anim_planes() } else { Vec::new() };
+        if want == self.video && anim == self.anim_last {
             return;
         }
         let r =
@@ -752,6 +770,12 @@ impl Compositor {
                 })
             })
             .collect();
+        let mut planes = planes;
+        if let Some(a) = &mut self.anim {
+            let room = vibe_rt::abi::display::VIDEO_PLANES_MAX - planes.len().min(vibe_rt::abi::display::VIDEO_PLANES_MAX);
+            a.planes(&self.eng, &anim[..anim.len().min(room)], &mut planes);
+        }
+        self.anim_last = anim;
         match self.display.set_video(&planes) {
             Ok(n) => {
                 if n < planes.len() && n != self.video_shown {
