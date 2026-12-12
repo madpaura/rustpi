@@ -111,6 +111,20 @@ Pi 3's); 4 GB boards first.
 - On the bench board: patched to Bluetooth 5.0 at 921600 baud, ready in 1.4 s; pairing a
   device not yet checked.
 
+## VCHIQ and the VideoCore's codecs
+
+- `brcm,bcm2711-vchiq`: the same doorbells and slot protocol (version 8); slots and fragments
+  stay below the 1 GiB the VideoCore's 32-bit view reaches (`mm::dma`).
+- **Bulk pagelists are 36-bit on the BCM2711** (Linux's `use_36bit_addrs`): each run is
+  (physical address >> 4) | (pages - 1), at most 256 pages, with plain physical addresses, so
+  user buffers anywhere in RAM work. With the Pi 3's 32-bit form the firmware read and wrote
+  the wrong memory: the encoders made valid-looking streams from garbage, the JPEG started
+  with zeros. The pagelist's own address in the bulk message stays a 32-bit bus address.
+- On the bench board, `vcenc test`: H.264 60 frames of 640x360 in 0.8 s, JPEG 1280x720 encoded
+  in 33 ms and decoded in 42 ms with a mean luma difference of 0. Sound (the `AUDS` service)
+  and the Video app are not yet checked; the HVS5 (video planes) is not driven: the Video app
+  falls back to converting pictures itself.
+
 ## Card image
 
 `cargo xtask rpi4-image` writes `target/vibeos/<profile>/rustpi-rpi4b.img` and `.img.gz`: the
