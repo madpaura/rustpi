@@ -40,10 +40,7 @@ static UART: Once<Uart> = Once::new();
 /// then does not use it.
 pub fn takes_uart() -> bool {
     bootargs::value("bt").is_some_and(|v| v == "on")
-        && dtb::get()
-            .find_available("brcm,bcm2835-gpio")
-            .next()
-            .is_some()
+        && bcm2835_gpio::node(dtb::get()).is_some()
 }
 
 /// Late-init stage `bluetooth`: starts the thread.
@@ -83,8 +80,11 @@ fn thread() {
     };
     // The console's pins let go; TXD0/RXD0 to the chip on GPIO 32/33 (ALT3, pull-up on RXD), as
     // Linux's uart0_gpio32, and its 32 kHz sleep clock GPCLK2 on GPIO 43 (ALT0, gpclk2_gpio43:
-    // the chip does not run without it). Only the 3B+ also wires CTS0/RTS0 (GPIO 30/31).
-    let flow_control = is_b_plus();
+    // the chip does not run without it). Only the 3B+ and the Pi 4 also wire CTS0/RTS0 (GPIO
+    // 30/31). On the Pi 4 GPIO 43 is the boot EEPROM's SPI chip select (`SPIFLASH_CE_N`): left
+    // alone (its chip has the clock it needs).
+    let flow_control = is_cyw43455();
+    let pi4 = is_pi4();
     // Inputs, not reserved: with the PL011 on the chip, GPIO 14/15 are free (the mini UART for
     // programs, `UART_OPEN`, or plain GPIO).
     bcm2835_gpio::set_output(14, false);
@@ -92,8 +92,10 @@ fn thread() {
     bcm2835_gpio::set_function(32..=33, Function::Alt3);
     bcm2835_gpio::set_pull(32..=32, Pull::None);
     bcm2835_gpio::set_pull(33..=33, Pull::Up);
-    bcm2835_gpio::set_function(43..=43, Function::Alt0);
-    bcm2835_gpio::set_pull(43..=43, Pull::None);
+    if !pi4 {
+        bcm2835_gpio::set_function(43..=43, Function::Alt0);
+        bcm2835_gpio::set_pull(43..=43, Pull::None);
+    }
     if flow_control {
         bcm2835_gpio::set_function(30..=31, Function::Alt3);
         bcm2835_gpio::set_pull(30..=30, Pull::Up);
@@ -228,4 +230,16 @@ pub(super) fn is_b_plus() -> bool {
     crate::dtb::get()
         .root()
         .is_some_and(|r| r.is_compatible("raspberrypi,3-model-b-plus"))
+}
+
+/// The Raspberry Pi 4 Model B (the same CYW43455 as the B+, flow control wired): experimental.
+pub(super) fn is_pi4() -> bool {
+    crate::dtb::get()
+        .root()
+        .is_some_and(|r| r.is_compatible("raspberrypi,4-model-b"))
+}
+
+/// A board whose Bluetooth is the CYW43455 (BCM4345C0 patch, CTS/RTS wired).
+pub(super) fn is_cyw43455() -> bool {
+    is_b_plus() || is_pi4()
 }
