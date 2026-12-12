@@ -144,9 +144,9 @@ dtoverlay=disable-bt
 gpu_mem=128
 ";
 
-/// The Pi 4 card's command line: the Pi 3's without Bluetooth (not brought up on the Pi 4 yet).
+/// The Pi 4 card's command line: the Pi 3's (`/data` on the card or a stick, Bluetooth on).
 pub fn card_cmdline() -> String {
-    crate::rpi3card::CMDLINE.replace(" bt=on", "")
+    crate::rpi3card::CMDLINE.to_string()
 }
 
 const CARD_README: &str = "\
@@ -156,6 +156,8 @@ Model B (experimental: docs/rpi4-port.md). https://github.com/madpaura/rustpi
 This is the card's boot partition. cmdline.txt holds the kernel's options:
   data=mmc0p2,sda2  /data on this card's second partition, or a USB stick's when the board
                 booted from the stick
+  bt=on         Bluetooth keyboards and mice (bt=off to leave it off and keep the PL011 as
+                the serial console on GPIO 14/15)
 The firmware files (start4.elf, fixup4.dat, *.dtb, overlays/) are Raspberry Pi's, under
 LICENCE.broadcom. The Pi 4's bootloader lives in the board's EEPROM.
 ";

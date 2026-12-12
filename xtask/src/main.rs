@@ -977,7 +977,8 @@ fn netboot_cmd(args: &[String], board: Board) -> Result<ExitCode, String> {
     // card image on a stick), else a whole stick formatted as vibe-fs.
     let mut base = rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda");
     if board == Board::Rpi4 {
-        // The Pi 4's Bluetooth is not brought up yet: the PL011 stays the console.
+        // Development boots keep the PL011 as the console (`--append bt=on` gives it to
+        // Bluetooth).
         base = base.replace(" bt=on", "");
     }
     let cmd = cmdline(&o, &base);

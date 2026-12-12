@@ -117,7 +117,7 @@ Pi 3's); 4 GB boards first.
 Pi 3 card's layout (`rpi3card::card`: FAT32 boot partition at 4 MiB, a blank 0xDA data
 partition behind it, grown to the card's end at first boot) with the Pi 4's firmware
 (`start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`, `overlays/disable-bt.dtbo`), its own
-`config.txt` and `data=mmc0p2,sda2` without `bt=on`. Write it with
+`config.txt` and the Pi 3's command line (`data=mmc0p2,sda2 bt=on`). Write it with
 `cargo xtask rpi3-flash /dev/sdX --image target/vibeos/release/rustpi-rpi4b.img`. Checked in
 QEMU `raspi4b` (the image enlarged to 512 MiB on EMMC2: partition grown, `/data` formatted and
 mounted); not yet booted on the board from a card.
