@@ -220,6 +220,11 @@ fn test(io: &mut Io, res: &Handle) -> i32 {
             let ok = d.starts_with(&[0xff, 0xd8]) && d.ends_with(&[0xff, 0xd9]);
             failed |= !ok;
             say!(io, "{} JPEG: 1280x720 in {} ms, {} bytes", if ok { "ok  " } else { "FAIL" }, ms, d.len());
+            if !ok {
+                let head = &d[..d.len().min(16)];
+                let tail = &d[d.len().saturating_sub(8)..];
+                say!(io, "     first bytes {:02x?}, last {:02x?}", head, tail);
+            }
             save(io, "/data/vcenc-test.jpg", &d);
             // Back through the decoder: the size, and the brightness close to the pattern's
             // (JPEG is lossy: the mean difference stays small).
