@@ -97,7 +97,8 @@ impl BrcmCfg {
 
 impl ConfigAccess for BrcmCfg {
     fn read32(&self, a: Address, off: u16) -> u32 {
-        self.with(a, off & !3, |r, o| r.read32(o)).unwrap_or(u32::MAX)
+        self.with(a, off & !3, |r, o| r.read32(o))
+            .unwrap_or(u32::MAX)
     }
 
     fn write32(&self, a: Address, off: u16, v: u32) {
@@ -125,7 +126,10 @@ pub fn bring_up(fdt: &Fdt, node: &Node) -> Option<BrcmCfg> {
     let (in_pci, in_size) = inbound(node).unwrap_or((0, 0xc000_0000));
     let in_size = in_size.next_power_of_two();
     let Some(size_code) = encode_bar_size(in_size) else {
-        warn!("pcie: {}: inbound window of {in_size:#x} not encodable", node.name());
+        warn!(
+            "pcie: {}: inbound window of {in_size:#x} not encodable",
+            node.name()
+        );
         return None;
     };
     let windows = super::host::parse_ranges(
@@ -200,11 +204,17 @@ pub fn bring_up(fdt: &Fdt, node: &Node) -> Option<BrcmCfg> {
         status = regs.read32(PCIE_STATUS);
     }
     if !up(status) {
-        warn!("pcie: {}: link down (status {status:#x}, revision {rev:#x})", node.name());
+        warn!(
+            "pcie: {}: link down (status {status:#x}, revision {rev:#x})",
+            node.name()
+        );
         return None;
     }
     if status & STATUS_PORT_RC == 0 {
-        warn!("pcie: {}: controller is not in root complex mode", node.name());
+        warn!(
+            "pcie: {}: controller is not in root complex mode",
+            node.name()
+        );
         return None;
     }
     let lnksta = regs.read32(0xbc) >> 16; // root port: PCIe capability's Link Status

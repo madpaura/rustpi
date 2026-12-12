@@ -166,7 +166,7 @@ pub struct QemuConfig {
     pub board: Board,
     /// `raspi3b`: the device tree handed to `-dtb`.
     pub dtb: Option<PathBuf>,
-    /// `raspi3b`: the SD card image (`-drive if=sd`).
+    /// `raspi3b`, `raspi4b`: the SD card image (`-drive if=sd`).
     pub sd_card: Option<PathBuf>,
     /// `virt`: input over USB instead of virtio (`--usb`): a `qemu-xhci` controller, a hub on
     /// its root port 1 with the keyboard (1.1), the tablet (1.2) and the mouse (1.3) behind it.
@@ -359,6 +359,14 @@ impl QemuConfig {
         c.arg("-kernel").arg(&self.kernel);
         if let Some(initrd) = &self.initrd {
             c.arg("-initrd").arg(initrd);
+        }
+        // The card goes to the EMMC2 controller (the Pi 4's slot). QEMU's `if=sd` would put it
+        // behind the GPIO-routed SDHOST/Arasan pair instead; EMMC2 is the first `generic-sdhci`
+        // on the system bus (the Arasan one comes after SDHOST).
+        if let Some(card) = &self.sd_card {
+            c.arg("-drive")
+                .arg(format!("if=none,id=card,format=raw,file={}", card.display()));
+            c.args(["-device", "sd-card,drive=card,bus=/generic-sdhci/sd-bus"]);
         }
         if let Some(dtb) = &self.dtb {
             c.arg("-dtb").arg(dtb);

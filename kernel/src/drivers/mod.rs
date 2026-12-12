@@ -42,6 +42,7 @@ pub mod bcm2835_uart1;
 pub mod bcm2835_hvs;
 pub mod bcm2835_mbox;
 pub mod bcm2835_rng;
+pub mod bcm2711_emmc2;
 pub mod bcm2711_rng200;
 pub mod bcm2835_wdt;
 pub mod block;
