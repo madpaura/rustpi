@@ -165,10 +165,14 @@ impl Wlan {
 
     /// The SDIO controller's interrupt (IRQ context): the card has something for us.
     pub fn on_irq(&self) {
-        self.irqs.fetch_add(1, Ordering::Relaxed);
         if let Some(r) = &self.irq_regs {
+            // The line may be shared (the Pi 4): nothing to do unless the card raised it.
+            if !super::super::sdhci::card_irq_pending(r) {
+                return;
+            }
             super::super::sdhci::mask_card_irq(r);
         }
+        self.irqs.fetch_add(1, Ordering::Relaxed);
         self.wake.set();
     }
 

@@ -76,6 +76,31 @@ Pi 3's); 4 GB boards first.
   plugs the card elsewhere, so xtask attaches it with
   `-device sd-card,bus=/generic-sdhci/sd-bus` (EMMC2 is the first generic SDHCI).
 
+## Ethernet (GENET v5)
+
+- `drivers/genet.rs`: `brcm,bcm2711-genet-v5` at 0xfd580000 with a BCM54213PE PHY at MDIO
+  address 1, `rgmii-rxid`. Register model of Linux's and U-Boot's `bcmgenet`. The descriptors
+  live on the chip (three words each, 256 per direction), so only the frame buffers are in RAM.
+  Ring 16 is the default ring. The hardware's producer/consumer indices cannot be reset to 0:
+  the driver starts from where it finds them and tracks the descriptor position on its own.
+- The PHY's interrupt is not wired: the link is read once a second (as Linux does on the Pi 4,
+  and as `dwmac`). For `rgmii-rxid` the PHY skews RXC (AUXCTL misc shadow) and does not delay
+  GTXCLK (shadow 0x03); the MAC's own transmit delay stays on (`ID_MODE_DIS` clear).
+- On the bench board: gigabit link, DHCP, a 1920x1080 `capture` in 0.6 s, `bench net` 147 Mbit/s
+  down / 185 up with the PC on WiFi (the PC's link is the limit there).
+
+## WiFi (CYW43455)
+
+- The same chip as the 3 B+ on the same Arasan SDIO controller (GPIO 34-39). Two bugs the B+
+  had too, found here: the CR4 bank-info register is at 0x44, not 0x48 (the RAM came out as
+  64 KiB instead of 800), and the core is now halted before it is sized, as Linux does.
+- The Pi 4 needs its own calibration file (`brcmfmac43455-sdio.raspberrypi,4-model-b.txt`): with
+  the B+'s `boardflags3` the firmware runs but the chip's HT clock never comes up.
+- The SDIO controller shares its interrupt (GIC SPI 126) with EMMC2: `irq::register_shared`,
+  and each handler checks its own controller's status first.
+- On the bench board: firmware 7.45.286 running, interrupt driven, the boot scan (`wifiscan`)
+  found 8 networks. Joining one is not yet checked.
+
 ## Network boot (the development loop)
 
 `cargo xtask rpi4-netboot --serial a9345682` builds the kernel and system image into
@@ -184,7 +209,7 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
 | | Goal | Contents |
 |---|---|---|
 | M0 (done) | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
-| M1 (input, entropy: done) | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
-| M2 | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
+| M1 (done) | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
+| M2 (Ethernet, WiFi: done) | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
 | M3 | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
 | M4 | Beyond | 8 GB, USB 3, dual HDMI, extra buses |

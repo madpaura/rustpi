@@ -637,7 +637,8 @@ pub fn init() {
     };
     // Interrupts stay off at the controller until `start` enables them.
     regs.write32(IRPT_EN, 0);
-    if let Err(e) = crate::irq::register_spec(spec, on_irq, s as *const IrqState as usize) {
+    // Shared with the WiFi's SDIO controller on the Pi 4 (both are GIC SPI 126).
+    if let Err(e) = crate::irq::register_shared(spec, on_irq, s as *const IrqState as usize) {
         warn!("emmc2: interrupt {}: {:?}", spec.intid, e);
         return;
     }

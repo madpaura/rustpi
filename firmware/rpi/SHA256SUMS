@@ -17,3 +17,4 @@ ae0db6cc4db33941148df0f67de53e76a77b1b5a46b3165edb7040aa2750015f  brcm/LICENCE.c
 eaff8d2b6d2501bb5c477ba343900c7487af915898eac13bc91b33b1285dadce  brcm/brcmfmac43455-sdio.bin
 8fbe9fc2952e2fbab062a142c1ea3e261cd74604761e12f304781b911df4a328  brcm/brcmfmac43455-sdio.clm_blob
 ae2f9e43c609766036cd7d82d709e62135fc266cbe8f40fb10f782114d585658  brcm/brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt
+edb6f4e4fb19e18940004124feb4ffe160d72fc607243a07a4480338a28b2748  brcm/brcmfmac43455-sdio.raspberrypi,4-model-b.txt

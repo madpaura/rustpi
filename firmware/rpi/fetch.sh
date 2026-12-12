@@ -64,6 +64,10 @@ get "$lfw/cypress/cyfmac43455-sdio.bin?h=$LINUX_FIRMWARE" brcm/brcmfmac43455-sdi
 get "$lfw/cypress/cyfmac43455-sdio.clm_blob?h=$LINUX_FIRMWARE" brcm/brcmfmac43455-sdio.clm_blob
 get "$lfw/brcm/brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt?h=$LINUX_FIRMWARE" \
     brcm/brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt
+# The Pi 4's calibration for the same chip (its boardflags3 differ: with the B+'s, the chip's
+# HT clock never comes up on a Pi 4).
+get "$lfw/brcm/brcmfmac43455-sdio.raspberrypi,4-model-b.txt?h=$LINUX_FIRMWARE" \
+    brcm/brcmfmac43455-sdio.raspberrypi,4-model-b.txt
 get_licence brcm/LICENCE.cypress \
     "$lfw/LICENCE.cypress?h=$LINUX_FIRMWARE" \
     "$lfw/LICENSES/LICENCE.cypress?h=$LINUX_FIRMWARE" \

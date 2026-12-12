@@ -7,7 +7,7 @@
 //! Handlers run in IRQ context with IRQs masked on this CPU: no blocking, keep them short
 //! (wake a thread / signal an `Event` for the heavy lifting). Acknowledge/EOI is done by the core.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::arch::irqchip;
 use crate::dtb::{Fdt, IrqSpec, Trigger};
@@ -35,14 +35,37 @@ pub enum IrqError {
 struct Slot {
     handler: AtomicUsize,
     ctx: AtomicUsize,
+    /// Registered with [`register_shared`]: more handlers may join in [`SHARED`].
+    shared: AtomicBool,
 }
 
 static HANDLERS: [Slot; MAX_IRQS] = [const {
     Slot {
         handler: AtomicUsize::new(0),
         ctx: AtomicUsize::new(0),
+        shared: AtomicBool::new(false),
     }
 }; MAX_IRQS];
+
+/// The second and later handlers of shared lines (the Raspberry Pi 4 wires its EMMC2 and the
+/// WiFi's SDIO controller to one interrupt). A handful at most: a fixed table, read without a
+/// lock in the dispatch.
+const MAX_SHARED: usize = 8;
+
+struct SharedSlot {
+    /// The interrupt plus one (0: free).
+    intid: AtomicUsize,
+    handler: AtomicUsize,
+    ctx: AtomicUsize,
+}
+
+static SHARED: [SharedSlot; MAX_SHARED] = [const {
+    SharedSlot {
+        intid: AtomicUsize::new(0),
+        handler: AtomicUsize::new(0),
+        ctx: AtomicUsize::new(0),
+    }
+}; MAX_SHARED];
 
 /// Brings up the interrupt controller from the device tree and installs the IPI handlers.
 pub fn init(fdt: &Fdt) {
@@ -89,6 +112,37 @@ pub fn register_spec(spec: IrqSpec, handler: Handler, ctx: usize) -> Result<(), 
     set_trigger(spec.intid, spec.trigger);
     enable(spec.intid);
     Ok(())
+}
+
+/// [`register_spec`] for a line other devices may share: every handler runs on each interrupt
+/// and must look at its own device's status first (a level line stays asserted while any
+/// device holds it). Refused if the line was registered exclusively.
+pub fn register_shared(spec: IrqSpec, handler: Handler, ctx: usize) -> Result<(), IrqError> {
+    let slot = HANDLERS
+        .get(spec.intid as usize)
+        .ok_or(IrqError::InvalidIrq)?;
+    if slot.handler.load(Ordering::Acquire) == 0 {
+        slot.shared.store(true, Ordering::Release);
+        if register_spec(spec, handler, ctx).is_ok() {
+            return Ok(());
+        }
+    }
+    if !slot.shared.load(Ordering::Acquire) {
+        return Err(IrqError::AlreadyRegistered);
+    }
+    for s in &SHARED {
+        // The handler and context are stored before the interrupt number publishes the entry.
+        if s.intid.load(Ordering::Acquire) == 0
+            && s.handler
+                .compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            s.ctx.store(ctx, Ordering::Relaxed);
+            s.intid.store(spec.intid as usize + 1, Ordering::Release);
+            return Ok(());
+        }
+    }
+    Err(IrqError::AlreadyRegistered)
 }
 
 /// Disables `intid` and removes its handler.
@@ -144,6 +198,17 @@ pub fn dispatch() {
             // SAFETY: non-zero slots only ever hold a `Handler` stored by `register`.
             let f: Handler = unsafe { core::mem::transmute::<usize, Handler>(h) };
             f(ack.intid, slot.ctx.load(Ordering::Relaxed));
+            if slot.shared.load(Ordering::Relaxed) {
+                for s in &SHARED {
+                    if s.intid.load(Ordering::Acquire) == ack.intid as usize + 1 {
+                        let h = s.handler.load(Ordering::Relaxed);
+                        // SAFETY: a published entry holds a `Handler` stored by
+                        // `register_shared`.
+                        let f: Handler = unsafe { core::mem::transmute::<usize, Handler>(h) };
+                        f(ack.intid, s.ctx.load(Ordering::Relaxed));
+                    }
+                }
+            }
         } else {
             crate::warn!("irq: unhandled interrupt {}, disabling", ack.intid);
             g.disable(ack.intid);
