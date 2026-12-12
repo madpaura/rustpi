@@ -150,6 +150,8 @@ That keeps them testable on the host with pixel-exact damage harnesses — keep 
 ```
 assets/                      fonts (OFL-licensed) and other data baked into the image (same paths,
                              e.g. assets/etc/apps.conf -> /etc/apps.conf, the launcher's app list;
+                             `/data/etc/autostart` lists launcher commands the compositor starts once
+                             the desktop is on screen, with their entries' grants (others are ignored);
                              its optional 4th field lists flags: `single` (one window at a time:
                              starting it again brings the open one forward; the compositor ties
                              each launched pid to its entry, `Engine::app_launched`/`client_pid`)

@@ -72,6 +72,27 @@ pub fn identity<'a>(args: impl Iterator<Item = &'a str>) -> Option<vibe_brand::I
 
 pub use vibe_wm::apps::{Grant, caps};
 
+/// The commands to start with the desktop: `/data/etc/autostart`, one launcher command per
+/// line (`#` comments). Only commands of `apps` are taken: each starts as the launcher would
+/// start it, with that entry's grants and nothing more.
+pub fn autostart(apps: &[AppEntry]) -> Vec<alloc::string::String> {
+    let Ok(b) = vibe_rt::fs::read("/data/etc/autostart") else {
+        return Vec::new();
+    };
+    let mut out: Vec<alloc::string::String> = Vec::new();
+    for l in core::str::from_utf8(&b).unwrap_or("").lines().map(str::trim) {
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if apps.iter().any(|a| a.command == l) && !out.iter().any(|o| o == l) {
+            out.push(l.into());
+        } else {
+            println!("compositor: /data/etc/autostart: {:?} is not a launcher command: ignored", l);
+        }
+    }
+    out
+}
+
 /// Reads the launcher's app list (empty, with a log line, if the file is missing); problems
 /// are logged one line each.
 pub fn load_apps() -> (Vec<AppEntry>, Vec<Grant>) {
