@@ -96,6 +96,9 @@ commands:
                         `--port N`, `--bind ADDR`)
   rpi3-jtag CMD         a Raspberry Pi 3 over JTAG (FT232H + OpenOCD): probe, reset, boot (load and
                         start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
+  rpi4-image            the Raspberry Pi 4 Model B card image (experimental): rustpi-rpi4b.img(.gz), the
+                        Pi 3's layout with the Pi 4's firmware; `--dev`, `--jtag`, `-o FILE` as
+                        rpi3-image; write it with `rpi3-flash /dev/sdX --image FILE`
   rpi4-jtag CMD         the same for a Raspberry Pi 4 (BCM2711; xtask/jtag/rpi4-ft232h.cfg, 1 MHz), and
                         `rpi4-jtag card BOOTDIR`: the JTAG stub's files onto a Raspberry Pi OS card's
                         boot partition, next to its own (vibeos-card.sh switches between them)
@@ -879,6 +882,64 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
 /// DHCP: the router keeps handing out addresses; dnsmasq only tells the Pi where to boot from).
 fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
     netboot_cmd(args, Board::Rpi3)
+}
+
+/// `cargo xtask rpi4-image [--dev] [--jtag] [-o FILE] [build options]`: the Raspberry Pi 4 card
+/// image (experimental), `target/vibeos/<profile>/rustpi-rpi4b.img` and `.img.gz`; written to a
+/// card with `rpi3-flash DEVICE --image FILE` or an imager.
+fn rpi4_image_cmd(args: &[String]) -> Result<PathBuf, String> {
+    let mut dev = false;
+    let mut jtag = false;
+    let mut out = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dev" => dev = true,
+            "--jtag" => jtag = true,
+            "-o" | "--output" => {
+                out = Some(PathBuf::from(it.next().ok_or("-o needs a file name")?));
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let mut o = parse(&rest)?;
+    o.board = Board::Rpi4;
+    o.release = !dev;
+    let kernel = build(&o)?;
+    let system = userland::image_path(&root(), o.release);
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let cmd = cmdline(&o, &rpi4::card_cmdline());
+    let boot_fw = o
+        .firmware
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+    let img = rpi4::card_image(&read(&kernel)?, &read(&system)?, &cmd, &boot_fw, jtag)?;
+    let out = out.unwrap_or_else(|| {
+        root()
+            .join("target")
+            .join("vibeos")
+            .join(if o.release { "release" } else { "debug" })
+            .join("rustpi-rpi4b.img")
+    });
+    let gz = rpi3card::write(&out, &img)?;
+    match rpi3card::host_check(&out, &img)? {
+        Some(note) => eprintln!("xtask: boot partition checked: {note}"),
+        None => eprintln!("xtask: no fsck.fat on this host: boot partition not checked"),
+    }
+    eprintln!(
+        "xtask: Raspberry Pi 4 SD card image {} ({} MiB), compressed {}",
+        out.display(),
+        img.len() >> 20,
+        gz.display()
+    );
+    eprintln!("xtask: command line \"{cmd}\"{}", if jtag { ", JTAG pins on" } else { "" });
+    eprintln!(
+        "xtask: next: `cargo xtask rpi3-flash /dev/sdX --image {}` (Linux), or write the .img.gz with Raspberry Pi Imager / balenaEtcher",
+        out.display()
+    );
+    Ok(out)
 }
 
 /// `cargo xtask rpi4-netboot [-d DIR] [--serial HEX8] [--interface IF] [--dev] [build options]`:
@@ -1723,6 +1784,7 @@ fn main() -> ExitCode {
         "rpi3-image" => Some(rpi3_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
         "rpi3-netboot" => Some(rpi3_netboot_cmd(&args[1..])),
         "rpi4-netboot" => Some(rpi4_netboot_cmd(&args[1..])),
+        "rpi4-image" => Some(rpi4_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
         "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
         "rpi4-jtag" => Some(jtag::main_rpi4(&args[1..])),
