@@ -60,6 +60,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cctv"
+version = "0.9.0"
+dependencies = [
+ "vibe-app",
+ "vibe-crypto",
+ "vibe-gfx",
+ "vibe-mmal",
+ "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
 name = "cksum"
 version = "0.9.0"
 dependencies = [

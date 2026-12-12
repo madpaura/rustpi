@@ -133,7 +133,12 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              every crate here is built and installed
                              as /bin/<name> in the system image; `video` plays H.264 MP4 on the Pi's hardware
                              decoder with its AAC sound (or a WAV file), the pictures timed by the sound's clock
-                             (launcher "Video", capability `media`)
+                             (launcher "Video", capability `media`); `cctv` (personal branch `cctv`, not for
+                             upstream) is a camera wall for IP cameras: RTSP/H.264 live view of several cameras
+                             in one window (a video slot each), ONVIF pan/tilt, presets, motion events,
+                             discovery, sound (G.711), snapshots, encrypted backups; its protocol half is a
+                             host-tested library (`cargo test -p cctv`), cameras in /data/etc/cctv.conf, passwords
+                             in the secret store (launcher "CCTV", capabilities `media secrets`)
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input,
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
@@ -163,9 +168,10 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              service-control channel, `vibe_rt::initctl`); `media` opens the VideoCore's media
                              services (hardware video decode, audio, JPEG) — the Video, Hardware encoder and
                              Settings entries (a resource handle with `MEDIA`); `secrets` uses the
-                             protected secret store — the Agent entry only (a separate resource
+                             protected secret store — the Agent entry (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
-                             program it starts, `vibe_rt::secret::take_for_launch`))
+                             program it starts, `vibe_rt::secret::take_for_launch`) and, on the `cctv`
+                             branch, CCTV (camera passwords))
 ```
 
 Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for
