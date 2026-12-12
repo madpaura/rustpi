@@ -19,6 +19,7 @@
 //! Resource policy (firmware assignment kept when complete, else everything assigned here):
 //! see [`scan`]. Interrupt support on QEMU `virt`: see [`irq`].
 
+pub mod brcmstb;
 pub mod config;
 pub mod host;
 pub mod irq;
@@ -125,7 +126,18 @@ pub fn devices() -> &'static [PciDevice] {
 
 impl PciDevice {
     fn cfg(&self) -> &'static dyn ConfigAccess {
-        &PCI.get().expect("pci").hosts[self.host].host.ecam
+        &PCI.get().expect("pci").hosts[self.host].host.cfg
+    }
+
+    /// The device's DMA snoops the CPU caches (QEMU's host bridge); on the Raspberry Pi 4 it
+    /// does not, and the driver must maintain the caches itself.
+    pub fn dma_coherent(&self) -> bool {
+        PCI.get().expect("pci").hosts[self.host].host.coherent
+    }
+
+    /// What to add to a CPU physical address for the device's DMA (bus) address.
+    pub fn dma_offset(&self) -> u64 {
+        PCI.get().expect("pci").hosts[self.host].host.dma_offset
     }
 
     pub fn read8(&self, off: u16) -> u8 {
@@ -315,13 +327,19 @@ pub fn init() {
     let fdt = dtb::get();
     let mut hosts = Vec::new();
     let mut devs: Vec<PciDevice> = Vec::new();
-    for node in fdt.find_available("pci-host-ecam-generic") {
-        let Some(h) = Host::from_node(fdt, &node) else {
-            warn!("pci: {}: unusable host bridge node", node.name());
+    let ecam = fdt
+        .find_available("pci-host-ecam-generic")
+        .map(|n| (n, Host::from_node(fdt, &n)));
+    let brcm = fdt
+        .find_available("brcm,bcm2711-pcie")
+        .map(|n| (n, Host::brcmstb(fdt, &n)));
+    for (node, h) in ecam.chain(brcm) {
+        let Some(h) = h else {
+            warn!("pci: {}: unusable host bridge", node.name());
             continue;
         };
-        let (first, last) = h.ecam.bus_range();
-        let (funcs, firmware) = scan::enumerate(&h.ecam, h.windows, first, last);
+        let (first, last) = h.bus_range;
+        let (funcs, firmware) = scan::enumerate(&h.cfg, h.windows, first, last);
         let base = devs.len();
         let pins: Vec<u8> = funcs.iter().map(|f| f.pin).collect();
         for f in funcs {

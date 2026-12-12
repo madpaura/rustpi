@@ -6,7 +6,40 @@ use alloc::vec::Vec;
 
 use crate::dtb::{Fdt, IrqSpec, Node, Trigger};
 
-use super::config::Ecam;
+use super::Address;
+use super::brcmstb::BrcmCfg;
+use super::config::{ConfigAccess, Ecam};
+
+/// How a bridge reaches configuration space.
+pub enum HostCfg {
+    /// `pci-host-ecam-generic` (QEMU `virt`).
+    Ecam(Ecam),
+    /// The Raspberry Pi 4's root complex (index/data registers).
+    Brcm(BrcmCfg),
+}
+
+impl ConfigAccess for HostCfg {
+    fn read32(&self, a: Address, off: u16) -> u32 {
+        match self {
+            HostCfg::Ecam(c) => c.read32(a, off),
+            HostCfg::Brcm(c) => c.read32(a, off),
+        }
+    }
+
+    fn write32(&self, a: Address, off: u16, v: u32) {
+        match self {
+            HostCfg::Ecam(c) => c.write32(a, off, v),
+            HostCfg::Brcm(c) => c.write32(a, off, v),
+        }
+    }
+
+    fn write16(&self, a: Address, off: u16, v: u16) {
+        match self {
+            HostCfg::Ecam(c) => c.write16(a, off, v),
+            HostCfg::Brcm(c) => c.write16(a, off, v),
+        }
+    }
+}
 
 /// One address window of the bridge: PCI bus addresses `[pci, pci + size)` appear at CPU
 /// physical addresses `[cpu, cpu + size)`.
@@ -81,9 +114,16 @@ pub struct MsiFrame {
     pub count: u32,
 }
 
-/// A `pci-host-ecam-generic` bridge.
+/// A host bridge: an ECAM one, or the Raspberry Pi 4's root complex.
 pub struct Host {
-    pub ecam: Ecam,
+    pub cfg: HostCfg,
+    /// First and last bus number below it.
+    pub bus_range: (u8, u8),
+    /// Device DMA snoops the CPU caches (QEMU); the Raspberry Pi 4's does not.
+    pub coherent: bool,
+    /// Added to a CPU physical address to get the device's DMA address (0 on QEMU; the
+    /// Raspberry Pi 4 sees RAM at PCIe 0x4_0000_0000).
+    pub dma_offset: u64,
     pub windows: Windows,
     pub intx: IntxMap,
     /// The MSI controller, when it is one we can drive (GICv2m).
@@ -199,27 +239,54 @@ impl Host {
         if first > last {
             return None;
         }
-        let ranges: Vec<u32> = cells(node.prop("ranges").unwrap_or(&[])).collect();
-        let windows = parse_ranges(&ranges, node.parent_cells().0, node.child_cells().1);
-        let map: Vec<u32> = cells(node.prop("interrupt-map").unwrap_or(&[])).collect();
-        let mask: Vec<u32> = cells(node.prop("interrupt-map-mask").unwrap_or(&[])).collect();
-        let intx = parse_intx_map(&map, &mask, |ph| {
-            let p = fdt.find_phandle(ph)?;
-            p.prop("interrupt-controller")?;
-            Some((
-                p.prop_u32("#address-cells").unwrap_or(0),
-                p.prop_u32("#interrupt-cells")?,
-            ))
-        });
+        let (windows, intx) = windows_and_intx(fdt, node);
         let (msi, msi_kind) = msi_frame(fdt, node);
+        let ecam = Ecam::new(pa, len, first, last);
         Some(Host {
-            ecam: Ecam::new(pa, len, first, last),
+            bus_range: ecam.bus_range(),
+            cfg: HostCfg::Ecam(ecam),
+            coherent: true,
+            dma_offset: 0,
             windows,
             intx,
             msi,
             msi_kind,
         })
     }
+
+    /// The Raspberry Pi 4's root complex (`brcm,bcm2711-pcie`), brought up here; `None` when
+    /// its link does not come up.
+    pub fn brcmstb(fdt: &Fdt, node: &Node) -> Option<Host> {
+        let cfg = super::brcmstb::bring_up(fdt, node)?;
+        let (windows, intx) = windows_and_intx(fdt, node);
+        Some(Host {
+            cfg: HostCfg::Brcm(cfg),
+            bus_range: (0, 255),
+            coherent: node.prop("dma-coherent").is_some(),
+            dma_offset: super::brcmstb::dma_offset(node),
+            windows,
+            intx,
+            msi: None,
+            msi_kind: "none (INTx)",
+        })
+    }
+}
+
+/// `ranges` and `interrupt-map` of a host bridge node.
+fn windows_and_intx(fdt: &Fdt, node: &Node) -> (Windows, IntxMap) {
+    let ranges: Vec<u32> = cells(node.prop("ranges").unwrap_or(&[])).collect();
+    let windows = parse_ranges(&ranges, node.parent_cells().0, node.child_cells().1);
+    let map: Vec<u32> = cells(node.prop("interrupt-map").unwrap_or(&[])).collect();
+    let mask: Vec<u32> = cells(node.prop("interrupt-map-mask").unwrap_or(&[])).collect();
+    let intx = parse_intx_map(&map, &mask, |ph| {
+        let p = fdt.find_phandle(ph)?;
+        p.prop("interrupt-controller")?;
+        Some((
+            p.prop_u32("#address-cells").unwrap_or(0),
+            p.prop_u32("#interrupt-cells")?,
+        ))
+    });
+    (windows, intx)
 }
 
 /// The MSI controller of the bridge: `msi-map` (`<rid-base phandle msi-base length>`, every

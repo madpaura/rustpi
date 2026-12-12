@@ -76,6 +76,9 @@ pub fn bring_up(f: Found) -> Option<&'static Xhci> {
             if d.claim("xhci").is_err() {
                 return None;
             }
+            if (d.ids.vendor, d.ids.device) == VL805 {
+                vl805_firmware(d);
+            }
             if let Err(e) = d.enable() {
                 warn!("xhci: PCI {}: cannot enable: {:?}", d.address, e);
                 return None;
@@ -93,8 +96,8 @@ pub fn bring_up(f: Found) -> Option<&'static Xhci> {
                     d.address, d.ids.vendor, d.ids.device
                 ),
                 regs,
-                dma_delta: 0,
-                coherent: !forced_noncoherent(),
+                dma_delta: d.dma_offset(),
+                coherent: d.dma_coherent() && !forced_noncoherent(),
                 quirks: Quirks::default(),
             };
             let hc = new(cfg)?;
@@ -123,6 +126,29 @@ pub fn bring_up(f: Found) -> Option<&'static Xhci> {
             start(hc)?;
             Some(hc)
         }
+    }
+}
+
+/// The Raspberry Pi 4's VIA VL805 USB 3 controller.
+const VL805: (u16, u16) = (0x1106, 0x3483);
+/// Firmware property: the VL805 was reset, load its firmware (from the board's EEPROM) again.
+const TAG_NOTIFY_XHCI_RESET: u32 = 0x0003_0058;
+
+/// On boards whose VL805 keeps its firmware in the bootloader's EEPROM (Pi 4 rev 1.4 and later),
+/// a PCIe reset (ours, at bring-up) leaves the chip without it: the VideoCore loads it again when
+/// told which function the chip is. Older boards have the VL805's own EEPROM and ignore this.
+fn vl805_firmware(d: &PciDevice) {
+    use crate::drivers::bcm2835_mbox as mbox;
+    let a = d.address;
+    let dev_addr = (a.bus as u32) << 20 | (a.dev as u32) << 15 | (a.func as u32) << 12;
+    let mut msg = [0u32; 16];
+    let r = mbox::build(&mut msg, &[(TAG_NOTIFY_XHCI_RESET, &[dev_addr])]).and_then(|n| {
+        let msg = &mut msg[..n];
+        mbox::property(msg)
+    });
+    match r {
+        Ok(()) => info!("xhci: VL805 at {}: firmware loaded by the VideoCore", a),
+        Err(e) => warn!("xhci: VL805 at {}: firmware reload request failed: {:?}", a, e),
     }
 }
 
