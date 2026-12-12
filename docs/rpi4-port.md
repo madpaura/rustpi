@@ -101,6 +101,16 @@ Pi 3's); 4 GB boards first.
 - On the bench board: firmware 7.45.286 running, interrupt driven, the boot scan (`wifiscan`)
   found 8 networks. Joining one is not yet checked.
 
+## Bluetooth (CYW43455)
+
+- The B+'s path (BCM4345C0 patch, CTS/RTS on GPIO 30/31, the PL011 on GPIO 32/33), with
+  `bt=on`. Not GPIO 43: on the Pi 4 it is the boot EEPROM's SPI chip select (`SPIFLASH_CE_N`),
+  where the Pi 3 has the chip's 32 kHz clock.
+- The address is the firmware's (`local-bd-address` in the tree's Bluetooth node, which the
+  Pi 4's firmware fills), else the Pi 3's derivation from the serial number.
+- On the bench board: patched to Bluetooth 5.0 at 921600 baud, ready in 1.4 s; pairing a
+  device not yet checked.
+
 ## Card image
 
 `cargo xtask rpi4-image` writes `target/vibeos/<profile>/rustpi-rpi4b.img` and `.img.gz`: the
@@ -222,5 +232,5 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
 | M0 (done) | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
 | M1 (done) | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
 | M2 (Ethernet, WiFi: done) | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
-| M3 | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
+| M3 (WiFi, Bluetooth: up) | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
 | M4 | Beyond | 8 GB, USB 3, dual HDMI, extra buses |
