@@ -40,6 +40,12 @@ const FILES_43455: Files = Files {
     nvram: "/lib/firmware/brcm/brcmfmac43455-sdio.txt",
     clm: "/lib/firmware/brcm/brcmfmac43455-sdio.clm_blob",
 };
+/// The Pi 4's: the same chip and firmware, its own calibration (with the B+'s, the chip's HT
+/// clock never comes up).
+const FILES_43455_PI4: Files = Files {
+    nvram: "/lib/firmware/brcm/brcmfmac43455-sdio.raspberrypi,4-model-b.txt",
+    ..FILES_43455
+};
 
 /// Firmware GPIO expander line of the WiFi chip's power/reset (Pi 3 Model B).
 const EXPANDER_WL_ON: u32 = 1;
@@ -101,7 +107,8 @@ fn thread(pa: usize, irq: Option<dtb::IrqSpec>) {
         return; // only this thread sets it
     };
     let irq_ok = irq.is_some_and(|spec| {
-        crate::irq::register_spec(spec, on_irq, wlan as *const Wlan as usize).is_ok()
+        // Shared on the Pi 4 with the SD card's EMMC2 (one GIC line for both controllers).
+        crate::irq::register_shared(spec, on_irq, wlan as *const Wlan as usize).is_ok()
     });
     if irq_ok {
         wlan.irq_installed();
@@ -206,8 +213,15 @@ fn bring_up(regs: crate::mm::mmio::MmioRegion) -> Result<(sdpcm::Bus, [u8; 6]), 
     let files = match (c.id, c.cpu) {
         (chip::ID_43430, chip::Cpu::Cm3) => &FILES_43430,
         (chip::ID_4345, chip::Cpu::Cr4) => {
-            warn!("wifi: CYW43455 (Raspberry Pi 3 B+): experimental support");
-            &FILES_43455
+            let pi4 = dtb::get()
+                .root()
+                .is_some_and(|r| r.is_compatible("raspberrypi,4-model-b"));
+            if pi4 {
+                &FILES_43455_PI4
+            } else {
+                warn!("wifi: CYW43455 (Raspberry Pi 3 B+): experimental support");
+                &FILES_43455
+            }
         }
         _ => {
             warn!("wifi: BCM{} is not supported (BCM43430, CYW43455)", c.name());

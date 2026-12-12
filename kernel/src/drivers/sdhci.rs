@@ -404,6 +404,12 @@ impl Sdhci {
     }
 }
 
+/// From the interrupt handler: whether the card's interrupt is what raised the line (its status
+/// enabled and set).
+pub fn card_irq_pending(regs: &MmioRegion) -> bool {
+    regs.read32(INTERRUPT) & INT_CARD != 0
+}
+
 /// From the interrupt handler: stops the card's interrupt reaching the line until the driver
 /// has serviced the card and calls [`Sdhci::set_card_irq`] again (the line is level).
 pub fn mask_card_irq(regs: &MmioRegion) {

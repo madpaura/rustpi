@@ -281,6 +281,10 @@ fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
             "brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt",
             "brcmfmac43455-sdio.txt",
         ),
+        (
+            "brcmfmac43455-sdio.raspberrypi,4-model-b.txt",
+            "brcmfmac43455-sdio.raspberrypi,4-model-b.txt",
+        ),
         ("BCM4345C0.hcd", "BCM4345C0.hcd"),
     ];
     let mut got = Vec::new();
