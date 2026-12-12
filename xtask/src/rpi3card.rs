@@ -2,7 +2,7 @@
 //! `rpi3-flash`): one image to write to a whole card, like Raspberry Pi OS's.
 //!
 //! Layout (MBR, 4 MiB aligned):
-//! * partition 1, FAT32 (type 0x0c, [`BOOT_MIB`]): the GPU firmware from `firmware/rpi3/boot`,
+//! * partition 1, FAT32 (type 0x0c, [`BOOT_MIB`]): the GPU firmware from `firmware/rpi/boot`,
 //!   `config.txt`, `cmdline.txt`, `kernel8.img`, `system.img`;
 //! * partition 2, the vibeOS data volume (type 0xda, [`DATA_MIB`] in the image, all zeros). At
 //!   first boot the kernel sees it blank and last, extends it to the end of the card
@@ -28,7 +28,7 @@ pub const DATA_MIB: u32 = 64;
 /// the network) the stick's: the same image boots from an SD card or a USB stick.
 pub const CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=mmc0p2,sda2 bt=on";
 
-/// The boot firmware files, relative to `firmware/rpi3/boot`.
+/// The boot firmware files, relative to `firmware/rpi/boot`.
 pub const BOOT_FILES: [&str; 7] = [
     "bootcode.bin",
     "start.elf",
@@ -55,7 +55,7 @@ under LICENCE.broadcom.
 
 /// The firmware directory in the repository.
 pub fn firmware_dir(root: &Path) -> PathBuf {
-    root.join("firmware").join("rpi3")
+    root.join("firmware").join("rpi")
 }
 
 /// The card image's bytes.
@@ -75,7 +75,7 @@ pub fn image(
         let p = boot_firmware.join(f);
         let d = std::fs::read(&p).map_err(|e| {
             format!(
-                "{}: {e} (the Pi's firmware is committed under firmware/rpi3: see its README.md)",
+                "{}: {e} (the Pi's firmware is committed under firmware/rpi: see its README.md)",
                 p.display()
             )
         })?;

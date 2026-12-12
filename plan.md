@@ -109,7 +109,7 @@ Ethernet during the tests.
 Written without a board, from the chips' Linux drivers; the same card image boots both models.
 
 - Done: the B+'s device tree on the card and its WiFi/Bluetooth firmware in the image (pinned,
-  `firmware/rpi3`); the WiFi driver finds the chip's cores in its enumeration ROM (checked on the
+  `firmware/rpi`); the WiFi driver finds the chip's cores in its enumeration ROM (checked on the
   Model B: same addresses as before, WiFi joins) and boots a Cortex-R4 chip (the 43455) as well
   as the Cortex-M3 one; the Bluetooth patch and flow control by board; a LAN7800 Ethernet driver
   (`kernel/src/drivers/usb/lan78xx.rs`, framing host-tested in `vibe_usb::lan78xx`); `hwinfo`

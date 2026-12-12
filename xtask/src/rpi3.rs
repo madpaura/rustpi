@@ -548,9 +548,9 @@ mod tests {
     #[test]
     fn pi_trees_dma_ranges_and_status() {
         let firmware = std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../firmware/rpi3/boot/bcm2710-rpi-3-b.dtb"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../firmware/rpi/boot/bcm2710-rpi-3-b.dtb"),
         )
-        .expect("firmware/rpi3/boot/bcm2710-rpi-3-b.dtb");
+        .expect("firmware/rpi/boot/bcm2710-rpi-3-b.dtb");
         let generated = tree().to_blob();
         // The callers of dtb::dma_address: mailbox, USB, VCHIQ, HVS.
         let dma = [

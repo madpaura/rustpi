@@ -18,7 +18,7 @@ If you have a B+, a test report helps a lot.
 Everything else (display, video, sound, USB, SD card, GPIO and the buses) is the same hardware
 and the same code.
 
-The firmware files are committed under `firmware/rpi3/` with their licences (see its README).
+The firmware files are committed under `firmware/rpi/` with their licences (see its README).
 One card image boots both boards: `cargo xtask rpi3-image` (or the release download).
 
 ## Testing a B+

@@ -222,7 +222,7 @@ ones on the card's boot partition.
 | Rainbow screen, nothing else | The card's boot partition lacks a file: write the image again. |
 | Black screen, green LED blinking a pattern | The Pi cannot read the card: try another card or reader. |
 | Settings → Storage says "No disk attached" | `cmdline.txt` on the boot partition must say `data=mmc0p2,sda2`. |
-| WiFi lists no networks | The WiFi firmware is missing from the build: see [firmware/rpi3](firmware/rpi3/README.md). |
+| WiFi lists no networks | The WiFi firmware is missing from the build: see [firmware/rpi](firmware/rpi/README.md). |
 | Anything else | Connect a 3.3 V USB-serial adapter to GPIO14/15 and GND (115200 8N1): the kernel log and a shell. |
 
 More: [sharing a card with Raspberry Pi OS, `/data` on a USB stick, the boot options](docs/rpi3-card.md).
@@ -441,5 +441,5 @@ This is a demonstration, not a product.
 
 The code is under the [MIT licence](LICENSE). The fonts baked into the image, Lato and Source
 Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`). The Raspberry Pi 3's
-firmware files in `firmware/rpi3` (boot, WiFi, Bluetooth) are Broadcom's, Cypress's and Raspberry
-Pi's, under their own licences (see [firmware/rpi3/README.md](firmware/rpi3/README.md)).
+firmware files in `firmware/rpi` (boot, WiFi, Bluetooth) are Broadcom's, Cypress's and Raspberry
+Pi's, under their own licences (see [firmware/rpi/README.md](firmware/rpi/README.md)).

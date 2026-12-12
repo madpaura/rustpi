@@ -1,0 +1,114 @@
+# Raspberry Pi 4 port: plan
+
+RustPi on the Raspberry Pi 4 Model B (BCM2711, 4x Cortex-A72). This file is the plan and the
+record of what the board showed; it changes as the port goes.
+
+**Decisions (2026-12-12):** the Pi 4's closed firmware files join the Pi 3's under `firmware/rpi/`
+(hard rule 1 covers both); one card image per model (`rustpi-<version>-rpi4b.img.gz` next to the
+Pi 3's); 4 GB boards first.
+
+## The bench board
+
+- Raspberry Pi 4 Model B Rev 1.5, 4 GB (revision code `c03115`), bootloader EEPROM of
+  2026-11-17, VL805 firmware in the EEPROM.
+- **JTAG works** with the Pi 3's FT232H wiring (same header pins, `enable_jtag_gpio=1`):
+  OpenOCD 0.12 with `xtask/jtag/rpi4-ft232h.cfg` finds the DAP `0x4ba00477` and the four
+  Cortex-A72 cores (6 breakpoints, 4 watchpoints each); halting and resuming a core under Linux
+  works.
+- QEMU 10 has a `raspi4b` machine (revision 1.5): GIC-400, timer, UART, mailbox; useful for the
+  first milestone and for CI.
+
+## Priorities
+
+P0: boots to a kernel log. P1: a usable desktop (storage, USB input, display, Ethernet).
+P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L more.
+"Reuse" means existing code covers most of it.
+
+### 1. Build, boot and tooling
+- **P0 S** Pi 4 firmware: `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb` (no `bootcode.bin`: the
+  EEPROM boots), pinned in `firmware/rpi/fetch.sh` with the Pi 3's.
+- **P0 S** `config.txt` for the Pi 4: 64-bit, kernel address, GIC, UART, initramfs.
+- **P0 M** xtask: the `rpi3-*` commands for the Pi 4 too (`sd`, `jtag` with a Pi 4 stub card,
+  `image`, `flash`).
+- **P0 S** `--board rpi4` on QEMU `raspi4b`.
+
+### 2. Core platform
+- **P0 reuse** GIC-400 (the GICv2 driver), the generic timer (54 MHz), secondary CPUs through the
+  firmware's spin table (as on the Pi 3).
+- **P0 S** Memory: two RAM ranges on 4 GB boards (below and above the 1 GB hole); the firmware's
+  reservations.
+- **P1 M** DMA address limits: some devices reach only the first 1 GB (legacy DMA, VCHIQ, the
+  WiFi SDIO controller), PCIe 3 GB. The frame allocator has no such limits today: an allocation
+  below a limit, or bounce buffers. Cross-cutting.
+- **P1 S** Watchdog, reset and power-off (`brcm,bcm2711-pm`, the Pi 3's block).
+- **P2 S** CPU clock governor and the under-voltage warning (firmware mailbox, as on the Pi 3).
+- **P3 M** 8 GB boards: RAM above 4 GB, 32-bit DMA devices.
+
+### 3. Debugging and testing
+- **P0 done** JTAG (above).
+- **P0 S** `rpi4-jtag boot/log/gdb`.
+- **P0 S** Serial console on the header (pins 8/10/6, a 3.3 V USB-serial adapter); the mini UART's
+  clock is the Pi 4's core clock.
+- **P1 S** Screen capture and remote input for checks on the board.
+
+### 4. Storage
+- **P1 M** SD card: EMMC2 (`brcm,bcm2711-emmc2`), a standard SDHCI on `vibe-mmc`, DMA within its
+  address limit. Early boots load `system.img` through the firmware.
+- **P1 reuse** USB sticks, once USB works.
+- **P2 S** Booting from a USB stick (the EEPROM does it); `/data` on the stick.
+
+### 5. USB and input
+- **P1 L** BCM2711 PCIe root complex (`brcm,bcm2711-pcie`): not ECAM; reset, link, outbound and
+  inbound windows, configuration access through its index registers, interrupts.
+- **P1 S** After a PCIe reset, the firmware call that reloads the VL805's firmware.
+- **P1 M** USB on the VL805's xHCI: the existing xHCI driver (QEMU, Banana Pi), then keyboards,
+  mice, hubs and storage as today.
+- **P3 M** USB 3 SuperSpeed hubs and devices; the USB-C port in host mode.
+
+### 6. Display
+- **P1 S-M** Firmware framebuffer (mailbox) with a software cursor, on HDMI0.
+- **P2 L** HVS5: page flips without tearing, hardware cursor, video planes (the Video app's zero
+  copy).
+- **P2 S** Mode switching and EDID through the firmware.
+- **P3 M** Both HDMI outputs, 4K.
+
+### 7. Networking
+- **P1 M-L** Ethernet: GENET v5 MAC and the BCM54213PE PHY: a pure library plus a kernel driver,
+  like `vibe-gmac`.
+- **P2 S-M** WiFi CYW43455 on the SDIO controller: the B+ code path (never run on a board) and the
+  Pi 4's NVRAM file.
+- **P2 S** Bluetooth: `BCM4345C0.hcd` is already in `firmware/rpi/brcm`.
+
+### 8. Header and board I/O
+- **P1 S** Hardware random numbers: `brcm,bcm2711-rng200`. Without it SSH and HTTPS fail closed.
+- **P1 S** GPIO: the BCM2711's pull registers (`GPIO_PUP_PDN_CNTRL`) instead of the GPPUD
+  sequence; edge interrupts through the GIC.
+- **P2 S** I2C, SPI, PWM, mini UART: the Pi 3's blocks; clock dividers, the PWM/audio exclusion.
+- **P2 S** LEDs: ACT on GPIO 42, PWR through the firmware; power button and clock chip carry over.
+- **P3 S** The extra UARTs and I2C/SPI buses; CEC.
+
+### 9. Media
+- **P2 S-M** VCHIQ on the BCM2711 (slots below 1 GB: needs the DMA limits).
+- **P2 M** Hardware H.264 decode and sound (the firmware's services); video through the CPU path
+  until HVS5.
+- **P3 S** Camera, encoders, JPEG decode.
+
+### 10. System and apps
+- **P1 S** `hwinfo` board table (revision codes, support level); branding for "Raspberry Pi 4".
+- **P2 S** Settings pages that assume Pi 3 hardware (sound outputs, network devices).
+- **P2 S** Benchmarks and boot times for the README.
+
+### 11. Docs and release
+- **P0 S** This file; the Pi 4 in `CLAUDE.md`'s platform section.
+- **P1 S** `docs/rpi4.md` (user guide); the README's hardware table.
+- **P2 S** The Pi 4 card image in the release workflow (experimental at first).
+
+## Milestones
+
+| | Goal | Contents |
+|---|---|---|
+| M0 | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
+| M1 | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
+| M2 | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
+| M3 | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
+| M4 | Beyond | 8 GB, USB 3, dual HDMI, extra buses |

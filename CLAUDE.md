@@ -11,9 +11,9 @@ fix one of them in the same change.
 
 1. **Zero third-party crates.** Kernel, libraries, userland and `xtask` depend only on `core`, `alloc`
    (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code. The one
-   exception is data, not code: the Raspberry Pi 3's closed firmware files (GPU boot, WiFi,
-   Bluetooth) committed unmodified under `firmware/rpi3/`, pinned, with their licences
-   (`firmware/rpi3/README.md`); nothing links against them.
+   exception is data, not code: the Raspberry Pi 3's and Pi 4's closed firmware files (GPU boot,
+   WiFi, Bluetooth) committed unmodified under `firmware/rpi/`, pinned, with their licences
+   (`firmware/rpi/README.md`); nothing links against them.
 2. **Stable Rust only.** No nightly features, no `build-std`. Toolchain is pinned in `rust-toolchain.toml`.
 3. **Light and fast.** Prefer simple data structures and few allocations. No busy-waiting: idle CPUs sleep
    in `wfi`. No polling loops for I/O: everything is interrupt/event driven. Boot to desktop target: < 1 s.
@@ -136,7 +136,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              (launcher "Video", capability `media`)
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input,
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
-firmware/rpi3/               the Pi 3's firmware files (see rule 1): boot/ onto the card, brcm/ into the system
+firmware/rpi/                the Raspberry Pis' firmware files (see rule 1): boot/ onto the card, brcm/ into the system
                              image's /lib/firmware/brcm (Model B, and the B+'s: experimental, `docs/rpi3-b-plus.md`:
                              the WiFi driver reads the chip's cores from its enumeration ROM and boots the B's
                              Cortex-M3 43430 or the B+'s Cortex-R4 43455; `drivers/usb/lan78xx.rs` the B+'s Ethernet;
@@ -747,7 +747,7 @@ cargo xtask bench-peer       # the host end of the guest's `bench net --peer HOS
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo xtask capture --pi HOST --png F.png   # screenshot/video of a board built with --screencast (debug only)
 cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release/rustpi-rpi3b.img(.gz): FAT boot
-                             # partition (firmware/rpi3/boot, config.txt, cmdline.txt, kernel8.img, system.img) +
+                             # partition (firmware/rpi/boot, config.txt, cmdline.txt, kernel8.img, system.img) +
                              # a blank vibeOS data partition (MBR type 0xda) that the SD driver extends to the end of
                              # the card at first boot (only while blank and last) before it is formatted as /data
 cargo xtask rpi3-flash /dev/sdX   # build it and write it to a removable, unmounted disk (Linux; asks first)

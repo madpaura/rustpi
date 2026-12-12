@@ -97,7 +97,7 @@ commands:
                         start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
   rpi3-image            build a complete Raspberry Pi 3 Model B SD card image (release profile;
                         `--dev` for the dev one): target/vibeos/<profile>/rustpi-rpi3b.img and .img.gz
-                        (boot partition with the firmware from firmware/rpi3, data partition that
+                        (boot partition with the firmware from firmware/rpi, data partition that
                         fills the card at first boot); `-o FILE` to write it elsewhere, `--firmware
                         DIR` for other boot firmware files, `--jtag` to keep the JTAG pins on
                         (`rpi3-jtag log`/`gdb` on a card boot), `--remote-input` for `xtask input`,
