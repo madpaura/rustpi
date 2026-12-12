@@ -42,6 +42,27 @@ Pi 3's); 4 GB boards first.
   every firmware call fails (no clock, no framebuffer: "display: none"). `DmaBuf` must allocate
   below the bus's limit.
 
+## PCIe, USB and entropy (M1, 2026-12-13)
+
+- **PCIe** (`kernel/src/drivers/pci/brcmstb.rs`): the BCM2711 root complex is not ECAM: its own
+  config space is its first 4 KiB of registers, the VL805 behind it is reached through
+  `EXT_CFG_INDEX`/`EXT_CFG_DATA`. Bring-up as Linux's `pcie-brcmstb`: reset, SerDes, bus
+  interface, inbound BAR2, outbound window 0, root port as a bridge, PERST# released; the link
+  comes up gen 2 x1. INTx through the GIC (SPI 143 = INTID 175); MSI not used.
+- **RAM sits at PCIe 0x4_0000_0000**, not 0: the firmware's tree says
+  `dma-ranges = <0x02000000 0x4 0x0 0x0 0x0 0x1 0x0>`. A device's DMA address is the physical
+  address plus that (`PciDevice::dma_offset`); with offset 0 the VL805 latched host system
+  errors and its event writes vanished.
+- **Not cache-coherent** (no `dma-coherent`): the xHCI driver's non-coherent path (the Banana
+  Pi's) is used (`PciDevice::dma_coherent`).
+- **VL805 firmware**: the board keeps it in the bootloader's EEPROM, and our PCIe reset clears
+  it from the chip; mailbox tag 0x00030058 with the function's address makes the VideoCore load
+  it again before the xHCI driver starts.
+- USB: the VL805's USB 2 root port leads to a VIA hub (2109:3431); keyboards and mice behind it
+  work (HID).
+- **Entropy**: `brcm,bcm2711-rng200` (`drivers/bcm2711_rng200.rs`): warm-up 256 Kibit, FIFO
+  read, a health-test lockout restarts it. The CSPRNG seeds from it.
+
 ## Network boot (the development loop)
 
 `cargo xtask rpi4-netboot --serial a9345682` builds the kernel and system image into
@@ -150,7 +171,7 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
 | | Goal | Contents |
 |---|---|---|
 | M0 (done) | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
-| M1 | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
+| M1 (input, entropy: done) | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
 | M2 | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
 | M3 | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
 | M4 | Beyond | 8 GB, USB 3, dual HDMI, extra buses |

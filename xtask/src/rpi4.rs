@@ -165,12 +165,17 @@ pub fn netboot_dir(
     cmdline: &str,
     serial: Option<&str>,
 ) -> Result<(), String> {
+    // Each file is written beside its name and renamed into place: dnsmasq serves the folder as
+    // it is, and a board that resets during a rebuild must never fetch half a kernel (seen once:
+    // the kernel stopped at its first instructions).
     let put = |name: &str, data: &[u8]| {
         let p = dir.join(name);
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))
+        let tmp = p.with_extension("part");
+        std::fs::write(&tmp, data).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))
     };
     let fw = root().join("firmware/rpi/boot");
     for f in NETBOOT_FILES {
