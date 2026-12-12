@@ -133,6 +133,65 @@ pub fn write_jtag_card(out: &Path, system: &Path, cmdline: &str) -> Result<(), S
     Ok(())
 }
 
+/// `config.txt` of the Pi 4 card (`rpi4-image`): the kernel 64-bit with the system image behind
+/// it, the PL011 on GPIO 14/15 as the console (`disable-bt`).
+pub const CONFIG_TXT_CARD: &str = "\
+arm_64bit=1
+kernel=kernel8.img
+initramfs system.img followkernel
+enable_uart=1
+dtoverlay=disable-bt
+gpu_mem=128
+";
+
+/// The Pi 4 card's command line: the Pi 3's without Bluetooth (not brought up on the Pi 4 yet).
+pub fn card_cmdline() -> String {
+    crate::rpi3card::CMDLINE.replace(" bt=on", "")
+}
+
+const CARD_README: &str = "\
+RustPi - an OS for the Raspberry Pi, written in Rust: this card is for the Raspberry Pi 4
+Model B (experimental: docs/rpi4-port.md). https://github.com/madpaura/rustpi
+
+This is the card's boot partition. cmdline.txt holds the kernel's options:
+  data=mmc0p2,sda2  /data on this card's second partition, or a USB stick's when the board
+                booted from the stick
+The firmware files (start4.elf, fixup4.dat, *.dtb, overlays/) are Raspberry Pi's, under
+LICENCE.broadcom. The Pi 4's bootloader lives in the board's EEPROM.
+";
+
+/// The Pi 4 card image: a FAT32 boot partition with the firmware, `config.txt`, the command
+/// line, the kernel and the system image, then a blank vibeOS data partition (as the Pi 3's,
+/// `rpi3card::card`). `jtag` keeps the JTAG pins on.
+pub fn card_image(
+    kernel: &[u8],
+    system: &[u8],
+    cmdline: &str,
+    boot_firmware: &Path,
+    jtag: bool,
+) -> Result<Vec<u8>, String> {
+    use crate::rpi3card::{BOOT_MIB, BOOT_START, card};
+    let mut fat = crate::fat::Builder::new((BOOT_MIB as u64) << 20, BOOT_START, "RUSTPI");
+    for f in NETBOOT_FILES {
+        let p = boot_firmware.join(f);
+        let d = std::fs::read(&p).map_err(|e| {
+            format!("{}: {e} (the Pi's firmware is committed under firmware/rpi: see its README.md)", p.display())
+        })?;
+        fat.add(f, d)?;
+    }
+    let config = if jtag {
+        CONFIG_TXT_CARD.replace("arm_64bit=1\n", "arm_64bit=1\nenable_jtag_gpio=1\n")
+    } else {
+        String::from(CONFIG_TXT_CARD)
+    };
+    fat.add("config.txt", config.into_bytes())?;
+    fat.add("cmdline.txt", format!("{cmdline}\n").into_bytes())?;
+    fat.add("kernel8.img", kernel.to_vec())?;
+    fat.add("system.img", system.to_vec())?;
+    fat.add("README.txt", CARD_README.as_bytes().to_vec())?;
+    card(fat, b"RPi4")
+}
+
 /// `config.txt` for booting the Pi 4 from the network (`rpi4-netboot`). JTAG stays enabled so
 /// `rpi4-jtag log` can read the kernel's log; the console UART is the PL011 (`disable-bt`).
 pub const CONFIG_TXT_NETBOOT: &str = "\
