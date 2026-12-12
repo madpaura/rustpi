@@ -32,13 +32,30 @@ pub enum Function {
 }
 
 static GPIO: Once<MmioRegion> = Once::new();
+/// The BCM2711's (Raspberry Pi 4) controller: pulls through `GPIO_PUP_PDN_CNTRL`, not GPPUD.
+static BCM2711: Once<bool> = Once::new();
+
+/// The controller's node: the Pi 2/3's `brcm,bcm2835-gpio` or the Pi 4's `brcm,bcm2711-gpio`
+/// (the same block, with new pull registers; its tree names only the new compatible).
+pub fn node(fdt: &dtb::Fdt) -> Option<dtb::Node<'_>> {
+    fdt.find_available("brcm,bcm2835-gpio")
+        .next()
+        .or_else(|| fdt.find_available("brcm,bcm2711-gpio").next())
+}
+
+fn is_bcm2711() -> bool {
+    *BCM2711.call_once(|| {
+        let fdt = dtb::get();
+        node(fdt).is_some_and(|n| n.is_compatible("brcm,bcm2711-gpio"))
+    })
+}
 
 fn regs() -> Option<&'static MmioRegion> {
     if let Some(r) = GPIO.get() {
         return Some(r);
     }
     let fdt = dtb::get();
-    let node = fdt.find_available("brcm,bcm2835-gpio").next()?;
+    let node = node(fdt)?;
     let (pa, _) = fdt.translate_reg(&node).next()?;
     let r = match mm::ioremap(pa as usize, 0x100) {
         Ok(r) => r,
@@ -243,9 +260,7 @@ fn irq_ready() -> bool {
         return *ok;
     }
     let fdt = dtb::get();
-    let ok = fdt
-        .find_available("brcm,bcm2835-gpio")
-        .next()
+    let ok = node(fdt)
         .and_then(|n| dtb::irq_spec(fdt, &n, 0))
         .is_some_and(|spec| match irq::register_spec(spec, on_irq, 0) {
             Ok(()) => {
@@ -320,10 +335,31 @@ pub enum Pull {
     Up = 2,
 }
 
+/// BCM2711 `GPIO_PUP_PDN_CNTRL_REG0..3`: two bits per pin, 16 pins per register.
+const PUP_PDN_CNTRL0: usize = 0xe4;
+
 /// Sets the pull resistor of each pin in `pins` (BCM2835 sequence: control, wait 150 cycles,
-/// clock the pins, wait, release). Thread context.
+/// clock the pins, wait, release; BCM2711: its two bits per pin). Thread context.
 pub fn set_pull(pins: core::ops::RangeInclusive<u32>, pull: Pull) -> bool {
     let Some(r) = regs() else { return false };
+    if is_bcm2711() {
+        // The BCM2711's encoding differs from GPPUD's: 0 none, 1 up, 2 down.
+        let v = match pull {
+            Pull::None => 0,
+            Pull::Up => 1,
+            Pull::Down => 2,
+        };
+        let _g = RMW.lock();
+        for p in pins {
+            if p >= PINS {
+                return false;
+            }
+            let off = PUP_PDN_CNTRL0 + (p / 16) as usize * 4;
+            let shift = (p % 16) * 2;
+            r.write32(off, (r.read32(off) & !(3 << shift)) | (v << shift));
+        }
+        return true;
+    }
     let wait = || {
         // 150 cycles of the GPIO clock: a few microseconds is plenty.
         let t = crate::time::Instant::now();
