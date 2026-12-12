@@ -58,10 +58,68 @@ options:
 The kernel command line is the card's cmdline.txt (the firmware puts it in the device tree).
 ";
 
-/// PM watchdog registers (CPU physical; bus 0x7e100000).
-const PM_RSTC: u64 = 0x3f10_001c;
-const PM_WDOG: u64 = 0x3f10_0024;
 const PM_PASSWORD: u32 = 0x5a00_0000;
+
+/// The board: OpenOCD's target names, where the peripherals are, what xtask builds for it.
+#[derive(Clone)]
+struct Soc {
+    /// OpenOCD's chip name (`bcm2837.cpu0`...).
+    chip: &'static str,
+    /// CPU physical address of the peripherals (bus 0x7e000000).
+    periph: u64,
+    /// `--board` for the build.
+    board: &'static str,
+    /// Default OpenOCD config, under `xtask/jtag`.
+    cfg: &'static str,
+    /// The JTAG stub: where it keeps the device tree address and its magic, and its wait loop.
+    stub_dtb_slot: u64,
+    stub_magic_addr: u64,
+    stub_loop: core::ops::Range<u64>,
+    /// Default JTAG clock, kHz (`--speed`).
+    speed: u32,
+}
+
+/// Raspberry Pi 3 (BCM2837).
+const RPI3: Soc = Soc {
+    chip: "bcm2837",
+    periph: 0x3f00_0000,
+    board: "rpi3",
+    cfg: "rpi3-ft232h.cfg",
+    stub_dtb_slot: rpi3::STUB_DTB_SLOT,
+    stub_magic_addr: rpi3::STUB_MAGIC_ADDR,
+    stub_loop: rpi3::STUB_LOOP,
+    speed: 4000,
+};
+/// Raspberry Pi 4 (BCM2711; peripherals in the "low peripheral" mode the firmware leaves).
+const RPI4: Soc = Soc {
+    chip: "bcm2711",
+    periph: 0xfe00_0000,
+    board: "rpi4",
+    cfg: "rpi4-ft232h.cfg",
+    stub_dtb_slot: crate::rpi4::STUB_DTB_SLOT,
+    stub_magic_addr: crate::rpi4::STUB_MAGIC_ADDR,
+    stub_loop: crate::rpi4::STUB_LOOP,
+    // The bench Pi 4's flying leads give DAP errors (sticky ACK) at 4 MHz; 1 MHz is clean.
+    speed: 1000,
+};
+
+impl Soc {
+    /// PM watchdog registers (bus 0x7e10001c / 0x7e100024).
+    fn pm_rstc(&self) -> u64 {
+        self.periph + 0x10_001c
+    }
+    fn pm_wdog(&self) -> u64 {
+        self.periph + 0x10_0024
+    }
+    /// `bcm2837.cpuN`.
+    fn cpu(&self, n: u32) -> String {
+        format!("{}.cpu{n}", self.chip)
+    }
+    /// All four cores, for a Tcl `foreach`.
+    fn cpus(&self) -> String {
+        (0..4).map(|n| self.cpu(n)).collect::<Vec<_>>().join(" ")
+    }
+}
 
 struct Opts {
     release: bool,
@@ -75,9 +133,19 @@ struct Opts {
     follow: Option<u64>,
     speed: u32,
     cfg: PathBuf,
+    soc: Soc,
 }
 
 pub fn main(args: &[String]) -> Result<ExitCode, String> {
+    main_board(args, RPI3)
+}
+
+/// `rpi4-jtag`: the same commands on a Raspberry Pi 4.
+pub fn main_rpi4(args: &[String]) -> Result<ExitCode, String> {
+    main_board(args, RPI4)
+}
+
+fn main_board(args: &[String], soc: Soc) -> Result<ExitCode, String> {
     let Some(cmd) = args.first() else {
         print!("{HELP}");
         return Ok(ExitCode::FAILURE);
@@ -89,8 +157,9 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         cmdline: None,
         card_cmdline: false,
         follow: None,
-        speed: 4000,
-        cfg: crate::root().join("xtask/jtag/rpi3-ft232h.cfg"),
+        speed: soc.speed,
+        cfg: crate::root().join("xtask/jtag").join(soc.cfg),
+        soc,
     };
     let mut rest = Vec::new();
     let mut it = args[1..].iter();
@@ -126,11 +195,37 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         "log" => log(&o),
         "peek" => peek(&o, &rest),
         "gdb" => gdb(&o, &rest),
+        "card" if o.soc.board == "rpi4" => card(&o, &rest),
         _ => {
             print!("{HELP}");
             Err(format!("unknown rpi3-jtag command {cmd}"))
         }
     }
+}
+
+/// `rpi4-jtag card DIR`: the JTAG stub's files for a Raspberry Pi OS card, into DIR (its
+/// mounted boot partition); then `DIR/vibeos-card.sh DIR jtag` makes the stub the next boot.
+fn card(o: &Opts, rest: &[String]) -> Result<ExitCode, String> {
+    let [dir] = rest else {
+        return Err("card needs the card's boot partition: rpi4-jtag card /media/$USER/bootfs".into());
+    };
+    let dir = PathBuf::from(dir);
+    if !dir.join("start4.elf").is_file() {
+        return Err(format!("{}: no start4.elf: not a Raspberry Pi 4 boot partition", dir.display()));
+    }
+    let mut flags = vec!["--board".to_string(), o.soc.board.to_string()];
+    if o.release {
+        flags.push("--release".into());
+    }
+    crate::build(&crate::parse(&flags)?)?;
+    let system = crate::userland::image_path(&crate::root(), o.release);
+    let cmdline = o.cmdline.clone().unwrap_or_else(|| "deftheme=dark wallpaper=rustpi".into());
+    crate::rpi4::write_jtag_card(&dir, &system, &cmdline)?;
+    eprintln!(
+        "xtask: JTAG stub files written to {d}; next boot the stub: sh {d}/vibeos-card.sh {d} jtag",
+        d = dir.display()
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Runs OpenOCD with `cmds` between `init` and `shutdown`; returns everything it printed.
@@ -251,7 +346,7 @@ fn probe(o: &Opts) -> Result<ExitCode, String> {
         o,
         &[
             "scan_chain".into(),
-            "foreach t {bcm2837.cpu0 bcm2837.cpu1 bcm2837.cpu2 bcm2837.cpu3} { targets $t; poll; echo \"STATE $t=[$t curstate]\" }".into(),
+            format!("foreach t {{{}}} {{ targets $t; poll; echo \"STATE $t=[$t curstate]\" }}", o.soc.cpus()),
         ],
         Duration::from_secs(20),
     )?;
@@ -274,14 +369,15 @@ fn reset(o: &Opts) -> Result<(), String> {
     let out = openocd(
         o,
         &[
-            "targets bcm2837.cpu0".into(),
+            format!("targets {}", o.soc.cpu(0)),
             "halt".into(),
-            format!("set rstc [lindex [read_memory {PM_RSTC:#x} 32 1 phys] 0]"),
-            format!("write_memory {PM_WDOG:#x} 32 [expr {{{PM_PASSWORD:#x} | 10}}] phys"),
+            format!("set rstc [lindex [read_memory {:#x} 32 1 phys] 0]", o.soc.pm_rstc()),
+            format!("write_memory {:#x} 32 [expr {{{PM_PASSWORD:#x} | 10}}] phys", o.soc.pm_wdog()),
             "echo RESET=armed".into(),
             // The board resets during this write, so the debugger usually sees it fail.
             format!(
-                "catch {{write_memory {PM_RSTC:#x} 32 [expr {{{PM_PASSWORD:#x} | ($rstc & 0xffffffcf) | 0x20}}] phys}}"
+                "catch {{write_memory {:#x} 32 [expr {{{PM_PASSWORD:#x} | ($rstc & 0xffffffcf) | 0x20}}] phys}}",
+                o.soc.pm_rstc()
             ),
             "catch resume".into(),
         ],
@@ -300,18 +396,18 @@ fn reset(o: &Opts) -> Result<(), String> {
 /// and restores it only if the same session resumes the core. The stub runs with the MMU off,
 /// so plain reads are physical there anyway.
 fn parked(o: &Opts) -> Result<Option<(u64, u64)>, String> {
-    let (lo, hi) = (rpi3::STUB_LOOP.start, rpi3::STUB_LOOP.end);
+    let (lo, hi) = (o.soc.stub_loop.start, o.soc.stub_loop.end);
     let out = openocd(
         o,
         &[
-            "targets bcm2837.cpu0".into(),
+            format!("targets {}", o.soc.cpu(0)),
             "halt".into(),
             "set pc [lindex [reg pc] 2]".into(),
             "echo PC=$pc".into(),
             format!(
                 "if {{$pc >= {lo:#x} && $pc < {hi:#x}}} {{ echo MAGIC=[read_memory {:#x} 8 8]; echo SLOT=[read_memory {:#x} 32 2] }} else {{ resume; echo RESUMED=yes }}",
-                rpi3::STUB_MAGIC_ADDR,
-                rpi3::STUB_DTB_SLOT
+                o.soc.stub_magic_addr,
+                o.soc.stub_dtb_slot
             ),
         ],
         Duration::from_secs(15),
@@ -336,7 +432,7 @@ fn parked(o: &Opts) -> Result<Option<(u64, u64)>, String> {
     let dtb = field(&out, "SLOT")
         .map(words)
         .and_then(|w| u64s(&w).first().copied());
-    if magic != rpi3::STUB_MAGIC || !rpi3::STUB_LOOP.contains(&pc) {
+    if magic != rpi3::STUB_MAGIC || !o.soc.stub_loop.contains(&pc) {
         return Err(format!(
             "core 0 is in the stub's loop (pc {pc:#x}) but the stub's magic is not there"
         ));
@@ -382,7 +478,7 @@ fn read_block(o: &Opts, addr: u64, len: usize, resume: bool) -> Result<Vec<u8>, 
     let file = dir.join(format!("read-{}.bin", std::process::id()));
     let _ = std::fs::write(&file, b"");
     let mut cmds = vec![
-        "targets bcm2837.cpu0".to_string(),
+        format!("targets {}", o.soc.cpu(0)),
         "halt".into(),
         format!("dump_image {} {addr:#x} {len:#x}", file.display()),
     ];
@@ -510,7 +606,7 @@ fn check_layout(o: &Opts, dtb_addr: u64, kernel_len: u64) -> Result<Layout, Stri
 
 fn boot(o: &Opts) -> Result<ExitCode, String> {
     let mut steps = Steps::new(if o.no_reset { 4 } else { 5 });
-    let mut flags = vec!["--board".to_string(), "rpi3".to_string()];
+    let mut flags = vec!["--board".to_string(), o.soc.board.to_string()];
     if o.release {
         flags.push("--release".into());
     }
@@ -540,7 +636,7 @@ fn boot(o: &Opts) -> Result<ExitCode, String> {
     steps.next("Waiting for core 0 in the JTAG stub (the firmware boots the card)");
     let dtb = wait_parked(o)?;
     let layout = check_layout(o, dtb, size)?;
-    let mut cmds: Vec<String> = vec!["targets bcm2837.cpu0".into(), "halt".into()];
+    let mut cmds: Vec<String> = vec![format!("targets {}", o.soc.cpu(0)), "halt".into()];
     let mut loaded = image.len();
     if o.system {
         let sys = crate::userland::image_path(&crate::root(), o.release);
@@ -726,11 +822,12 @@ fn read_kernel(o: &Opts, va: u64, len: usize) -> Result<Vec<u8>, String> {
     let file = dir.join(format!("kread-{}.bin", std::process::id()));
     let _ = std::fs::write(&file, b"");
     let script = format!(
-        "set got 0; foreach t {{bcm2837.cpu0 bcm2837.cpu1 bcm2837.cpu2 bcm2837.cpu3}} {{ \
+        "set got 0; foreach t {{{cpus}}} {{ \
            if {{$got}} break; targets $t; if {{[catch halt]}} continue; \
            if {{([lindex [reg cpsr] 2] & 0xc) == 4 && ![catch {{dump_image {} {va:#x} {len:#x}}}]}} {{ set got 1; echo \"KREAD $t\" }}; \
            catch resume }}",
-        file.display()
+        file.display(),
+        cpus = o.soc.cpus()
     );
     let out = openocd(o, &[script], Duration::from_secs(30 + (len / 4096) as u64))?;
     let v = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -794,7 +891,7 @@ fn peek(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
     if args.is_empty() {
         return Err("peek needs addresses: peek 0x3f980014 0x3f980500:6".into());
     }
-    let mut cmds = vec!["targets bcm2837.cpu0".to_string(), "halt".into()];
+    let mut cmds = vec![format!("targets {}", o.soc.cpu(0)), "halt".into()];
     for a in args {
         let (addr, n) = match a.split_once(':') {
             Some((a, n)) => (
@@ -829,7 +926,7 @@ fn gdb(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
         .arg(&o.cfg)
         .arg("-c")
         .arg(format!("adapter speed {}", o.speed))
-        .args(["-c", "init", "-c", "targets bcm2837.cpu0"])
+        .args(["-c", "init", "-c", &format!("targets {}", o.soc.cpu(0))])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -854,9 +951,9 @@ fn gdb(o: &Opts, args: &[String]) -> Result<ExitCode, String> {
     // `resume` ("target not halted"): `halt` first makes the state known (a running core
     // stops for an instant), as `peek` does.
     let mut resume: Vec<String> = (0..4)
-        .flat_map(|c| [format!("targets bcm2837.cpu{c}"), "catch halt".into(), "catch resume".into()])
+        .flat_map(|c| [format!("targets {}", o.soc.cpu(c)), "catch halt".into(), "catch resume".into()])
         .collect();
-    resume.extend((0..4).map(|c| format!("echo \"STATE cpu{c} [bcm2837.cpu{c} curstate]\"")));
+    resume.extend((0..4).map(|c| format!("echo \"STATE cpu{c} [{} curstate]\"", o.soc.cpu(c))));
     match openocd(o, &resume, Duration::from_secs(20)) {
         Ok(out) if out.lines().any(|l| l.starts_with("STATE") && l.ends_with("halted")) => {
             eprintln!("xtask: gdb: a core is still halted after resuming:\n{}", tail(&out, 4));

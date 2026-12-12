@@ -96,6 +96,9 @@ commands:
                         `--port N`, `--bind ADDR`)
   rpi3-jtag CMD         a Raspberry Pi 3 over JTAG (FT232H + OpenOCD): probe, reset, boot (load and
                         start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
+  rpi4-jtag CMD         the same for a Raspberry Pi 4 (BCM2711; xtask/jtag/rpi4-ft232h.cfg, 1 MHz), and
+                        `rpi4-jtag card BOOTDIR`: the JTAG stub's files onto a Raspberry Pi OS card's
+                        boot partition, next to its own (vibeos-card.sh switches between them)
   rpi3-image            build a complete Raspberry Pi 3 Model B SD card image (release profile;
                         `--dev` for the dev one): target/vibeos/<profile>/rustpi-rpi3b.img and .img.gz
                         (boot partition with the firmware from firmware/rpi, data partition that
@@ -1667,6 +1670,7 @@ fn main() -> ExitCode {
         "rpi3-netboot" => Some(rpi3_netboot_cmd(&args[1..])),
         "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
+        "rpi4-jtag" => Some(jtag::main_rpi4(&args[1..])),
         "capture" => Some(capture::main(&args[1..])),
         "input" => Some(input::main(&args[1..])),
         _ => None,

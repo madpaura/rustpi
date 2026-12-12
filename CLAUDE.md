@@ -745,6 +745,8 @@ cargo xtask run --agent-key anthropic   # store the key from the host's ANTHROPI
 cargo xtask bench-peer       # the host end of the guest's `bench net --peer HOST:5201` (TCP download, upload,
                              # round trips; every interface, no authentication: stop it afterwards)
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
+cargo xtask run --board rpi4 # QEMU raspi4b with the Pi 4's real device tree (port in progress: docs/rpi4-port.md)
+cargo xtask rpi4-jtag boot --system   # a Raspberry Pi 4 over JTAG (stub on a Raspberry Pi OS card: rpi4-jtag card DIR)
 cargo xtask capture --pi HOST --png F.png   # screenshot/video of a board built with --screencast (debug only)
 cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release/rustpi-rpi3b.img(.gz): FAT boot
                              # partition (firmware/rpi/boot, config.txt, cmdline.txt, kernel8.img, system.img) +
