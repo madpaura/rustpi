@@ -179,7 +179,9 @@ fn pwm_set(h: u32, period_ns: u64, duty_ns: u64) -> SysResult {
     if !(babi::PWM_MIN_PERIOD_NS..=babi::PWM_MAX_PERIOD_NS).contains(&period_ns) || duty_ns > period_ns {
         return Err(Error::INVALID);
     }
-    dev.set(c.ch, pwm::ticks(period_ns) as u32, pwm::ticks(duty_ns) as u32);
+    // The Pi 4's faster PWM clock (10.8 MHz) holds a little less than the ABI's 400 s.
+    let period = u32::try_from(dev.ticks(period_ns)).map_err(|_| Error::INVALID)?;
+    dev.set(c.ch, period, dev.ticks(duty_ns) as u32);
     Ok(0)
 }
 

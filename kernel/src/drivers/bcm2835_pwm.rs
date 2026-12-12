@@ -1,7 +1,9 @@
 //! BCM2835 PWM (`brcm,bcm2835-pwm` at 0x7e20c000): two channels, 0 on GPIO 18 and 1 on GPIO 19
 //! (alternate function 5), for `object::bus` (`PWM_*`). Each runs in mark-space mode: high for
 //! `DAT` clocks of every `RNG`. The PWM clock comes from the clock manager (`brcm,bcm2835-cprman`):
-//! the 19.2 MHz crystal halved, 9.6 MHz (104 ns steps, periods up to 447 s).
+//! the 19.2 MHz crystal halved, 9.6 MHz (104 ns steps, periods up to 447 s). On the Pi 4
+//! (`brcm,bcm2711-cprman`) the crystal is 54 MHz: divided by 5, 10.8 MHz (93 ns steps, up to
+//! 397 s); an integer divider keeps the clock free of the fractional divider's jitter.
 //!
 //! The firmware drives the headphone jack with the same block and clock, so a channel is
 //! refused while a VideoCore audio service is open, and the other way round
@@ -30,18 +32,13 @@ const CM_PASSWD: u32 = 0x5a << 24;
 const CM_SRC_OSC: u32 = 1;
 const CM_ENAB: u32 = 1 << 4;
 const CM_BUSY: u32 = 1 << 7;
-/// 19.2 MHz / 2 = 9.6 MHz.
-const CM_DIVI: u32 = 2;
-
-/// Clocks of the PWM clock per nanosecond, as a fraction: 9.6 MHz = 96 / 10 000.
-pub fn ticks(ns: u64) -> u64 {
-    ns * 96 / 10_000
-}
-
 pub struct Pwm {
     regs: MmioRegion,
     cm: MmioRegion,
     lock: SpinLock<()>,
+    /// The crystal's divider and the PWM clock it gives.
+    divi: u32,
+    hz: u64,
 }
 
 static PWM: Once<Option<Pwm>> = Once::new();
@@ -61,8 +58,18 @@ pub fn get() -> Option<&'static Pwm> {
         let (pa, _) = fdt.translate_reg(&n).next()?;
         mm::ioremap(pa as usize, len).ok()
     };
-    let p = match (map("brcm,bcm2835-pwm", 0x28), map("brcm,bcm2835-cprman", 0x100)) {
-        (Some(regs), Some(cm)) => Some(Pwm { regs, cm, lock: SpinLock::new(()) }),
+    // The crystal: 19.2 MHz on the BCM2835/7, 54 MHz on the BCM2711.
+    let cm = map("brcm,bcm2835-cprman", 0x100)
+        .map(|cm| (cm, 2, 9_600_000))
+        .or_else(|| map("brcm,bcm2711-cprman", 0x100).map(|cm| (cm, 5, 10_800_000)));
+    let p = match (map("brcm,bcm2835-pwm", 0x28), cm) {
+        (Some(regs), Some((cm, divi, hz))) => Some(Pwm {
+            regs,
+            cm,
+            lock: SpinLock::new(()),
+            divi,
+            hz,
+        }),
         _ => None,
     };
     PWM.set(p).unwrap_or_else(|_| PWM.get().expect("set")).as_ref()
@@ -86,11 +93,16 @@ pub fn give_back(ch: u32) {
 }
 
 impl Pwm {
-    /// Starts the 9.6 MHz PWM clock (the firmware's audio may have left it at another rate).
+    /// Clocks of the PWM clock in `ns` nanoseconds.
+    pub fn ticks(&self, ns: u64) -> u64 {
+        ns * self.hz / 1_000_000_000
+    }
+
+    /// Starts the 9.6 MHz (Pi 4: 10.8 MHz) PWM clock (the firmware's audio may have left it at another rate).
     pub fn start_clock(&self) {
         let _g = self.lock.lock();
         let cm = &self.cm;
-        if cm.read32(CM_PWMCTL) & (CM_ENAB | 0xf) == (CM_ENAB | CM_SRC_OSC) && cm.read32(CM_PWMDIV) >> 12 == CM_DIVI {
+        if cm.read32(CM_PWMCTL) & (CM_ENAB | 0xf) == (CM_ENAB | CM_SRC_OSC) && cm.read32(CM_PWMDIV) >> 12 == self.divi {
             return;
         }
         cm.write32(CM_PWMCTL, CM_PASSWD | (cm.read32(CM_PWMCTL) & !CM_ENAB & 0xff));
@@ -99,7 +111,7 @@ impl Pwm {
         while cm.read32(CM_PWMCTL) & CM_BUSY != 0 && t.elapsed() < Duration::from_micros(200) {
             core::hint::spin_loop();
         }
-        cm.write32(CM_PWMDIV, CM_PASSWD | CM_DIVI << 12);
+        cm.write32(CM_PWMDIV, CM_PASSWD | self.divi << 12);
         cm.write32(CM_PWMCTL, CM_PASSWD | CM_SRC_OSC);
         cm.write32(CM_PWMCTL, CM_PASSWD | CM_SRC_OSC | CM_ENAB);
     }
