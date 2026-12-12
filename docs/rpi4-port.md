@@ -63,6 +63,19 @@ Pi 3's); 4 GB boards first.
 - **Entropy**: `brcm,bcm2711-rng200` (`drivers/bcm2711_rng200.rs`): warm-up 256 Kibit, FIFO
   read, a health-test lockout restarts it. The CSPRNG seeds from it.
 
+## SD card (EMMC2)
+
+- `drivers/bcm2711_emmc2.rs`: the slot is the BCM2711's EMMC2, a standard SDHCI 3.0 (not the Pi
+  3's SDHOST; GPIO 48-53 are not involved). 32-bit register accesses only, ADMA2 into a 64 KiB
+  bounce buffer below the DMA limit, Auto CMD12, interrupt-driven. Base clock from the
+  firmware (clock 12: 100 MHz on the bench board); 4-bit, high speed at 50 MHz.
+- On the bench board: a 64 GB SDXC card read at 19 MB/s (`sdbench`: 32 MiB twice, identical).
+  Writes by ADMA2 are not yet checked on the board (the bench card has no 0xDA partition: it
+  is only ever read); QEMU checks them by programmed I/O.
+- QEMU `raspi4b`: its EMMC2 model has no ADMA2 (the driver then uses the data port) and `if=sd`
+  plugs the card elsewhere, so xtask attaches it with
+  `-device sd-card,bus=/generic-sdhci/sd-bus` (EMMC2 is the first generic SDHCI).
+
 ## Network boot (the development loop)
 
 `cargo xtask rpi4-netboot --serial a9345682` builds the kernel and system image into

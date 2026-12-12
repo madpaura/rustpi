@@ -58,6 +58,11 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "sdhost",
         run: crate::drivers::sdhost::init,
     },
+    // The Raspberry Pi 4's SD slot (mmc0, /data). Silent elsewhere.
+    InitStage {
+        name: "emmc2",
+        run: crate::drivers::bcm2711_emmc2::init,
+    },
     // The BPI-M5's SD slot (mmc0, /data) and eMMC (mmc1). Silent elsewhere.
     InitStage {
         name: "meson-mmc",
