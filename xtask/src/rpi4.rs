@@ -133,6 +133,67 @@ pub fn write_jtag_card(out: &Path, system: &Path, cmdline: &str) -> Result<(), S
     Ok(())
 }
 
+/// `config.txt` for booting the Pi 4 from the network (`rpi4-netboot`). JTAG stays enabled so
+/// `rpi4-jtag log` can read the kernel's log; the console UART is the PL011 (`disable-bt`).
+pub const CONFIG_TXT_NETBOOT: &str = "\
+arm_64bit=1
+enable_jtag_gpio=1
+kernel=kernel8.img
+initramfs system.img followkernel
+enable_uart=1
+dtoverlay=disable-bt
+gpu_mem=128
+";
+
+/// The Pi 4's firmware files a network boot fetches (from `firmware/rpi/boot`).
+pub const NETBOOT_FILES: [&str; 5] = [
+    "start4.elf",
+    "fixup4.dat",
+    "bcm2711-rpi-4-b.dtb",
+    "overlays/disable-bt.dtbo",
+    "LICENCE.broadcom",
+];
+
+/// The files a Pi 4 fetches over TFTP, written into `dir`: firmware, `config.txt`,
+/// `cmdline.txt`, the kernel and the system image. The bootloader asks for them under the
+/// board's serial number (8 hex digits, its default `TFTP_PREFIX`): `serial` adds that name as
+/// a link to `dir` itself.
+pub fn netboot_dir(
+    dir: &Path,
+    kernel: &[u8],
+    system: &[u8],
+    cmdline: &str,
+    serial: Option<&str>,
+) -> Result<(), String> {
+    let put = |name: &str, data: &[u8]| {
+        let p = dir.join(name);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let fw = root().join("firmware/rpi/boot");
+    for f in NETBOOT_FILES {
+        let d = std::fs::read(fw.join(f)).map_err(|e| format!("{}: {e}", fw.join(f).display()))?;
+        put(f, &d)?;
+    }
+    put("config.txt", CONFIG_TXT_NETBOOT.as_bytes())?;
+    put("cmdline.txt", format!("{cmdline}\n").as_bytes())?;
+    put("kernel8.img", kernel)?;
+    put("system.img", system)?;
+    if let Some(serial) = serial {
+        if serial.len() != 8 || !serial.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("--serial {serial}: 8 hex digits (the board's serial number)"));
+        }
+        let link = dir.join(serial.to_ascii_lowercase());
+        if std::fs::symlink_metadata(&link).is_err() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(".", &link).map_err(|e| format!("{}: {e}", link.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }

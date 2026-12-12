@@ -314,8 +314,8 @@ impl Hvs {
         let (scanout, bus) = ram_buffers(mode).ok_or("no memory for the scanout buffers")?;
         let pages = CURSOR_BYTES.div_ceil(crate::mm::PAGE_SIZE);
         let cursor_img = [
-            PhysPages::zeroed(pages).ok_or("no memory for the cursor")?,
-            PhysPages::zeroed(pages).ok_or("no memory for the cursor")?,
+            PhysPages::zeroed_dma(pages).ok_or("no memory for the cursor")?,
+            PhysPages::zeroed_dma(pages).ok_or("no memory for the cursor")?,
         ];
         let dma = |pa: u64| -> Result<u32, &'static str> {
             dtb::dma_address(fdt, &hvs_node, pa)

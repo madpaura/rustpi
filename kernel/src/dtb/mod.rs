@@ -106,23 +106,26 @@ pub fn irq_spec(fdt: &vibe_fdt::Fdt<'_>, node: &Node, index: usize) -> Option<Ir
         .and_then(|raw| decode_irq(raw.parent.as_ref(), raw.cells()))
 }
 
-/// The address a DMA master on `node`'s bus uses for physical address `pa`: the parent bus's
-/// `dma-ranges` (child = bus address, parent = CPU physical address). Without `dma-ranges`, or
-/// with an empty one, the bus address is the physical address (the device tree's rule). The
-/// Raspberry Pi's 0xc000_0000 alias (the uncached view the VideoCore and its USB controller use)
-/// comes from its `/soc` `dma-ranges`, in the firmware's tree and in xtask's (`rpi3::tree`).
-pub fn dma_address(fdt: &vibe_fdt::Fdt<'_>, node: &Node, pa: u64) -> Option<u64> {
-    let bus = fdt.parent_of(node)?;
+/// One `dma-ranges` window: (bus address, CPU physical address, size).
+pub type DmaWindow = (u64, u64, u64);
+
+/// The `dma-ranges` of `bus` as (bus address, CPU physical address, size) windows.
+/// `Ok(None)`: no property, or an empty one (bus address = physical address, the device tree's
+/// rule). `Err(())`: values of more than two cells, which this code does not read (a PCI bus).
+pub fn dma_windows(
+    fdt: &vibe_fdt::Fdt<'_>,
+    bus: &Node,
+) -> Result<Option<alloc::vec::Vec<DmaWindow>>, ()> {
     let ranges = match bus.prop("dma-ranges") {
-        None | Some([]) => return Some(pa),
+        None | Some([]) => return Ok(None),
         Some(r) => r,
     };
     let (cac, csc) = bus.child_cells();
-    let pac = fdt.parent_of(&bus).map_or(2, |p| p.child_cells().0);
+    let pac = fdt.parent_of(bus).map_or(2, |p| p.child_cells().0);
     let (cac, pac, csc) = (cac as usize, pac as usize, csc as usize);
     let stride = 4 * (cac + pac + csc);
     if stride == 0 || cac > 2 || pac > 2 || csc > 2 {
-        return None;
+        return Err(());
     }
     let cells = |off: usize, n: usize| -> Option<u64> {
         (0..n).try_fold(0u64, |acc, i| {
@@ -130,15 +133,30 @@ pub fn dma_address(fdt: &vibe_fdt::Fdt<'_>, node: &Node, pa: u64) -> Option<u64>
             Some(acc << 32 | u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64)
         })
     };
+    let mut v = alloc::vec::Vec::new();
     let mut off = 0;
     while off + stride <= ranges.len() {
-        let child = cells(off, cac)?;
-        let parent = cells(off + 4 * cac, pac)?;
-        let size = cells(off + 4 * (cac + pac), csc)?;
-        if pa >= parent && pa - parent < size {
-            return child.checked_add(pa - parent);
-        }
+        let child = cells(off, cac).ok_or(())?;
+        let parent = cells(off + 4 * cac, pac).ok_or(())?;
+        let size = cells(off + 4 * (cac + pac), csc).ok_or(())?;
+        v.push((child, parent, size));
         off += stride;
     }
-    None
+    Ok(Some(v))
+}
+
+/// The address a DMA master on `node`'s bus uses for physical address `pa`: the parent bus's
+/// `dma-ranges` ([`dma_windows`]). Without `dma-ranges`, or with an empty one, the bus address
+/// is the physical address (the device tree's rule). The Raspberry Pi's 0xc000_0000 alias (the
+/// uncached view the VideoCore and its USB controller use) comes from its `/soc` `dma-ranges`,
+/// in the firmware's tree and in xtask's (`rpi3::tree`).
+pub fn dma_address(fdt: &vibe_fdt::Fdt<'_>, node: &Node, pa: u64) -> Option<u64> {
+    let bus = fdt.parent_of(node)?;
+    let Some(windows) = dma_windows(fdt, &bus).ok()? else {
+        return Some(pa);
+    };
+    windows
+        .iter()
+        .find(|&&(_, parent, size)| pa >= parent && pa - parent < size)
+        .and_then(|&(child, parent, _)| child.checked_add(pa - parent))
 }

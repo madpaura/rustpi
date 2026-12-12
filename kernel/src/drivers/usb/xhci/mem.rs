@@ -170,7 +170,7 @@ impl Pool {
 
     /// A new page, mapped as the controller's memory must be (never freed: see the module).
     fn new_page(&self) -> Option<Mem> {
-        let pages = PhysPages::zeroed(1)?;
+        let pages = PhysPages::zeroed_dma(1)?;
         let bus = self.bus_of(pages.pa())?;
         let va = if self.coherent {
             pages.as_mut_ptr() as usize
@@ -262,7 +262,10 @@ pub struct Bounce {
 
 impl Bounce {
     pub fn new(pool: &Pool, order: usize) -> Option<Bounce> {
-        let pa = frame::alloc_order(order)?;
+        let pa = match crate::mm::dma::limit() {
+            Some(limit) => frame::alloc_order_below(order, limit)?,
+            None => frame::alloc_order(order)?,
+        };
         match pool.bus_of(pa) {
             Some(bus) => Some(Bounce { pa, order, bus }),
             None => {
@@ -317,7 +320,7 @@ impl Drop for Bounce {
 
 /// Pages the controller owns outright (scratchpad buffers): never touched by the CPU again.
 pub fn scratch_page(pool: &Pool) -> Option<u64> {
-    let p = PhysPages::zeroed(1)?;
+    let p = PhysPages::zeroed_dma(1)?;
     let bus = pool.bus_of(p.pa())?;
     // Zeroes written through the cache must reach memory before the controller uses the
     // page, and no dirty line may be evicted over its writes later.
