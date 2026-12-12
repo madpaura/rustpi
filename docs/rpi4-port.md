@@ -125,6 +125,24 @@ Pi 3's); 4 GB boards first.
   and the Video app are not yet checked; the HVS5 (video planes) is not driven: the Video app
   falls back to converting pictures itself.
 
+## HVS5 (not driven yet: groundwork)
+
+`brcm,bcm2711-hvs` at 0xfe400000 is `disabled` in the firmware's tree: the firmware runs it, and
+RustPi shows the plain firmware framebuffer (software cursor; the Video app converts pictures on
+the CPU). Read over JTAG on the bench board (1920x1080 on HDMI):
+
+- Channel 0 drives the screen: `DISPCTRL0` = 0x87800438 (enable, width in bits 28:16, height in
+  11:0; the Pi 3's HVS has the width in 23:12). `DISPLIST0` = `DISPLACT0` = word 4.
+- List memory starts at byte 0x4000 of the HVS window (0x2000 on the Pi 3).
+- The firmware's screen plane is 8 words (the Pi 3's is 7):
+  `0x4800d807` (valid, 8 words, unity, pixel order and alpha/RGB expansion, RGBA8888),
+  `0x00000000` (position), `0x4000fff0` (control word 2: alpha mode, 12-bit alpha 0xfff),
+  `0x04380780` (size), `0x020c0000` (context), `0xfe2b7000` (pointer, the 0xC0000000 alias),
+  `0xfe69aa00` (pointer context), `0x00001e00` (pitch 7680); then the end word 0x80000000.
+
+Driving it (`bcm2835_hvs.rs` for the HVS5) means new plane words for the screen, the cursor,
+scaled video and animation strips, and the Pi 4's PixelValve for flip completion.
+
 ## Card image
 
 `cargo xtask rpi4-image` writes `target/vibeos/<profile>/rustpi-rpi4b.img` and `.img.gz`: the
