@@ -169,6 +169,8 @@ struct Compositor {
     services: Option<Handle>,
     /// Capabilities `apps.conf` grants to launched commands.
     grants: Vec<options::Grant>,
+    /// Commands to start once the desktop is on screen (`/data/etc/autostart`).
+    autostart: Vec<alloc::string::String>,
     clients: Vec<Client>,
     decoder: input::Decoder,
     /// Present in flight: (start ns, includes a commit made after a key press).
@@ -262,6 +264,7 @@ fn main() -> i32 {
     };
     let t_setup = Instant::now().as_nanos();
     let (apps, grants) = options::load_apps();
+    let autostart = options::autostart(&apps);
     // The board's identity (raspberry, banana or none) and with it the default wallpaper.
     let identity = options::identity(process::args().skip(1));
     if let Some(i) = identity {
@@ -396,6 +399,7 @@ fn main() -> i32 {
         root,
         services,
         grants,
+        autostart,
         clients: Vec::new(),
         decoder: input::Decoder::default(),
         in_flight: None,
@@ -934,6 +938,13 @@ impl Compositor {
                     done / 1_000_000,
                     (done - self.start_ns) / 1_000_000
                 );
+                for command in core::mem::take(&mut self.autostart) {
+                    let hs = self.grant(&command);
+                    if let Some(pid) = launch(&command, &[], hs) {
+                        println!("compositor: autostart {}", command);
+                        self.eng.app_launched(done / 1_000_000, pid, &command);
+                    }
+                }
             }
         }
         if self.items[0].observed & signals::READABLE != 0 {
