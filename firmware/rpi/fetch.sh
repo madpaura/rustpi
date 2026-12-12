@@ -1,5 +1,5 @@
 #!/bin/sh
-# Downloads the Raspberry Pi 3 firmware files RustPi's card image needs, at pinned versions,
+# Downloads the Raspberry Pi 3 and 4 firmware files RustPi's card image needs, at pinned versions,
 # into this directory (boot/ and brcm/), and writes SHA256SUMS. Run once by a maintainer when
 # the pinned versions change; the files are committed (see README.md). Needs curl and sha256sum.
 set -eu
@@ -47,6 +47,11 @@ get "$rpi/fixup.dat" boot/fixup.dat
 get "$rpi/bcm2710-rpi-3-b.dtb" boot/bcm2710-rpi-3-b.dtb
 # The 3 B+ (experimental): the firmware picks this device tree by itself on that board.
 get "$rpi/bcm2710-rpi-3-b-plus.dtb" boot/bcm2710-rpi-3-b-plus.dtb
+# The Pi 4 (BCM2711): its GPU firmware and device tree (its bootloader is in the board's EEPROM,
+# so no bootcode.bin). The firmware picks start4.elf/fixup4.dat by itself on a Pi 4.
+get "$rpi/start4.elf" boot/start4.elf
+get "$rpi/fixup4.dat" boot/fixup4.dat
+get "$rpi/bcm2711-rpi-4-b.dtb" boot/bcm2711-rpi-4-b.dtb
 get "$rpi/overlays/disable-bt.dtbo" boot/overlays/disable-bt.dtbo
 get "$rpi/LICENCE.broadcom" boot/LICENCE.broadcom
 
@@ -82,6 +87,9 @@ check boot/start.elf 3023104
 check boot/fixup.dat 7381
 check boot/bcm2710-rpi-3-b.dtb 34731
 check boot/bcm2710-rpi-3-b-plus.dtb 35252
+check boot/start4.elf 2298912
+check boot/fixup4.dat 5510
+check boot/bcm2711-rpi-4-b.dtb 56407
 check boot/overlays/disable-bt.dtbo 1073
 check brcm/brcmfmac43430-sdio.bin 419798
 check brcm/BCM43430A1.hcd 30049
