@@ -96,6 +96,9 @@ pub enum Board {
     /// QEMU `raspi3b`: BCM2837, 4 Cortex-A53, 1 GiB, TCG only, no virtio; booted with a
     /// generated device tree (`rpi3.rs`).
     Rpi3,
+    /// QEMU `raspi4b`: BCM2711, 4 Cortex-A72, 2 GiB, TCG only, no virtio, no USB (no PCIe model);
+    /// booted with the firmware's device tree (`rpi4.rs`).
+    Rpi4,
 }
 
 impl Board {
@@ -103,6 +106,7 @@ impl Board {
         match v {
             "virt" => Some(Board::Virt),
             "rpi3" => Some(Board::Rpi3),
+            "rpi4" => Some(Board::Rpi4),
             _ => None,
         }
     }
@@ -336,9 +340,42 @@ impl QemuConfig {
         c
     }
 
+    /// `-M raspi4b`: fixed CPUs, TCG, the first serial (PL011) on stdio; QEMU has no PCIe model,
+    /// so no USB input.
+    fn command_rpi4(&self) -> Command {
+        let mut c = Command::new("qemu-system-aarch64");
+        c.env_remove("ANTHROPIC_API_KEY")
+            .env_remove("DEEPSEEK_API_KEY");
+        c.args(["-M", "raspi4b", "-nodefaults", "-no-reboot"]);
+        c.arg("-m").arg(format!("{}M", self.mem_mb));
+        c.args(["-serial", "stdio", "-monitor", "none"]);
+        match self.display {
+            Display::Headless => c.args(["-display", "none"]),
+            Display::Window if cfg!(target_os = "macos") => {
+                c.args(["-display", "cocoa,zoom-to-fit=off,zoom-interpolation=on"])
+            }
+            Display::Window => c.args(["-display", "default"]),
+        };
+        c.arg("-kernel").arg(&self.kernel);
+        if let Some(initrd) = &self.initrd {
+            c.arg("-initrd").arg(initrd);
+        }
+        if let Some(dtb) = &self.dtb {
+            c.arg("-dtb").arg(dtb);
+        }
+        if !self.append.is_empty() {
+            c.arg("-append").arg(&self.append);
+        }
+        c.args(&self.extra);
+        c
+    }
+
     pub fn command(&self) -> Command {
         if self.board == Board::Rpi3 {
             return self.command_rpi3();
+        }
+        if self.board == Board::Rpi4 {
+            return self.command_rpi4();
         }
         let mut c = Command::new("qemu-system-aarch64");
         // The host's API keys stay in xtask (the relay, `run --agent-key`): not in QEMU's

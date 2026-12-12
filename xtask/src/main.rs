@@ -34,6 +34,7 @@ mod qemu;
 mod qmp;
 mod relay;
 mod rpi3;
+mod rpi4;
 mod rpi3card;
 mod screenshot;
 mod ssh;
@@ -326,7 +327,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--board" => {
                 let v = val("--board")?;
                 o.board =
-                    Board::parse(&v).ok_or_else(|| format!("bad --board {v} (virt or rpi3)"))?;
+                    Board::parse(&v).ok_or_else(|| format!("bad --board {v} (virt, rpi3 or rpi4)"))?;
             }
             "--firmware" => o.firmware = Some(val("--firmware")?),
             "--gic" => o.gic = val("--gic")?.parse().map_err(|_| "bad --gic")?,
@@ -456,7 +457,7 @@ pub(crate) fn set_git_version(cmd: &mut Command, root: &Path) {
 /// Builds the kernel and returns the path of the bootable image.
 fn build(o: &Opts) -> Result<PathBuf, String> {
     let root = root();
-    if o.board == Board::Rpi3 {
+    if matches!(o.board, Board::Rpi3 | Board::Rpi4) {
         userland::WIFI_FIRMWARE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -614,7 +615,7 @@ fn image_cmd(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> QemuConfig {
-    let accel = if o.tcg || o.board == Board::Rpi3 {
+    let accel = if o.tcg || matches!(o.board, Board::Rpi3 | Board::Rpi4) {
         Accel::Tcg
     } else {
         Accel::detect()
@@ -630,7 +631,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
     }
     extra.extend(o.extra.iter().cloned());
     let kernel_dir = kernel.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let cmdline = if o.board == Board::Rpi3 {
+    let cmdline = if matches!(o.board, Board::Rpi3 | Board::Rpi4) {
         let a = format!("{append} net=off");
         cmdline(o, a.trim())
     } else {
@@ -662,11 +663,15 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         accel,
         smp: if o.board == Board::Rpi3 {
             rpi3::CPUS
+        } else if o.board == Board::Rpi4 {
+            rpi4::CPUS
         } else {
             o.smp
         },
         mem_mb: if o.board == Board::Rpi3 {
             rpi3::MEM_MB
+        } else if o.board == Board::Rpi4 {
+            rpi4::MEM_MB
         } else {
             o.mem_mb
         },
@@ -690,8 +695,13 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         bus: o.bus,
         rng: !o.no_rng,
         board: o.board,
-        dtb: (o.board == Board::Rpi3).then(|| {
-            rpi3::write_dtb(&kernel_dir).unwrap_or_else(|e| {
+        dtb: match o.board {
+            Board::Rpi3 => Some(rpi3::write_dtb(&kernel_dir)),
+            Board::Rpi4 => Some(rpi4::write_dtb(&kernel_dir)),
+            Board::Virt => None,
+        }
+        .map(|r| {
+            r.unwrap_or_else(|e| {
                 eprintln!("xtask: {e}");
                 std::process::exit(1)
             })
@@ -1221,6 +1231,9 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     let mut o = o.clone();
     if o.board == Board::Rpi3 {
         check_rpi3(&o)?;
+        o.no_disk = true;
+    }
+    if o.board == Board::Rpi4 {
         o.no_disk = true;
     }
     if !o.tz_given

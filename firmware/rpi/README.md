@@ -1,7 +1,8 @@
-# Raspberry Pi 3 firmware
+# Raspberry Pi 3 and 4 firmware
 
 Closed-source files from Broadcom, Cypress and Raspberry Pi that a Raspberry Pi 3 Model B (and,
-experimentally, a Model B+: `docs/rpi3-b-plus.md`) needs
+experimentally, a Model B+: `docs/rpi3-b-plus.md`) and a Raspberry Pi 4 Model B (port in
+progress: `docs/rpi4-port.md`) need
 and that RustPi cannot replace. They are committed here, unmodified, so that `cargo xtask
 rpi3-image` works from a fresh clone with no downloads. They are **not** part of RustPi's own
 code (which uses no third-party code at all) and are not covered by its MIT licence: each set
@@ -17,6 +18,8 @@ comes with its own licence, which allows redistribution.
 | `boot/bcm2710-rpi-3-b-plus.dtb` | **Model B+** (experimental): its device tree, which the firmware picks by itself on that board | raspberrypi/firmware `1.20260915` | GPL-2.0, as above |
 | `brcm/brcmfmac43455-sdio.bin`, `.clm_blob`, `brcm/brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt` | **Model B+**: the CYW43455's WiFi firmware, regulatory data and the B+'s calibration | linux-firmware `20261124`, `cypress/cyfmac43455-sdio.*` and `brcm/` | `brcm/LICENCE.cypress` |
 | `brcm/BCM4345C0.hcd` | **Model B+**: its Bluetooth half's patch | RPi-Distro/bluez-firmware `924fde7` | `brcm/LICENCE.cypress` |
+| `boot/start4.elf`, `boot/fixup4.dat` | **Pi 4**: its GPU firmware (the bootloader is in the board's EEPROM: no `bootcode.bin`); the firmware picks these by itself on a Pi 4 | raspberrypi/firmware `1.20260915` | `boot/LICENCE.broadcom` |
+| `boot/bcm2711-rpi-4-b.dtb` | **Pi 4**: its device tree | the same | GPL-2.0, as above |
 
 Where they go: the `boot/` files onto the card's boot partition (`cargo xtask rpi3-image`,
 `rpi3-sd`); the `brcm/` files into the system image at `/lib/firmware/brcm/` (any Pi build).
