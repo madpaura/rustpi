@@ -246,7 +246,7 @@ pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// The Pi 3's WiFi chip (BCM43430) firmware, installed at `/lib/firmware/brcm/` in the image:
 /// the firmware, its regulatory data (CLM) and the Pi 3 Model B's radio calibration (NVRAM).
-/// From the repository's `firmware/rpi3/brcm` (committed, pinned: see its README.md), else
+/// From the repository's `firmware/rpi/brcm` (committed, pinned: see its README.md), else
 /// `VIBEOS_WIFI_FIRMWARE=DIR` when set, else the build host's `/lib/firmware/brcm` (`.zst` files
 /// are decompressed with the host's `zstd`). Missing files: a warning, and no WiFi.
 ///
@@ -257,7 +257,7 @@ pub static WIFI_FIRMWARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// And the same set for the Pi 3 Model B+'s CYW43455 (experimental: the kernel picks by chip
 /// and board), its calibration installed as `brcmfmac43455-sdio.txt`.
 fn wifi_firmware(files: &mut Vec<(String, Vec<u8>)>) {
-    let committed = crate::root().join("firmware").join("rpi3").join("brcm");
+    let committed = crate::root().join("firmware").join("rpi").join("brcm");
     let base = std::env::var_os("VIBEOS_WIFI_FIRMWARE")
         .map(PathBuf::from)
         .or_else(|| {

@@ -7,7 +7,7 @@
 #   run's artifact, publishes nothing.
 #
 # One image per Pi model (`rustpi-X.Y.Z-rpi3b.img.gz` today; other boards get their own file
-# later). Everything the build needs is in the repository (the Pi's firmware: firmware/rpi3),
+# later). Everything the build needs is in the repository (the Pi's firmware: firmware/rpi),
 # so nothing is downloaded but the Rust toolchain. The image's HTTPS trust store comes from the
 # runner's CA bundle (Ubuntu's /etc/ssl/certs/ca-certificates.crt).
 name: Release
@@ -50,7 +50,7 @@ jobs:
           rustc --version
 
       - name: Firmware files
-        working-directory: firmware/rpi3
+        working-directory: firmware/rpi
         run: sha256sum -c SHA256SUMS
 
       - name: Raspberry Pi 3 B image
