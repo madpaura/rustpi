@@ -186,7 +186,12 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              `cargo test -p video`); and H.265 MP4 (Main, Main 10) on the Pi 4's
                              HEVC block (`user/video/src/hevc.rs`: the session's DPB slots over a growing pool of
                              SAND buffers shown on video planes; the app links vibe-hevc-rpi, so `/bin/video` is
-                             GPL-2.0-or-later as a whole)
+                             GPL-2.0-or-later as a whole); `cctv` (personal branch `cctv`, not for
+                             upstream) is a camera wall for IP cameras: RTSP/H.264 live view of several cameras
+                             in one window (a video slot each), ONVIF pan/tilt, presets, motion events,
+                             discovery, sound (G.711), snapshots, encrypted backups; its protocol half is a
+                             host-tested library (`cargo test -p cctv`), cameras in /data/etc/cctv.conf, passwords
+                             in the secret store (launcher "CCTV", capabilities `media secrets`)
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input,
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi/                the Raspberry Pis' firmware files (see rule 1): boot/ onto the card, brcm/ into the system
@@ -221,9 +226,10 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              H.265 block; the Amlogic boards' video decoder, `VDEC_OPEN`) — the Video,
                              Hardware encoder, H.265 check and Settings entries (a resource handle with
                              `MEDIA`); `secrets` uses the
-                             protected secret store — the Agent entry only (a separate resource
+                             protected secret store — the Agent entry (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
-                             program it starts, `vibe_rt::secret::take_for_launch`))
+                             program it starts, `vibe_rt::secret::take_for_launch`) and, on the `cctv`
+                             branch, CCTV (camera passwords))
 ```
 
 Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for

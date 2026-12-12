@@ -172,8 +172,9 @@ mod tests {
             .filter(|g| g.caps & caps::SECRETS != 0)
             .map(|g| (g.command.as_str(), g.caps))
             .collect();
-        // Exactly the Agent entry, and nothing else rides along with it.
-        assert_eq!(with, [("/bin/terminal /bin/agent", caps::SECRETS)]);
+        // The Agent entry, with nothing else riding along with it; and (personal branch) the
+        // CCTV app, which keeps camera passwords there and needs the decoder.
+        assert_eq!(with, [("/bin/terminal /bin/agent", caps::SECRETS), ("/bin/cctv", caps::SECRETS | caps::MEDIA)]);
         assert_eq!(Apps::caps_of(&a.grants, "/bin/terminal"), 0);
         assert_eq!(Apps::caps_of(&a.grants, "/bin/agent"), 0);
         assert_eq!(Apps::caps_of(&a.grants, "/bin/terminal /bin/agent "), 0);
@@ -194,7 +195,7 @@ mod tests {
     fn the_shipped_list_keeps_system_apps_single() {
         let a = parse(include_str!("../../../assets/etc/apps.conf"));
         let single: Vec<&str> = a.entries.iter().filter(|e| e.single).map(|e| e.command.as_str()).collect();
-        assert_eq!(single, ["/bin/about", "/bin/monitor", "/bin/settings", "/bin/terminal /bin/wifi", "/bin/terminal /bin/bt", "/bin/benchmark"]);
+        assert_eq!(single, ["/bin/about", "/bin/monitor", "/bin/settings", "/bin/terminal /bin/wifi", "/bin/terminal /bin/bt", "/bin/cctv", "/bin/benchmark"]);
     }
 
     #[test]
