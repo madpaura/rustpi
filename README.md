@@ -286,6 +286,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
+| 0.9.1 | USB-stick boot confirmed on the Model B; video controls over the picture, the picture in step with resize drags, no flicker, several videos per window; desktop accent colour; experimental window animations on the display's planes; Banana Pi BPI-M5 / BPI-M2 Pro (work in progress); UDP reassembly; apps started with the desktop (`/data/etc/autostart`) |
 | 0.9.0 | USB-stick and network boot; desktop in 1.8 s; WiFi and wired icons in the top bar (WiFi on/off); CPU clock on demand, power warning; SD card by DMA; header PWM, I2C, SPI, UART; USB serial adapters; clock chip; hardware H.264/JPEG encoding, JPEG wallpapers; LEDs, power button; Pi 3 B+ (experimental) |
 | 0.8.0 | Bay desktop (top bar, app dock, menus, Control Centre, app icons, frosted glass); Ember wallpaper; GPIO for programs (`gpio`, `vibe_rt::gpio`) |
 | 0.7.1 | the desktop in 2.6 s; JTAG cards; gdb leaves the Pi running |
