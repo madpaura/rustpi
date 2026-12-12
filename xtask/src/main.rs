@@ -960,6 +960,28 @@ fn netboot_cmd(args: &[String], board: Board) -> Result<ExitCode, String> {
             Some(std::net::Ipv4Addr::from(u32::from(ip) & mask))
         })
         .ok_or_else(|| format!("{iface} has no IPv4 address"))?;
+    if board == Board::Rpi4 {
+        // The Pi 4's EEPROM can name the TFTP server (TFTP_IP): the router's DHCP gives the
+        // address, nothing has to answer its broadcasts (which some routers keep off WiFi).
+        let ip = addr
+            .split_whitespace()
+            .skip_while(|w| *w != "inet")
+            .nth(1)
+            .and_then(|c| c.split_once('/'))
+            .map(|(a, _)| a.to_string())
+            .unwrap_or_default();
+        eprintln!(
+            "xtask: with TFTP_IP={ip} in the Pi 4's EEPROM, serve them over TFTP alone (root for port 69; \
+             Ctrl-C stops it):"
+        );
+        let user = std::env::var("USER").unwrap_or_else(|_| String::from("nobody"));
+        println!(
+            "sudo dnsmasq --no-daemon --port=0 --interface={iface} --bind-dynamic --user={user} \\\n  \
+             --enable-tftp --tftp-single-port --tftp-root={}",
+            dir.display()
+        );
+        eprintln!("xtask: without TFTP_IP, proxy DHCP answers the Pi's broadcasts instead:");
+    }
     eprintln!("xtask: serve them (root needed for DHCP and TFTP ports; Ctrl-C stops it):");
     // dnsmasq then runs as this user: the files are under the home directory, which its own
     // unprivileged user may not be able to read.

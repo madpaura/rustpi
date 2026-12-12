@@ -42,6 +42,24 @@ Pi 3's); 4 GB boards first.
   every firmware call fails (no clock, no framebuffer: "display: none"). `DmaBuf` must allocate
   below the bus's limit.
 
+## Network boot (the development loop)
+
+`cargo xtask rpi4-netboot --serial a9345682` builds the kernel and system image into
+`target/vibeos/release/tftp-rpi4` (with the board's serial-number directory) and prints the
+`dnsmasq` command that serves it; `cargo xtask rpi4-jtag reset` then reboots the board into it,
+and `rpi4-jtag log` reads the kernel's log (JTAG stays enabled in the netboot `config.txt`).
+
+The bench board's EEPROM (set from Raspberry Pi OS with `rpi-eeprom-config --apply`; the
+original is `vibeos-eeprom-boot.conf.orig` on the card): `BOOT_ORDER=0xf12` (network, then the SD
+card), `DHCP_TIMEOUT=5000`, a fixed address and the TFTP server (`CLIENT_IP=192.168.68.111`,
+`SUBNET`, `GATEWAY`, `TFTP_IP=192.168.68.100`, the PC). Why fixed: the PC is on WiFi and the
+router does not pass the Pi's DHCP broadcasts from its wired ports to WiFi (proxy DHCP never
+heard them), and with the router's DHCP the bootloader gave up within its timeout. With no
+TFTP server running, the board boots the SD card (the JTAG stub) about 5 s later.
+
+TFTP is one block per round trip: over WiFi the 15 MiB system image takes about 46 s, a whole
+cycle about a minute (JTAG: about 4 minutes). A wired PC would be several times faster.
+
 ## Priorities
 
 P0: boots to a kernel log. P1: a usable desktop (storage, USB input, display, Ethernet).
