@@ -18,6 +18,30 @@ Pi 3's); 4 GB boards first.
 - QEMU 10 has a `raspi4b` machine (revision 1.5): GIC-400, timer, UART, mailbox; useful for the
   first milestone and for CI.
 
+## What the board showed (M0, 2026-12-12)
+
+- **RustPi boots on the Pi 4 over JTAG** (`cargo xtask rpi4-jtag boot --system`): 3903 MiB of RAM
+  (both of the firmware's ranges: below the 1 GiB hole and 3 GiB above it), the GIC-400 with 256
+  lines, the generic timer at 54 MHz, 4 CPUs through the spin table, init and the shell.
+  The same kernel boots QEMU `raspi4b` to the desktop (`cargo xtask run --board rpi4`).
+- Two kernel fixes were needed: the interrupt controller is the one the root's
+  `interrupt-parent` names (the BCM2711 tree keeps a BCM2836 local controller node), and the GIC's
+  registers go through `/soc`'s `ranges` (bus 0x40041000 = physical 0xff841000).
+- **The firmware starts a kernel in 64-bit mode only if it looks like one:** Raspberry Pi OS's
+  `start4.elf` started a bare stub, and one with a minimal arm64 header (4 KiB image size in a
+  104-byte file), in AArch32 Hyp mode despite `arm_64bit=1` (a 32-bit armstub at 0). With a
+  header like the kernel's (image size = file size, flags 0xa) and our pinned firmware it starts
+  in AArch64, at the 2 MiB-aligned 0x200000 whatever `kernel_address` says.
+- The JTAG stub lives on the Raspberry Pi OS card, next to its files (`rpi4-jtag card`,
+  `vibeos-card.sh BOOTDIR jtag|rpios`), with vibeOS's own `start4.elf`/`fixup4.dat`/device tree
+  through `start_file`/`fixup_file`/`device_tree`.
+- JTAG at 1 MHz (4 MHz gives sticky DAP errors on flying leads): loading kernel + system image
+  (16.8 MiB) takes about 230 s.
+- **Next blocker (M1): DMA address limits.** `/soc`'s `dma-ranges` maps only the first 1 GiB for
+  the VideoCore and the legacy DMA masters; the mailbox's request buffer landed at 0xfaf3a000, so
+  every firmware call fails (no clock, no framebuffer: "display: none"). `DmaBuf` must allocate
+  below the bus's limit.
+
 ## Priorities
 
 P0: boots to a kernel log. P1: a usable desktop (storage, USB input, display, Ethernet).
@@ -107,7 +131,7 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
 
 | | Goal | Contents |
 |---|---|---|
-| M0 | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
+| M0 (done) | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
 | M1 | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
 | M2 | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
 | M3 | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |

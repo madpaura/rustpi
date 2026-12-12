@@ -43,6 +43,96 @@ pub fn write_dtb(dir: &Path) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Where the firmware puts the JTAG stub: a 64-bit image with this header goes 2 MiB aligned
+/// (`kernel_address=0x80000` was ignored on the bench board), the address the config also names.
+pub const STUB_ADDR: u64 = 0x20_0000;
+/// The stub's parking code, after its 64-byte arm64 Image header.
+const STUB_CODE: u64 = STUB_ADDR + 0x40;
+/// The stub stores the device tree address the firmware gave it (`x0`) here.
+pub const STUB_DTB_SLOT: u64 = STUB_CODE + 0x18;
+/// `VIBESTUB`, so the JTAG side knows the parked core is in our stub.
+pub const STUB_MAGIC_ADDR: u64 = STUB_CODE + 0x20;
+/// The stub's wait loop (`wfe; b .-4`).
+pub const STUB_LOOP: core::ops::Range<u64> = STUB_CODE + 0xc..STUB_CODE + 0x14;
+
+/// Size of the Pi 4's stub file, which its header declares as the image size.
+const STUB_SIZE: usize = 0x1_0000;
+
+/// The Pi 4's JTAG parking stub: the Pi 3's (`rpi3::jtag_stub`) behind an arm64 Image header
+/// like the kernel's (`text_offset` 0, flags 0xa: little-endian, 4 KiB pages, anywhere), padded
+/// to the image size the header declares. Raspberry Pi OS's Pi 4 firmware started the bare
+/// stub (no header), and then one with a minimal header (image size 4 KiB in a 104-byte file),
+/// in 32-bit mode despite `arm_64bit=1`: a 32-bit armstub at 0, core 0 in AArch32 Hyp mode.
+pub fn jtag_stub() -> Vec<u8> {
+    let mut v = Vec::with_capacity(STUB_SIZE);
+    v.extend_from_slice(&0x1400_0010u32.to_le_bytes()); // b +0x40 (past the header)
+    v.extend_from_slice(&0xd503_201fu32.to_le_bytes()); // nop
+    v.extend_from_slice(&0u64.to_le_bytes()); // text_offset
+    v.extend_from_slice(&(STUB_SIZE as u64).to_le_bytes()); // image_size
+    v.extend_from_slice(&0xau64.to_le_bytes()); // flags
+    v.extend_from_slice(&[0; 24]); // res2..res4
+    v.extend_from_slice(b"ARM\x64");
+    v.extend_from_slice(&[0; 4]); // res5
+    v.extend_from_slice(&crate::rpi3::jtag_stub());
+    v.resize(STUB_SIZE, 0);
+    v
+}
+
+/// `config.txt` of the JTAG stub on a card shared with Raspberry Pi OS (`rpi4-jtag card`): the
+/// firmware enables the JTAG pins, loads the device tree and the system image, and parks core 0
+/// in the stub; `cargo xtask rpi4-jtag boot` does the rest.
+pub const CONFIG_TXT_JTAG_ALONGSIDE: &str = "\
+# vibeOS (RustPi) JTAG stub on a Raspberry Pi 4 card shared with Raspberry Pi OS: the firmware
+# enables the JTAG pins, loads the device tree and the system image and parks core 0 in the stub;
+# cargo xtask rpi4-jtag boot does the rest. Back to Raspberry Pi OS: vibeos-card.sh BOOTDIR rpios.
+# The GPU firmware and device tree are vibeOS's own (firmware/rpi, pinned), not Raspberry Pi OS's.
+start_file=vibeos-start4.elf
+fixup_file=vibeos-fixup4.dat
+device_tree=vibeos-bcm2711-rpi-4-b.dtb
+arm_64bit=1
+enable_jtag_gpio=1
+kernel=vibeos-jtagstub.img
+kernel_address=0x200000
+initramfs vibeos-system.img followkernel
+cmdline=cmdline-vibeos.txt
+enable_uart=1
+dtoverlay=disable-bt
+gpu_mem=128
+";
+
+/// Writes the JTAG stub's files for a card shared with Raspberry Pi OS into `out` (its mounted
+/// boot partition, or a directory to copy from): the stub, its `config.txt` as
+/// `config-vibeos-jtag.txt`, the command line, `system.img` and `vibeos-card.sh`, which switches
+/// the card between them and Raspberry Pi OS. Nothing of Raspberry Pi OS is overwritten.
+pub fn write_jtag_card(out: &Path, system: &Path, cmdline: &str) -> Result<(), String> {
+    let w = |name: &str, data: &[u8]| {
+        std::fs::write(out.join(name), data).map_err(|e| format!("{}: {e}", out.join(name).display()))
+    };
+    w("vibeos-jtagstub.img", &jtag_stub())?;
+    w("config-vibeos-jtag.txt", CONFIG_TXT_JTAG_ALONGSIDE.as_bytes())?;
+    w("cmdline-vibeos.txt", format!("{cmdline}\n").as_bytes())?;
+    std::fs::copy(system, out.join("vibeos-system.img"))
+        .map_err(|e| format!("{} -> vibeos-system.img: {e}", system.display()))?;
+    let fw = root().join("firmware/rpi/boot");
+    for f in ["start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb"] {
+        std::fs::copy(fw.join(f), out.join(format!("vibeos-{f}")))
+            .map_err(|e| format!("{} -> vibeos-{f}: {e}", fw.join(f).display()))?;
+    }
+    let script = crate::rpi3::CARD_SCRIPT
+        .replace("Raspberry Pi 3 card", "Raspberry Pi card")
+        .replace("cargo xtask rpi3-jtag boot", "cargo xtask rpi3-jtag/rpi4-jtag boot");
+    w("vibeos-card.sh", script.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            out.join("vibeos-card.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        );
+    }
+    Ok(())
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
@@ -51,6 +141,17 @@ fn root() -> PathBuf {
 mod tests {
     use super::*;
     use vibe_fdt::Fdt;
+
+    #[test]
+    fn jtag_stub_has_an_arm64_header_and_the_pi3_layout_behind_it() {
+        let s = jtag_stub();
+        assert_eq!(&s[0x38..0x3c], b"ARM\x64");
+        assert_eq!(u32::from_le_bytes(s[0..4].try_into().unwrap()), 0x1400_0010);
+        let off = |a: u64| (a - STUB_ADDR) as usize;
+        assert_eq!(&s[off(STUB_MAGIC_ADDR)..off(STUB_MAGIC_ADDR) + 8], crate::rpi3::STUB_MAGIC);
+        assert_eq!(off(STUB_DTB_SLOT) - 0x40, (crate::rpi3::STUB_DTB_SLOT - crate::rpi3::STUB_ADDR) as usize);
+        assert_eq!(STUB_LOOP.start - STUB_CODE, crate::rpi3::STUB_LOOP.start - crate::rpi3::STUB_ADDR);
+    }
 
     #[test]
     fn console_is_the_pl011_and_the_gic_is_the_root_controller() {
