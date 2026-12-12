@@ -383,6 +383,8 @@ pub struct VideoOut {
     pub client: ClientId,
     /// The client's window id.
     pub window: u32,
+    /// Which of the window's videos.
+    pub slot: u8,
     /// The client's buffer number.
     pub index: u8,
     /// On screen (inside it).

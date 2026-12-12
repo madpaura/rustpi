@@ -308,6 +308,8 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
     let mut pcm: Vec<i16> = Vec::new();
     let mut errors = 0u32;
     let (mut underruns, mut stalls) = (0u32, 0u32);
+    // The last position the output reported (see the clock below).
+    let mut last_heard = i64::MIN;
     let restart = |at_us: i64, out: &mut Output, dec: &mut vibe_aac::Decoder| {
         let _ = out.stop();
         dec.reset();
@@ -334,8 +336,15 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
         }
         let heard_us =
             seg_us + ((out.played_frames() - seg_played) * 1_000_000 / rate as u64) as i64;
+        // All the sound written: the output plays what it holds, then has nothing left (not a
+        // stall to restart).
+        let done = next >= track.samples.len() && pcm.is_empty();
         let mut jump = seek;
-        if jump.is_none() && !paused && check_output(&mut out, &mut underruns, &mut stalls) {
+        if jump.is_none()
+            && !paused
+            && !done
+            && check_output(&mut out, &mut underruns, &mut stalls)
+        {
             jump = Some(heard_us);
         }
         if want_pause != paused {
@@ -360,12 +369,16 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
                 let _ = out.start();
             }
             shared.state.lock().audio_clock = Some((us, Instant::now()));
+            last_heard = us;
             continue;
         }
-        if !paused {
+        // The clock follows the output. Once the sound is over the output stops counting: the
+        // clock then runs on by itself from the last sound heard, so pictures after it (a sound
+        // track a little shorter than the pictures) still come due and the end is reached.
+        if !paused && (!done || heard_us > last_heard) {
             shared.state.lock().audio_clock = Some((heard_us, Instant::now()));
+            last_heard = heard_us;
         }
-        let done = next >= track.samples.len() && pcm.is_empty();
         if paused || done {
             let mut s = shared.state.lock();
             if s.audio_seek.is_none() && !s.quit && s.paused == paused {

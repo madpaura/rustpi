@@ -1210,23 +1210,32 @@ impl Engine {
     /// animating), each clipped to its content and the screen, with the matching part of the
     /// picture (even coordinates, as I420 wants).
     pub fn video_out(&self, max: usize) -> Vec<crate::VideoOut> {
-        let mut v: Vec<crate::VideoOut> = self.wins.iter().rev().filter_map(|w| self.win_video(w)).take(max).collect();
+        let mut v: Vec<crate::VideoOut> = Vec::new();
+        for w in self.wins.iter().rev() {
+            // Within a window, slots from the last: the list is reversed below.
+            for o in self.win_videos(w).into_iter().rev() {
+                if v.len() == max {
+                    break;
+                }
+                v.push(o);
+            }
+        }
         v.reverse();
         v
     }
 
-    fn win_video(&self, w: &crate::window::Window) -> Option<crate::VideoOut> {
+    fn win_videos(&self, w: &crate::window::Window) -> Vec<crate::VideoOut> {
         let screen = Rect::new(0, 0, self.screen.w, self.screen.h);
-        {
-            let v = w.video?;
-            if !w.drawn() || w.minimized || w.dying || w.anim.is_some() || w.geo.is_some() {
-                return None;
-            }
-            let content = w.content_rect(&self.look);
-            let area = w.video_area().unwrap_or(v.area).translate(content.x, content.y);
+        if w.videos.is_empty() || !w.drawn() || w.minimized || w.dying || w.anim.is_some() || w.geo.is_some() {
+            return Vec::new();
+        }
+        let content = w.content_rect(&self.look);
+        let mut out = Vec::new();
+        for v in &w.videos {
+            let area = w.video_area(v, &self.look).translate(content.x, content.y);
             let vis = area.intersect(&content).intersect(&screen);
             if vis.w < 4 || vis.h < 4 {
-                return None;
+                continue;
             }
             let (c, a) = (v.crop, area);
             let sx = |x: i32| c.x as i64 + (x - a.x) as i64 * c.w as i64 / a.w.max(1) as i64;
@@ -1235,8 +1244,9 @@ impl Engine {
             let (x0, y0) = (even(sx(vis.x)), even(sy(vis.y)));
             let (x1, y1) = (even(sx(vis.right()) + 1), even(sy(vis.bottom()) + 1));
             let crop = Rect::new(x0, y0, (x1 - x0).max(2), (y1 - y0).max(2));
-            Some(crate::VideoOut { client: w.client, window: w.cid, index: v.index, dst: vis, crop })
+            out.push(crate::VideoOut { client: w.client, window: w.cid, slot: v.slot, index: v.index, dst: vis, crop });
         }
+        out
     }
 
     /// The focused window as `(client, window id)`.

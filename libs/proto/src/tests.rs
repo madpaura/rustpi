@@ -60,7 +60,8 @@ fn requests() -> Vec<Request> {
             pitches: [1920, 960, 960],
             bt709: true,
         },
-        Request::VideoShow { window: 3, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
+        Request::VideoShow { window: 3, slot: 0, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
+        Request::VideoShow { window: 3, slot: MAX_VIDEO_SLOTS - 1, index: MAX_VIDEO_BUFFERS - 1, area: Rect::new(4, 4, 640, 360), crop: Rect::new(0, 0, 1280, 720) },
         Request::VideoStop { window: 3 },
     ]
 }
@@ -501,6 +502,13 @@ fn video_buffer_index_and_handles_are_checked() {
     let mut b = Vec::new();
     Request::VideoQuery.encode(&mut b, &mut h).unwrap();
     assert!(Request::decode(&b, &[1]).is_err());
+    // A slot past the limit is refused.
+    let mut b = Vec::new();
+    let show = Request::VideoShow { window: 1, slot: 0, index: 0, area: Rect::new(0, 0, 2, 2), crop: Rect::new(0, 0, 2, 2) };
+    show.encode(&mut b, &mut h).unwrap();
+    assert!(Request::decode(&b, &[]).is_ok());
+    b[6] = MAX_VIDEO_SLOTS;
+    assert_eq!(Request::decode(&b, &[]), Err(DecodeError::BadValue));
 }
 
 #[test]

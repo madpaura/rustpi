@@ -513,9 +513,14 @@ impl Compositor {
             self.eng.tick(now);
             // The video planes move with the frame that shows their windows' new places: while
             // a frame waits (the last one not on screen yet, or the frame interval), a moved
-            // window's picture would run ahead of it (a drag).
+            // window's picture would run ahead of it (a drag). New pictures go up at once, in
+            // the places on screen (before a frame that may take a while to draw): a client
+            // gives a picture's buffer back to its decoder once a newer one has been shown for
+            // a while, and the display must not be showing it then (a resize drag kept the
+            // planes a picture or two behind, showing buffers being decoded into).
+            self.sync_video(false);
             if self.frame(now) {
-                self.sync_video();
+                self.sync_video(true);
             }
             self.flush_outputs(now);
             let requested = self.arm_timer(now_ns);
@@ -746,9 +751,20 @@ impl Compositor {
     }
 
     /// Puts what the engine wants on the display's video planes, when that changed.
-    fn sync_video(&mut self) {
-        let want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
-        let anim = if self.anim.is_some() { self.eng.anim_planes() } else { Vec::new() };
+    /// `places`: the windows' places on screen too (with a presented frame), else only their
+    /// pictures (the places already on the display kept; new videos and animations wait).
+    fn sync_video(&mut self, places: bool) {
+        let mut want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
+        let anim = if self.anim.is_some() && places { self.eng.anim_planes() } else { self.anim_last.clone() };
+        if !places {
+            let mut shown = self.video.clone();
+            for v in &mut shown {
+                if let Some(w) = want.iter().find(|w| w.client == v.client && w.window == v.window && w.slot == v.slot) {
+                    v.index = w.index;
+                }
+            }
+            want = shown;
+        }
         if want == self.video && anim == self.anim_last {
             return;
         }

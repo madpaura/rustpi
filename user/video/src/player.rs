@@ -27,8 +27,9 @@ const BUSY: &str = "The hardware decoder is out of memory: too many videos playi
 
 /// Pictures decoded ahead of the one on screen.
 const QUEUE: usize = 4;
-/// Zero copy: shared picture buffers (queued, on screen, the one before, the decoder's).
-const POOL: usize = 8;
+/// Zero copy: shared picture buffers (queued, on screen, up to four it replaced, the
+/// decoder's two).
+const POOL: usize = 11;
 
 /// A decoded picture (I420) and when to show it.
 pub struct Frame {

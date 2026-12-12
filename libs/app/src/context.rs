@@ -312,28 +312,43 @@ impl<M: Clone + 'static> Context<M> {
 
     /// Shows buffer `index` scaled into `area` of the window (physical pixels, content
     /// coordinates), `crop` being the part of the picture: the compositor makes that area
-    /// transparent and the display shows the picture there, under the desktop.
+    /// transparent and the display shows the picture there, under the desktop. The window's
+    /// video slot 0 (see [`Context::video_show_in`]).
     pub fn video_show(&self, index: u8, area: vibe_gfx::Rect, crop: vibe_gfx::Rect) {
+        self.video_show_in(0, index, area, crop);
+    }
+
+    /// Like [`Context::video_show`] for the window's video `slot` (below
+    /// [`vibe_proto::MAX_VIDEO_SLOTS`]): a window shows several videos at once, each on its
+    /// own display plane (a camera wall). Buffer numbers are shared by all slots.
+    pub fn video_show_in(&self, slot: u8, index: u8, area: vibe_gfx::Rect, crop: vibe_gfx::Rect) {
         let mut i = self.inner.borrow_mut();
         let window = i.window;
         let p = |r: vibe_gfx::Rect| vibe_proto::Rect::new(r.x, r.y, r.w, r.h);
         i.outbox.push(Request::VideoShow {
             window,
+            slot,
             index,
             area: p(area),
             crop: p(crop),
         });
     }
 
-    /// Hides the window's video but keeps its buffers registered (a `VideoShow` with an empty
-    /// area): the window's own pixels show there again, for instance a dialog drawn over the
-    /// picture. The next [`Context::video_show`] brings the picture back.
+    /// Hides the window's video (slot 0) but keeps its buffers registered (a `VideoShow` with
+    /// an empty area): the window's own pixels show there again, for instance a dialog drawn
+    /// over the picture. The next [`Context::video_show`] brings the picture back.
     pub fn video_hide(&self) {
+        self.video_hide_in(0);
+    }
+
+    /// Like [`Context::video_hide`] for video `slot`.
+    pub fn video_hide_in(&self, slot: u8) {
         let mut i = self.inner.borrow_mut();
         let window = i.window;
         let r = vibe_proto::Rect::new(0, 0, 0, 0);
         i.outbox.push(Request::VideoShow {
             window,
+            slot,
             index: 0,
             area: r,
             crop: vibe_proto::Rect::new(0, 0, 1, 1),

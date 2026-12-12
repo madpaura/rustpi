@@ -1,6 +1,7 @@
 //! Window state, frame geometry, hit testing and the cached title bar.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use vibe_gfx::{draw_text_elided, measure, Canvas, Color, GlyphCache, Path, Point, PointF, Radii, Rect, Size, Surface, TextStyle};
 use vibe_proto::{CursorShape, Edges, WindowKind, WindowStates};
@@ -138,28 +139,49 @@ pub(crate) struct Window {
     pub seq: u32,
     /// How far its shadow reaches beyond the frame ([`Look::reach`]).
     pub reach: i32,
-    /// Video shown in the window on the display's video plane ([`vibe_proto::Request::VideoShow`]).
-    pub video: Option<WinVideo>,
-    /// After a mode change (fullscreen, maximize, back), until the client draws at the new
-    /// size: where the picture goes meanwhile (content coordinates). The client's own area is
-    /// for its old size: the picture would sit small in a corner, or stretch over its controls.
-    pub video_refit: Option<Rect>,
-    /// The content size and video area before the last mode change: the place the picture
-    /// takes again when the window comes back to that size.
-    pub video_before: Option<(Size, Rect)>,
-    /// Where the stored pixels keep the client's alpha (content coordinates): its video area
-    /// when it last committed. There they are drawn as they are, over the video plane (the
+    /// Videos shown in the window on the display's video planes
+    /// ([`vibe_proto::Request::VideoShow`]), one per slot, in slot order.
+    pub videos: Vec<WinVideo>,
+    /// Where the stored pixels keep the client's alpha (content coordinates): its video areas
+    /// when it last committed. There they are drawn as they are, over the video planes (the
     /// app's controls); everywhere else they are made opaque.
-    pub video_alpha: Rect,
+    pub video_alpha: Vec<Rect>,
 }
 
 impl Window {
-    /// Where the window's video shows (content coordinates): the client's area, or during a
-    /// mode change [`Window::video_refit`].
-    pub(crate) fn video_area(&self) -> Option<Rect> {
-        let v = self.video?;
-        Some(self.video_refit.unwrap_or(v.area))
+    /// Where video `v` shows (content coordinates): the client's area, during a mode change
+    /// [`WinVideo::refit`], and while the window has a size the client has not drawn at yet
+    /// [`Window::video_resized`].
+    pub(crate) fn video_area(&self, v: &WinVideo, look: &Look) -> Rect {
+        v.refit.or_else(|| self.video_resized(v, look)).unwrap_or(v.area)
     }
+
+    /// The window's video areas are interim (a mode change or a size the client has not drawn
+    /// at): the client's pixels there are for another layout, so none of them are kept.
+    pub(crate) fn video_interim(&self, look: &Look) -> bool {
+        self.videos.iter().any(|v| v.refit.is_some() || self.video_resized(v, look).is_some())
+    }
+
+    /// While the content's size differs from the client's last pixels (a resize drag: the
+    /// client is a configure and a redraw behind the frame), video `v`'s area scaled to the
+    /// new size, the picture's shape kept. The picture then follows the frame every frame
+    /// instead of jumping each time the client catches up.
+    pub(crate) fn video_resized(&self, v: &WinVideo, look: &Look) -> Option<Rect> {
+        let (old, new) = (self.pixels.size(), self.content_size(look));
+        if old == new || old.w <= 0 || old.h <= 0 || v.area.is_empty() {
+            return None;
+        }
+        Some(scale_area(v.area, v.crop, old, new))
+    }
+}
+
+/// `area` (in content of size `old`) scaled to content of size `new`, the picture (`crop`'s
+/// shape) letterboxed in the result.
+pub(crate) fn scale_area(area: Rect, crop: Rect, old: Size, new: Size) -> Rect {
+    let sx = |x: i32| (x as i64 * new.w as i64 / old.w.max(1) as i64) as i32;
+    let sy = |y: i32| (y as i64 * new.h as i64 / old.h.max(1) as i64) as i32;
+    let r = Rect::from_ltrb(sx(area.x), sy(area.y), sx(area.right()), sy(area.bottom()));
+    letterbox(crop, r.size()).translate(r.x, r.y)
 }
 
 /// The largest rectangle of `crop`'s shape centred in `size` (even sizes, as I420 wants).
@@ -177,13 +199,21 @@ pub(crate) fn letterbox(crop: Rect, size: Size) -> Rect {
     Rect::new((size.w - w) / 2, (size.h - h) / 2, w, h)
 }
 
-/// A window's video: buffer number, where in the content (content coordinates, inside it) and
-/// which part of the picture.
+/// One of a window's videos: its slot, buffer number, where in the content (content
+/// coordinates, inside it) and which part of the picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WinVideo {
+    pub slot: u8,
     pub index: u8,
     pub area: Rect,
     pub crop: Rect,
+    /// After a mode change (fullscreen, maximize, back), until the client draws at the new
+    /// size: where the picture goes meanwhile (content coordinates). The client's own area is
+    /// for its old size: the picture would sit small in a corner, or stretch over its controls.
+    pub refit: Option<Rect>,
+    /// The content size and area before the last mode change: the place the picture takes
+    /// again when the window comes back to that size.
+    pub before: Option<(Size, Rect)>,
 }
 
 /// Inner resize band (inside the frame) and outer band (in the shadow), in pixels.
