@@ -211,7 +211,7 @@ pub fn alloc(size: usize, name: &str) -> Option<Arc<VcBuffer>> {
     }
     let s = get()?;
     let count = size.div_ceil(PAGE_SIZE);
-    let pages = PhysPages::zeroed(count)?;
+    let pages = PhysPages::zeroed_dma(count)?;
     // Nothing of these pages may sit dirty in the cache (written back over the firmware's
     // writes later).
     cpu::dcache_clean_inval_poc(pages.as_mut_ptr() as usize, count * PAGE_SIZE);

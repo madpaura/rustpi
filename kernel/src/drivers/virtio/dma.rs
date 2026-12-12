@@ -27,9 +27,10 @@ pub struct DmaBuf {
 }
 
 impl DmaBuf {
-    /// Zeroed buffer of at least `bytes` bytes (whole pages).
+    /// Zeroed buffer of at least `bytes` bytes (whole pages), where every DMA master reaches it
+    /// ([`crate::mm::dma`]).
     pub fn new(bytes: usize) -> Option<Self> {
-        PhysPages::zeroed(bytes.div_ceil(PAGE_SIZE).max(1)).map(|pages| Self { pages })
+        PhysPages::zeroed_dma(bytes.div_ceil(PAGE_SIZE).max(1)).map(|pages| Self { pages })
     }
 
     pub fn len(&self) -> usize {

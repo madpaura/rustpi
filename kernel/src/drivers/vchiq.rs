@@ -649,7 +649,7 @@ impl Vchiq {
         let _g = self.bulk_lock.lock();
         // The pagelist: length, type, offset, then (bus address | pages - 1) per run of at most
         // 4096 pages (the low 12 bits count).
-        let page = PhysPages::zeroed(1).ok_or(Error::NoMemory)?;
+        let page = PhysPages::zeroed_dma(1).ok_or(Error::NoMemory)?;
         let pl = page.as_mut_ptr() as *mut u32;
         let mut words: Vec<u32> = Vec::new();
         let mut left = len + offset;
@@ -830,7 +830,7 @@ pub fn init() {
     // Slots and fragments, mapped uncached (the VideoCore does not see our caches).
     let bytes = TOTAL_SLOTS * SLOT_SIZE + FRAGMENTS * FRAGMENT_SIZE;
     let pages = bytes.div_ceil(PAGE_SIZE);
-    let Some(mem) = PhysPages::zeroed(pages) else {
+    let Some(mem) = PhysPages::zeroed_dma(pages) else {
         warn!("vchiq: no memory for the slots");
         return;
     };

@@ -126,6 +126,8 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
     }
 
     mm::init(fdt, kernel_pa);
+    // Before any driver takes device memory.
+    mm::dma::init(fdt);
     proc::usercopy::init();
     if cpu::enable_dit(bootargs::has("nodit")) {
         info!("cpu: data-independent timing (PSTATE.DIT) on for the kernel and user threads");

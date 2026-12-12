@@ -97,6 +97,35 @@ pub fn alloc_pages(n: usize) -> Option<PhysAddr> {
     r.map(PhysAddr::from_pfn)
 }
 
+/// Allocates `n` physically contiguous pages that end at or below physical address `limit`
+/// (exclusive): memory every DMA master can reach ([`super::dma::limit`]). Before the
+/// allocator is up, an early frame does if it is low enough.
+pub fn alloc_pages_below(n: usize, limit: usize) -> Option<PhysAddr> {
+    if n == 0 {
+        return None;
+    }
+    if !READY.load(Ordering::Acquire) {
+        return early_alloc(n).filter(|pa| pa.as_usize() + n * PAGE_SIZE <= limit);
+    }
+    let mut g = FRAMES.lock();
+    let b = g.as_mut()?;
+    let r = b.alloc_pages_below(n, limit / PAGE_SIZE);
+    publish(b);
+    r.map(PhysAddr::from_pfn)
+}
+
+/// [`alloc_order`] at or below physical address `limit` (see [`alloc_pages_below`]).
+pub fn alloc_order_below(order: usize, limit: usize) -> Option<PhysAddr> {
+    if !READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut g = FRAMES.lock();
+    let b = g.as_mut()?;
+    let r = b.alloc_order_below(order, limit / PAGE_SIZE);
+    publish(b);
+    r.map(PhysAddr::from_pfn)
+}
+
 /// Like [`alloc_pages`] but zero-filled.
 pub fn alloc_pages_zeroed(n: usize) -> Option<PhysAddr> {
     let pa = alloc_pages(n)?;
@@ -344,6 +373,19 @@ impl PhysPages {
 
     pub fn zeroed(count: usize) -> Option<Self> {
         alloc_pages_zeroed(count).map(|pa| Self { pa, count })
+    }
+
+    /// Zeroed pages a DMA master can reach: below [`super::dma::limit`] where the machine has
+    /// one (the Raspberry Pi 4's VideoCore and legacy DMA: the first GiB), else anywhere.
+    pub fn zeroed_dma(count: usize) -> Option<Self> {
+        match super::dma::limit() {
+            None => Self::zeroed(count),
+            Some(limit) => {
+                let pa = alloc_pages_below(count, limit)?;
+                zero(pa, count);
+                Some(Self { pa, count })
+            }
+        }
     }
 
     /// Zeroed run of up to `count` pages ([`alloc_upto`]): shorter when free memory has no

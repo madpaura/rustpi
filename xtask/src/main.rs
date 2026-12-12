@@ -878,9 +878,21 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
 /// fetches over TFTP to boot from the network, and the `dnsmasq` command that serves them (proxy
 /// DHCP: the router keeps handing out addresses; dnsmasq only tells the Pi where to boot from).
 fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
+    netboot_cmd(args, Board::Rpi3)
+}
+
+/// `cargo xtask rpi4-netboot [-d DIR] [--serial HEX8] [--interface IF] [--dev] [build options]`:
+/// the same for a Raspberry Pi 4, whose bootloader (EEPROM) boots from the network when its
+/// `BOOT_ORDER` includes it (docs/rpi4-port.md).
+fn rpi4_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
+    netboot_cmd(args, Board::Rpi4)
+}
+
+fn netboot_cmd(args: &[String], board: Board) -> Result<ExitCode, String> {
     let mut dev = false;
     let mut dir = None;
     let mut iface = None;
+    let mut serial = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -888,27 +900,40 @@ fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
             "--dev" => dev = true,
             "-d" | "--dir" => dir = Some(PathBuf::from(it.next().ok_or("-d needs a directory")?)),
             "--interface" => iface = Some(it.next().ok_or("--interface needs a name")?.clone()),
+            "--serial" if board == Board::Rpi4 => {
+                serial = Some(it.next().ok_or("--serial needs the board's serial number")?.clone())
+            }
             _ => rest.push(a.clone()),
         }
     }
     let mut o = parse(&rest)?;
-    o.board = Board::Rpi3;
+    o.board = board;
     o.release = !dev;
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
     // No SD card when booting from the network: `/data` is a USB stick's data partition (the
     // card image on a stick), else a whole stick formatted as vibe-fs.
-    let cmd = cmdline(&o, &rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda"));
-    let boot_fw = o
-        .firmware
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+    let mut base = rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda");
+    if board == Board::Rpi4 {
+        // The Pi 4's Bluetooth is not brought up yet: the PL011 stays the console.
+        base = base.replace(" bt=on", "");
+    }
+    let cmd = cmdline(&o, &base);
     let dir = dir.unwrap_or_else(|| {
-        root().join("target").join("vibeos").join(if o.release { "release" } else { "debug" }).join("tftp")
+        let name = if board == Board::Rpi4 { "tftp-rpi4" } else { "tftp" };
+        root().join("target").join("vibeos").join(if o.release { "release" } else { "debug" }).join(name)
     });
-    rpi3card::netboot_dir(&dir, &read(&kernel)?, &read(&system)?, &cmd, &boot_fw)?;
+    if board == Board::Rpi4 {
+        rpi4::netboot_dir(&dir, &read(&kernel)?, &read(&system)?, &cmd, serial.as_deref())?;
+    } else {
+        let boot_fw = o
+            .firmware
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+        rpi3card::netboot_dir(&dir, &read(&kernel)?, &read(&system)?, &cmd, &boot_fw)?;
+    }
     let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
     eprintln!("xtask: network boot files in {} (command line \"{cmd}\")", dir.display());
     // The interface of the default route and its network, for the proxy DHCP range.
@@ -945,11 +970,18 @@ fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
          --enable-tftp --tftp-single-port --tftp-root={}",
         dir.display()
     );
-    eprintln!(
-        "xtask: the Pi boots from it with no SD card once its USB/network boot bit is set \
-         (`rpi3-image --program-usb-boot`, permanent) or with a bootcode-only card \
-         (`rpi3-image --bootcode-only`); a B+ needs neither. Its Ethernet must be on {iface}'s network."
-    );
+    if board == Board::Rpi4 {
+        eprintln!(
+            "xtask: the Pi 4 boots from it when its EEPROM BOOT_ORDER tries the network \
+             (docs/rpi4-port.md); its Ethernet must be on {iface}'s network."
+        );
+    } else {
+        eprintln!(
+            "xtask: the Pi boots from it with no SD card once its USB/network boot bit is set \
+             (`rpi3-image --program-usb-boot`, permanent) or with a bootcode-only card \
+             (`rpi3-image --bootcode-only`); a B+ needs neither. Its Ethernet must be on {iface}'s network."
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1668,6 +1700,7 @@ fn main() -> ExitCode {
         "bpi-m5-image" => Some(bpi_m5_image(&args[1..])),
         "rpi3-image" => Some(rpi3_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
         "rpi3-netboot" => Some(rpi3_netboot_cmd(&args[1..])),
+        "rpi4-netboot" => Some(rpi4_netboot_cmd(&args[1..])),
         "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
         "rpi4-jtag" => Some(jtag::main_rpi4(&args[1..])),
