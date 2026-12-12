@@ -2,6 +2,7 @@
 //! validation against hostile input and per-client limits.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use vibe_gfx::{blend_over, Rect, Size, Surface};
 use vibe_proto::{ErrorCode, Event, Request, WindowFlags, WindowKind, MAX_CLIPBOARD, NO_ICON};
@@ -147,7 +148,7 @@ impl Engine {
                     self.protocol_error(client, ErrorCode::BadWindow, window);
                 }
             }
-            Request::VideoShow { window, index, area, crop } => {
+            Request::VideoShow { window, slot, index, area, crop } => {
                 let Some(i) = self.idx_of(client, window) else {
                     return self.protocol_error(client, ErrorCode::BadWindow, window);
                 };
@@ -157,12 +158,11 @@ impl Engine {
                 let cs = self.wins[i].content_size(&self.look);
                 let g = |r: vibe_proto::Rect| Rect::new(r.x, r.y, r.w, r.h);
                 let (area, crop) = (g(area).intersect(&Rect::new(0, 0, cs.w, cs.h)), g(crop));
-                let v = (!area.is_empty()).then_some(crate::window::WinVideo { index, area, crop });
-                self.set_win_video(i, v);
+                self.set_win_video(i, slot, (!area.is_empty()).then_some((index, area, crop)));
             }
             Request::VideoStop { window } => {
                 if let Some(i) = self.idx_of(client, window) {
-                    self.set_win_video(i, None);
+                    self.stop_win_videos(i);
                 }
             }
             Request::SetSize { window, width, height } => {
@@ -326,10 +326,8 @@ impl Engine {
             snap_gen: 0,
             snap_dirty: true,
             dying: false,
-            video: None,
-            video_refit: None,
-            video_before: None,
-            video_alpha: Rect::EMPTY,
+            videos: Vec::new(),
+            video_alpha: Vec::new(),
             seq,
         };
         let want = w.clamp_content(Size::new(dim(s[0]), dim(s[1])));
@@ -376,13 +374,15 @@ impl Engine {
         self.stats.commits += 1;
         let bounds = Rect::new(0, 0, b.w, b.h);
         let resized = self.wins[i].pixels.size() != bounds.size();
-        // Drawn at the size it was given: the interim video place of a mode change ends here.
-        let refit_ends = self.wins[i].video_refit.is_some() && bounds.size() == self.wins[i].sent_size;
-        // Pixels over the video plane keep their alpha (see `Window::video_alpha`); a new
-        // area re-reads the whole buffer under the new rule.
-        let keep = match self.wins[i].video {
-            Some(v) if self.wins[i].video_refit.is_none() || refit_ends => v.area.intersect(&bounds),
-            _ => Rect::EMPTY,
+        // Drawn at the size it was given: the interim video places of a mode change end here.
+        let refitting = self.wins[i].videos.iter().any(|v| v.refit.is_some());
+        let refit_ends = refitting && bounds.size() == self.wins[i].sent_size;
+        // Pixels over the video planes keep their alpha (see `Window::video_alpha`); new
+        // areas re-read the whole buffer under the new rule.
+        let keep: Vec<Rect> = if !refitting || refit_ends {
+            self.wins[i].videos.iter().map(|v| v.area.intersect(&bounds)).filter(|r| !r.is_empty()).collect()
+        } else {
+            Vec::new()
         };
         let full = self.wins[i].full_copy || resized || keep != self.wins[i].video_alpha;
         if resized {
@@ -404,16 +404,25 @@ impl Engine {
                     return false;
                 }
                 // The copy is made opaque so windows can be culled and blitted as copies, except
-                // over the video plane, where the client's alpha shows the picture through.
+                // over the video planes, where the client's alpha shows the pictures through.
                 // Client pixels are untrusted: channels above alpha (not premultiplied) are
                 // clamped first, so blending can never overflow.
-                let (k0, k1) = if y >= keep.y && y < keep.bottom() { (keep.x, keep.right()) } else { (0, 0) };
+                let mut spans = [(0i32, 0i32); vibe_proto::MAX_VIDEO_SLOTS as usize];
+                let mut n = 0;
+                for k in keep.iter().take(spans.len()) {
+                    if y >= k.y && y < k.bottom() {
+                        spans[n] = (k.x, k.right());
+                        n += 1;
+                    }
+                }
+                let spans = &spans[..n];
                 for (x, p) in (r.x..).zip(row.iter_mut()) {
                     let a = *p >> 24;
                     if a != 255 {
                         let ch = |s: u32| ((*p >> s) & 255).min(a) << s;
                         let clamped = a << 24 | ch(16) | ch(8) | ch(0);
-                        *p = if x >= k0 && x < k1 { clamped } else { blend_over(bg, clamped) };
+                        let kept = spans.iter().any(|&(k0, k1)| x >= k0 && x < k1);
+                        *p = if kept { clamped } else { blend_over(bg, clamped) };
                     }
                 }
             }
@@ -449,14 +458,17 @@ impl Engine {
         w.configure_wait = false;
         // Drawn at the size it was given: its own video area holds from now on.
         if keep != w.video_alpha {
-            screen_damage.add(keep);
-            screen_damage.add(w.video_alpha);
+            for r in keep.iter().chain(w.video_alpha.iter()) {
+                screen_damage.add(*r);
+            }
             w.video_alpha = keep;
         }
         if refit_ends {
-            // The hole moves from the interim place to the client's.
-            for r in [w.video_refit.take(), w.video.map(|v| v.area)].into_iter().flatten() {
-                screen_damage.add(r);
+            // The holes move from the interim places to the client's.
+            for v in w.videos.iter_mut() {
+                for r in [v.refit.take(), Some(v.area)].into_iter().flatten() {
+                    screen_damage.add(r);
+                }
             }
         }
         let pending = w.configure_pending;

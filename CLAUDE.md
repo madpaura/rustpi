@@ -402,14 +402,22 @@ userspace).
 - The **compositor is a userspace process**. Clients render into shared `Vmo` surfaces and talk to the
   compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
 - **Video** (`vibe_proto` `VideoQuery`/`VideoBuffer`/`VideoShow`/`VideoStop`, `vibe_app::Context::video_*`):
-  a client registers `VC_BUFFER` pictures and shows one per frame in an area of its window; the compositor
+  a client registers `VC_BUFFER` pictures and shows one per frame in an area of its window, in one of up to
+  `MAX_VIDEO_SLOTS` (9) video slots per window (`Context::video_show_in`; a player uses slot 0, a camera wall
+  one per camera; buffer numbers, up to 96, are shared by the slots); the compositor
   puts the topmost videos of windows that are whole and still on the display's video planes, and in that
   area shows the client's own pixels with their alpha (`Window::video_alpha`: transparent shows the
   picture, translucent is the client's controls over it, blended by the display; elsewhere a window's
   pixels are made opaque). Planes move only with a presented frame (`frame()` returning true), so a
   dragged window and its picture stay together. A mode change (fullscreen, maximize, back) places the
   picture itself until the client draws at the new size (`Window::video_refit`: the area it had at that
-  size before, else letterboxed in the content), the area fully transparent meanwhile. The Video app decodes into them (zero copy, no CPU per picture) and falls back to
+  size before, else letterboxed in the content; several videos scale with the window), the area fully
+  transparent meanwhile; so does a resize drag while the client is behind the frame
+  (`Window::video_resized`: its area scaled to the new size, the picture's shape kept), the part it has
+  not drawn yet black. A new picture goes onto its plane at once, without waiting for a frame (only places
+  wait for one): a client gives a picture's buffer back to its decoder a while after a newer one replaced
+  it (the Video app: 120 ms, at most 4 held, a pool of 11), since the display may still be showing it.
+  The Video app decodes into them (zero copy, no CPU per picture) and falls back to
   converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default, 128 on
   the RustPi card: 1080p takes ~30 MiB, 720p ~16) limits the decoders: the app asks it (`GCMD`
   `get_mem reloc`) and refuses a video that would not fit, since a starved decoder blocks the
