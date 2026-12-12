@@ -111,6 +111,11 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "dwmac",
         run: crate::drivers::dwmac::init,
     },
+    // The Raspberry Pi 4's wired Ethernet, the same way. Silent elsewhere.
+    InitStage {
+        name: "genet",
+        run: crate::drivers::genet::init,
+    },
     InitStage {
         name: "net",
         run: crate::net::init,
