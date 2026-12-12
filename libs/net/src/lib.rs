@@ -37,6 +37,7 @@ extern crate alloc;
 pub mod addr;
 pub mod arp;
 pub mod dhcp;
+pub mod reasm;
 pub mod ring;
 pub mod rng;
 mod stack;

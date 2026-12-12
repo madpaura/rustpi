@@ -435,3 +435,47 @@ fn ipv4_checksum(h: &[u8]) -> u16 {
     }
     sum as u16
 }
+
+/// An IPv4 fragment of a UDP datagram from 10.0.0.9 (a camera's 2.7 KB discovery answer).
+fn fragment(to: u8, id: u16, offset: usize, more: bool, piece: &[u8]) -> Vec<u8> {
+    let mut f = vec![0u8; eth::HEADER_LEN + ipv4::HEADER_LEN + piece.len()];
+    f[eth::HEADER_LEN + ipv4::HEADER_LEN..].copy_from_slice(piece);
+    let o = eth::HEADER_LEN;
+    ipv4::emit(&mut f[o..], ip(9), ip(to), ipv4::PROTO_UDP, 64, id, piece.len());
+    // Our emitter sets DF; a fragment has MF and its offset instead (checksum redone).
+    let frag = ((offset / 8) as u16) | if more { 0x2000 } else { 0 };
+    f[o + 6..o + 8].copy_from_slice(&frag.to_be_bytes());
+    f[o + 10..o + 12].copy_from_slice(&[0, 0]);
+    let c = vibe_net::wire::checksum(&f[o..o + ipv4::HEADER_LEN]);
+    f[o + 10..o + 12].copy_from_slice(&c.to_be_bytes());
+    eth::emit(&mut f, mac(to), mac(9), eth::TYPE_IPV4);
+    f
+}
+
+#[test]
+fn fragmented_udp_is_put_back_together() {
+    let mut n = Net::new(1, 6);
+    let r = n.s(0).socket(Kind::Udp).unwrap();
+    n.s(0).bind(r, sa(1, 3702)).unwrap();
+    let body = pattern(2700 - udp::HEADER_LEN, 3);
+    let mut dgram = vec![0u8; udp::HEADER_LEN + body.len()];
+    dgram[udp::HEADER_LEN..].copy_from_slice(&body);
+    udp::emit(&mut dgram, ip(9), ip(1), 3702, 3702, body.len());
+    // Second piece first, then the first.
+    n.inject(0, fragment(1, 77, 1480, false, &dgram[1480..]));
+    n.inject(0, fragment(1, 77, 0, true, &dgram[..1480]));
+    let mut buf = vec![0u8; 4096];
+    let (k, m) = n.s(0).recv_from(r, &mut buf).unwrap();
+    assert_eq!(&buf[..k], &body[..]);
+    assert_eq!(m.from, sa(9, 3702));
+    assert_eq!(n.s(0).info().counters.fragments_reassembled, 1);
+    // A TCP fragment is still dropped.
+    let mut t = fragment(1, 78, 0, true, &[0u8; 64]);
+    t[eth::HEADER_LEN + 9] = ipv4::PROTO_TCP;
+    let o = eth::HEADER_LEN;
+    t[o + 10..o + 12].copy_from_slice(&[0, 0]);
+    let c = vibe_net::wire::checksum(&t[o..o + ipv4::HEADER_LEN]);
+    t[o + 10..o + 12].copy_from_slice(&c.to_be_bytes());
+    n.inject(0, t);
+    assert_eq!(n.s(0).info().counters.fragments_dropped, 1);
+}
