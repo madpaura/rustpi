@@ -175,6 +175,8 @@ pub struct Counters {
     pub tx_dropped: u64,
     pub rx_errors: u64,
     pub fragments_dropped: u64,
+    /// UDP datagrams put back together from fragments ([`crate::reasm`]).
+    pub fragments_reassembled: u64,
     pub arp_failures: u64,
     pub loopback_packets: u64,
     pub tcp_active_opens: u64,
@@ -403,6 +405,7 @@ pub struct Stack {
     mode: AddrMode,
     dhcp: Option<dhcp::Client>,
     arp: arp::Cache,
+    reasm: crate::reasm::Reassembly,
     // sockets
     slots: Slots,
     free_slots: Vec<u16>,
@@ -443,6 +446,7 @@ impl Stack {
             mode: AddrMode::Static,
             dhcp: cfg.mac.map(dhcp::Client::new),
             arp: arp::Cache::new(),
+            reasm: crate::reasm::Reassembly::new(),
             slots: Slots::new(),
             free_slots: Vec::new(),
             live: 0,
@@ -538,6 +542,7 @@ impl Stack {
         self.gateway = None;
         self.dns = [None; dhcp::MAX_DNS];
         self.arp.clear();
+        self.reasm.clear();
         self.cfg.mac = Some(mac);
         self.cfg.mtu = mtu;
         self.link_up = false;
@@ -1847,10 +1852,6 @@ impl Stack {
                 return;
             }
         };
-        if h.fragment {
-            self.counters.fragments_dropped += 1;
-            return;
-        }
         let for_us = if from_loopback {
             true
         } else {
@@ -1864,6 +1865,18 @@ impl Stack {
         }
         if !from_loopback && (h.src.is_loopback() || h.src.is_broadcast()) {
             self.counters.rx_dropped += 1;
+            return;
+        }
+        if h.fragment {
+            // UDP only, small and few (see `reasm`); everything else as before: dropped.
+            match self.reasm.input(h.src, h.dst, h.proto, h.id, h.offset, h.more, payload, now) {
+                Ok(Some(whole)) => {
+                    self.counters.fragments_reassembled += 1;
+                    self.udp_input(&h, &whole, now);
+                }
+                Ok(None) => {}
+                Err(_) => self.counters.fragments_dropped += 1,
+            }
             return;
         }
         match h.proto {
