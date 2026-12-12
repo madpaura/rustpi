@@ -1,0 +1,29 @@
+[package]
+name = "cctv"
+version.workspace = true
+edition.workspace = true
+
+# Personal app (not for upstream): live view of IP cameras over RTSP. The protocol half (RTSP,
+# Digest login, SDP, RTP/H.264 unpacking, SPS, WS-Discovery, the camera list) is a `no_std`
+# library tested on the host with `cargo test -p cctv`; the window is the binary, built for
+# vibeOS only.
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[[bin]]
+name = "cctv"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-crypto = { workspace = true }
+
+[target.'cfg(target_os = "none")'.dependencies]
+vibe-rt = { workspace = true }
+vibe-app = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-mmal = { workspace = true }
