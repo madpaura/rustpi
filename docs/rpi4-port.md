@@ -249,6 +249,16 @@ encoder stays the only one). Plan:
    AAC sound) at 24 pictures/s, none late, 3.5 ms per picture on the block (Main 10: 3.9 ms);
    every one of its 1253 frames identical to ffmpeg's (`hevcdec`). Seeking works. Not checked
    from here: how the picture looks (screen captures do not include video planes).
+4. **Several videos at once** (2026-12-13): the block is shared, not given to one program:
+   any number of decoder handles, a picture at a time (the kernel's lock covers both phases),
+   the clock up while one is open; the intermediate buffers are sized for each picture (a 4K
+   video after a small one). Two Video windows (the 8-bit and the Main 10 trailer) each played
+   at 24 pictures/s, none late. **4K60**: the block decodes 3840x2160 in 13.8 ms (76 pictures/s
+   alone; 182 frames identical to ffmpeg's), so a 4K60 clip played fullscreen at 60 pictures/s
+   (3 late in 300) while a 1080p24 video went on in another window: about 90 % of the
+   block's time. In a small window a 4K picture is over the HVS5's per-line budget (it reads
+   the whole source for a few output lines) and falls back to the compositor, which is far too
+   slow at 4K: fullscreen it (or any window at least half the picture's size) fits.
 
 ## Card image
 
