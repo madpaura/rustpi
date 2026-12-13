@@ -92,8 +92,15 @@ libs/text/     vibe-text     text processing (pure library): linear-time regular
                              plus `\d \w \s \b`), diff (Myers, bounded work), unified-patch parsing and applying (path
                              checks), sed's parser and executor, tr, sort keys and field lists, a line reader
 libs/mp4/      vibe-mp4      MP4 (ISO BMFF) reading: the movie box, tracks, sample tables expanded to samples (offset,
-                             size, decode/presentation time, key frame) with the edit list applied, H.264 `avcC` and
-                             Annex B conversion, AAC `esds`/AudioSpecificConfig (pure library; checked against ffprobe)
+                             size, decode/presentation time, key frame) with the edit list applied, H.264 `avcC`,
+                             H.265 `hvcC` (`hvc1`/`hev1`) and Annex B conversion, AAC `esds`/AudioSpecificConfig (pure
+                             library; checked against ffprobe)
+libs/hevc/     vibe-hevc     H.265 bitstream reading (pure library, MIT, from the specification): NAL units, SPS (VUI,
+                             HRD), PPS (tiles), scaling lists, short-term RPS (predicted sets too), slice segment
+                             headers (long-term references, list modification, weights, entry points, the data's
+                             escaped byte offset), POC, the decoded picture buffer (marking, lists, output order);
+                             Main and Main 10, 4:2:0 only. What the Pi 4's HEVC block is given is built from it (the
+                             block's command generator will be a separate GPL-2.0-or-later crate)
 libs/mmal/     vibe-mmal     the Raspberry Pi firmware's MMAL message protocol (components, ports, formats, buffers,
                              events) over its `mmal` VCHIQ service (pure library)
 libs/aac/      vibe-aac      AAC-LC decoder (ISO/IEC 14496-3; pure library, f32): raw frames from MP4 to 16-bit PCM,
@@ -144,7 +151,7 @@ firmware/rpi/                the Raspberry Pis' firmware files (see rule 1): boo
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
-`tls`, `flate`, `png`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
+`tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -774,6 +781,8 @@ cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip
 cargo test -p vibe-png --release -- --ignored        # + PIL's files in every mode and /usr/share/backgrounds/*.png
                              # against PIL pixel for pixel (python3 with PIL)
 cargo test -p vibe-archive --release -- --ignored    # + 1M mutations, host bsdtar/GNU tar both ways, zip, python3 zip64
+cargo test -p vibe-hevc --release -- --ignored       # + x265 streams (B frames, WPP, slices, weights, scaling lists,
+                             # Main 10, open GOP) read element by element as ffmpeg's trace_headers reads them
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
 cargo test -p vibe-tls --release -- --ignored --test-threads 1   # + openssl s_server on 127.0.0.1 (each suite and

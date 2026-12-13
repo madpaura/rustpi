@@ -546,6 +546,10 @@ name = "vibe-gmac"
 version = "0.9.1"
 
 [[package]]
+name = "vibe-hevc"
+version = "0.9.1"
+
+[[package]]
 name = "vibe-html"
 version = "0.9.1"
 dependencies = [
@@ -586,6 +590,9 @@ version = "0.9.1"
 [[package]]
 name = "vibe-mp4"
 version = "0.9.1"
+dependencies = [
+ "vibe-hevc",
+]
 
 [[package]]
 name = "vibe-net"
