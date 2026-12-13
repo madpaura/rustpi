@@ -552,7 +552,7 @@ impl Hvs {
         let mut used = 0;
         let mut dropped = 0;
         for (pic, lbm) in st.video.iter().filter(|(p, _)| !p.above) {
-            let words = video::plane(pic, FILTER_AT, *lbm);
+            let words = video::plane(pic, FILTER_AT, *lbm, self.hvs5);
             if used + words.len() > room {
                 dropped += 1;
                 continue;
@@ -564,9 +564,14 @@ impl Hvs {
         }
         // Planes over it (windows animating) are pushed after the screen.
         if self.hvs5 {
-            // No video planes on the HVS5 yet: the screen is always opaque.
             for (i, v) in p.iter().enumerate() {
-                push(if i == 5 { st.bus[buf] } else { *v });
+                push(match i {
+                    // Over video planes the screen blends with its own (premultiplied)
+                    // alpha: the pipeline's alpha mode.
+                    2 if video => gen5::CTL2_ALPHA_PREMULT | gen5::CTL2_ALPHA_OPAQUE,
+                    5 => st.bus[buf],
+                    _ => *v,
+                });
             }
         } else {
             push(p[0]);
@@ -583,7 +588,7 @@ impl Hvs {
             push(p[6]);
         }
         for (pic, lbm) in st.video.iter().filter(|(p, _)| p.above) {
-            let words = video::plane(pic, FILTER_AT, *lbm);
+            let words = video::plane(pic, FILTER_AT, *lbm, self.hvs5);
             if used + words.len() > room {
                 dropped += 1;
                 continue;
@@ -635,13 +640,13 @@ impl Hvs {
         }
         dsb_sy();
         st.slot_buf[slot] = buf;
-        // The background fill is the Pi 3's video planes' business (the HVS5's firmware sets
-        // it and nothing here changes it).
+        // Under video planes the background is filled black (the screen plane above is no
+        // longer opaque). The HVS5's firmware fills it already: kept as it is without video.
         let bk = self.hvs.read32(dispbkgnd(chan));
-        let fill = if self.hvs5 {
-            bk
-        } else if video {
+        let fill = if video {
             (bk | DISPBKGND_FILL) & !0x00ff_ffff
+        } else if self.hvs5 {
+            bk
         } else {
             bk & !DISPBKGND_FILL
         };
@@ -890,39 +895,101 @@ mod video {
 
     /// An ARGB plane's line memory (0: no vertical scaling): a line of what the horizontal
     /// scaler reads, 8 words a pixel with trapezoidal vertical scaling, else 16 (Linux).
-    fn argb_lbm(p: &VideoPicture, c: &Channel) -> u32 {
+    fn argb_lbm(p: &VideoPicture, c: &Channel, hvs5: bool) -> u32 {
         if c.y == Scaling::None {
             return 0;
         }
         let per_line = if c.x == Scaling::Tpz { p.dst.w } else { p.src.w };
         let mult = if c.y == Scaling::Tpz { 8 } else { 16 };
-        ((per_line * mult).div_ceil(64) * 64 / 2).div_ceil(32) * 32
+        lbm_round(per_line * mult, hvs5)
     }
 
-    /// Mixes the plane's own alpha with the pixels' (`POS2`).
+    /// Line memory words for `bytes` of a line: in 64-byte steps, 2 pixels a word, allocations
+    /// of 32 words (the Pi 3's HVS); in 128-byte steps, 4 pixels a word, allocations of 64
+    /// words on the HVS5 (Linux's `vc4_lbm_size`).
+    fn lbm_round(bytes: u32, hvs5: bool) -> u32 {
+        if hvs5 {
+            (bytes.div_ceil(128) * 128 / 4).div_ceil(64) * 64
+        } else {
+            (bytes.div_ceil(64) * 64 / 2).div_ceil(32) * 32
+        }
+    }
+
+    /// The HVS5's plane head (Linux's `vc4_plane_mode_set`, generation 5): control 0 (unity in
+    /// bit 15, alpha and RGB expansion), position 0 (no alpha), control 2 (the alpha mode and
+    /// a 12-bit plane alpha), the scaled size unless unity, the source size, the context.
+    #[allow(clippy::too_many_arguments)]
+    fn head5(
+        w: &mut heapless_words::Words,
+        p: &VideoPicture,
+        format: u32,
+        order: u32,
+        unity: bool,
+        scl: (u32, u32),
+        ctl2: u32,
+    ) {
+        w.push(
+            CTL0_VALID
+                | order << 13
+                | format
+                | if unity { super::gen5::CTL0_UNITY } else { 0 }
+                | scl.0 << SCL0_SHIFT
+                | scl.1 << SCL1_SHIFT
+                | CTL0_ALPHA_EXPAND5
+                | CTL0_RGB_EXPAND5,
+        );
+        w.push(p.dst.y << 16 | p.dst.x);
+        w.push(ctl2);
+        if !unity {
+            w.push(p.dst.h << 16 | p.dst.w);
+        }
+        w.push(p.src.h << 16 | p.src.w);
+        w.push(CONTEXT);
+    }
+
+    const CTL0_ALPHA_EXPAND5: u32 = 1 << 12;
+    const CTL0_RGB_EXPAND5: u32 = 1 << 11;
+    /// HVS5 pixel orders: ARGB for our `0xAARRGGBB` words, X-Y-Cb-Cr for YUV.
+    const ORDER5_ARGB: u32 = 2;
+    const ORDER5_XYCBCR: u32 = 0;
+    /// A 12-bit HVS5 plane alpha from an 8-bit one, in control 2 (bits 15:4).
+    fn alpha12(a: u8) -> u32 {
+        ((a as u32 * 257) >> 4) << 4
+    }
+
+    /// Mixes the plane's own alpha with the pixels' (`POS2`; the HVS5's control 2).
     const POS2_ALPHA_MIX: u32 = 1 << 28;
+    const CTL2_ALPHA_MIX5: u32 = 1 << 28;
 
     /// An ARGB plane's words (premultiplied pixels, per-pixel alpha times `p.alpha`).
-    fn argb_plane(p: &VideoPicture, filter: u32, lbm: u32) -> heapless_words::Words {
+    fn argb_plane(p: &VideoPicture, filter: u32, lbm: u32, hvs5: bool) -> heapless_words::Words {
         let c = argb_channel(p);
         let unity = c.x == Scaling::None && c.y == Scaling::None;
         let scl = scl_field(c.x, c.y);
         let mut w = heapless_words::Words::new();
-        w.push(
-            CTL0_VALID
-                | FORMAT_RGBA8888
-                | CTL0_ORDER_RGBA
-                | if unity { CTL0_UNITY } else { 0 }
-                | scl << SCL0_SHIFT
-                | scl << SCL1_SHIFT,
-        );
-        w.push((p.alpha as u32) << 24 | p.dst.y << 12 | p.dst.x);
-        if !unity {
-            w.push(p.dst.h << 16 | p.dst.w);
+        if hvs5 {
+            // Per-pixel premultiplied alpha (pipeline mode), times the plane's when it is
+            // not opaque.
+            let mix = if p.alpha < 255 { CTL2_ALPHA_MIX5 } else { 0 };
+            let ctl2 = super::gen5::CTL2_ALPHA_PREMULT | mix | alpha12(p.alpha);
+            head5(&mut w, p, FORMAT_RGBA8888, ORDER5_ARGB, unity, (scl, scl), ctl2);
+        } else {
+            w.push(
+                CTL0_VALID
+                    | FORMAT_RGBA8888
+                    | CTL0_ORDER_RGBA
+                    | if unity { CTL0_UNITY } else { 0 }
+                    | scl << SCL0_SHIFT
+                    | scl << SCL1_SHIFT,
+            );
+            w.push((p.alpha as u32) << 24 | p.dst.y << 12 | p.dst.x);
+            if !unity {
+                w.push(p.dst.h << 16 | p.dst.w);
+            }
+            let mix = if p.alpha < 255 { POS2_ALPHA_MIX } else { 0 };
+            w.push(POS2_ALPHA_PREMULT | mix | p.src.h << 16 | p.src.w);
+            w.push(CONTEXT);
         }
-        let mix = if p.alpha < 255 { POS2_ALPHA_MIX } else { 0 };
-        w.push(POS2_ALPHA_PREMULT | mix | p.src.h << 16 | p.src.w);
-        w.push(CONTEXT);
         w.push(
             p.buffer
                 .bus
@@ -930,7 +997,7 @@ mod video {
         );
         w.push(CONTEXT);
         w.push(p.pitches[0] & 0xffff);
-        if argb_lbm(p, &c) > 0 {
+        if argb_lbm(p, &c, hvs5) > 0 {
             w.push(lbm);
         }
         if c.x == Scaling::Ppf {
@@ -962,7 +1029,7 @@ mod video {
     }
 
     /// Line buffer words the plane needs (0: no vertical scaling).
-    fn lbm_words(p: &VideoPicture, c: &[Channel; 2]) -> u32 {
+    fn lbm_words(p: &VideoPicture, c: &[Channel; 2], hvs5: bool) -> u32 {
         if c[0].y == Scaling::None && c[1].y == Scaling::None {
             return 0;
         }
@@ -971,7 +1038,7 @@ mod video {
         } else {
             p.src.w
         };
-        ((per_line * 16).div_ceil(64) * 64 / 2).div_ceil(32) * 32
+        lbm_round(per_line * 16, hvs5)
     }
 
     /// Memory bus bytes per second the planes may read: 1.5 GiB/s (2 GiB/s is the hardware's
@@ -1012,11 +1079,11 @@ mod video {
     }
 
     /// The line memory `p` needs (words).
-    pub fn lbm_need(p: &VideoPicture) -> u32 {
+    pub fn lbm_need(p: &VideoPicture, hvs5: bool) -> u32 {
         if p.argb {
-            return argb_lbm(p, &argb_channel(p));
+            return argb_lbm(p, &argb_channel(p), hvs5);
         }
-        lbm_words(p, &channels(p))
+        lbm_words(p, &channels(p), hvs5)
     }
 
     fn ppf(src: u32, dst: u32, chroma: bool) -> u32 {
@@ -1043,27 +1110,34 @@ mod video {
     }
 
     /// The list words of the plane; `filter` is the kernel's word offset in list memory.
-    pub fn plane(p: &VideoPicture, filter: u32, lbm: u32) -> heapless_words::Words {
+    pub fn plane(p: &VideoPicture, filter: u32, lbm: u32, hvs5: bool) -> heapless_words::Words {
         if p.argb {
-            return argb_plane(p, filter, lbm);
+            return argb_plane(p, filter, lbm, hvs5);
         }
         let c = channels(p);
         let unity = c[0].x == Scaling::None && c[0].y == Scaling::None;
         let mut w = heapless_words::Words::new();
-        w.push(
-            CTL0_VALID
-                | CTL0_EXPAND_ROUND
-                | FORMAT_YUV420_3PLANE
-                | if unity { CTL0_UNITY } else { 0 }
-                | scl_field(c[1].x, c[1].y) << SCL0_SHIFT
-                | scl_field(c[0].x, c[0].y) << SCL1_SHIFT,
-        );
-        w.push(0xff << 24 | p.dst.y << 12 | p.dst.x);
-        if !unity {
-            w.push(p.dst.h << 16 | p.dst.w);
+        let scl = (scl_field(c[1].x, c[1].y), scl_field(c[0].x, c[0].y));
+        if hvs5 {
+            // Opaque: the fixed alpha mode with the plane's alpha at its maximum.
+            let ctl2 = super::gen5::CTL2_ALPHA_FIXED | super::gen5::CTL2_ALPHA_OPAQUE;
+            head5(&mut w, p, FORMAT_YUV420_3PLANE, ORDER5_XYCBCR, unity, scl, ctl2);
+        } else {
+            w.push(
+                CTL0_VALID
+                    | CTL0_EXPAND_ROUND
+                    | FORMAT_YUV420_3PLANE
+                    | if unity { CTL0_UNITY } else { 0 }
+                    | scl.0 << SCL0_SHIFT
+                    | scl.1 << SCL1_SHIFT,
+            );
+            w.push(0xff << 24 | p.dst.y << 12 | p.dst.x);
+            if !unity {
+                w.push(p.dst.h << 16 | p.dst.w);
+            }
+            w.push(POS2_ALPHA_FIXED | p.src.h << 16 | p.src.w);
+            w.push(CONTEXT);
         }
-        w.push(POS2_ALPHA_FIXED | p.src.h << 16 | p.src.w);
-        w.push(CONTEXT);
         let bus = p.buffer.bus;
         for i in 0..3 {
             let (x, y) = if i == 0 {
@@ -1089,7 +1163,7 @@ mod video {
             w.push(0xe733_04a8);
             w.push(0x0006_6604);
         }
-        if lbm_words(p, &c) > 0 {
+        if lbm_words(p, &c, hvs5) > 0 {
             w.push(lbm);
         }
         let mut any_ppf = false;
@@ -1452,9 +1526,7 @@ impl DisplayDevice for Hvs {
     }
 
     fn has_video_plane(&self) -> bool {
-        // The HVS5's scaled planes are not written yet: the Video app converts pictures
-        // itself there, and window animations are drawn by the compositor.
-        !self.hvs5
+        true
     }
 
     fn set_video(&self, mut pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
@@ -1497,7 +1569,7 @@ impl DisplayDevice for Hvs {
             if placed.len() >= cap {
                 break;
             }
-            let need = video::lbm_need(&p);
+            let need = video::lbm_need(&p, self.hvs5);
             let (b, c) = video::load(&p);
             if used + need <= video::LBM_WORDS
                 && (bus + b) * hz <= video::MEMBUS_MAX
