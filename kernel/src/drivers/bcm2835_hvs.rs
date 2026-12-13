@@ -1046,6 +1046,22 @@ mod video {
         lbm_round(per_line * 16, hvs5)
     }
 
+    /// The HVS5's budget: bytes its planes may read in one output line's time (besides the
+    /// screen and the cursor). A plane reads its whole source while it draws its output lines,
+    /// so a small window over a big picture is the expensive case. Measured on the bench Pi 4
+    /// at 1920x1080 60 Hz, 1080p YUV videos in windows: two at about 2:1 (11.8 KB a line)
+    /// played steadily; three at 2:1 (17.7 KB) or two at 3.5..4:1 (21 KB) made HDMI drop out
+    /// over and over. (Linux does no load tracking for this generation.)
+    pub const HVS5_LINE_BYTES: u64 = 12_500;
+
+    /// What a plane reads per output line: a source line's bytes (YUV 4:2:0: 1.5 a pixel;
+    /// ARGB: 4) times the source lines per output line. Counted as if every plane shared the
+    /// same lines (windows side by side do).
+    pub fn line_bytes(p: &VideoPicture) -> u64 {
+        let bpp2 = if p.argb { 8 } else { 3 }; // bytes per pixel, doubled
+        p.src.w as u64 * bpp2 * p.src.h as u64 / (2 * p.dst.h.max(1) as u64)
+    }
+
     /// Memory bus bytes per second the planes may read: 1.5 GiB/s (2 GiB/s is the hardware's
     /// limit; the rest is left to the other users of memory). Linux's vc4 driver's figure.
     pub const MEMBUS_MAX: u64 = 3 << 29;
@@ -1570,16 +1586,22 @@ impl DisplayDevice for Hvs {
         let (mut bus, mut cycles) = video::screen_load(mode.width, mode.height);
         let mut placed = Vec::with_capacity(pics.len());
         let mut used = 0;
+        let mut line_bytes = 0;
         for p in pics.into_iter().rev() {
             if placed.len() >= cap {
                 break;
             }
             let need = video::lbm_need(&p, self.hvs5);
             let (b, c) = video::load(&p);
-            if used + need <= video::LBM_WORDS
-                && (bus + b) * hz <= video::MEMBUS_MAX
-                && (cycles + c) * hz <= video::HVS_CYCLES_MAX
-            {
+            // The HVS5 (Pi 4) by what its planes read per output line, calibrated on the board;
+            // the Pi 3's HVS by Linux's per-second estimate.
+            let fits = if self.hvs5 {
+                line_bytes + video::line_bytes(&p) <= video::HVS5_LINE_BYTES
+            } else {
+                (bus + b) * hz <= video::MEMBUS_MAX && (cycles + c) * hz <= video::HVS_CYCLES_MAX
+            };
+            if used + need <= video::LBM_WORDS && fits {
+                line_bytes += video::line_bytes(&p);
                 placed.push((p, used));
                 used += need;
                 bus += b;
