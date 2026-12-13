@@ -174,6 +174,26 @@ on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware
   videos left out itself (`user/compositor/src/videodraw.rs`: their current picture scaled
   into the window's transparent area, under the client's controls, not into the areas of
   videos stacked above), so every video shows; those cost CPU and may drop frames.
+- **Why the fallback is slow, and two ways to fix it** (not done yet; the user chose to keep
+  it for now). The compositor reads the picture from VideoCore memory (`VC_BUFFER`), which it
+  maps non-cacheable: about 50 MB/s on the Pi 4 with 8-byte loads (NEON's 64-byte loads were
+  three times slower). A row of a 1080p picture's three planes costs about 75 us, so a
+  960x540 video drawn this way takes about 40 ms a frame (the compositor's log says so every
+  ten seconds), and the compositor, one thread, keeps up with one such video at most.
+  1. *The app draws its own picture* (preferred): the compositor tells the client its video
+     has no plane (a new `vibe_proto` event); the Video app switches that video to its CPU
+     path, which already exists for displays without planes: the VideoCore copies each
+     picture into ordinary cached memory by DMA (bulk transfer) and the app scales it into
+     its window on its own thread (about 10 ms for 1080p measured earlier). Smooth, costs
+     a core per such video, leaves the compositor alone. Work: the event, `vibe_app`, and
+     switching the decoder's output between zero-copy and copied buffers mid-stream (the
+     app's `reformat` path re-creates the output buffers).
+  2. *Cached reads in the compositor*: the kernel maps `VC_BUFFER` VMOs cacheable for a
+     reader that asks (a `vm_map` flag) and the reader cleans and invalidates the rows it is
+     about to read (`DC CIVAC`, allowed at EL0 with `SCTLR_EL1.UCI`), roughly ten times
+     faster. Smaller change, but an ABI flag, a window where a line fetched speculatively
+     between the invalidate and the read is stale (a rare wrong pixel), and all fallback
+     drawing still on the compositor's one thread.
 - `gpu_mem=256` on the Pi 4 (card and network boot): the Pi 3's 128 MiB leave room for three
   1080p decoders (about 35 MiB each); the fourth was refused.
 - Mode switches take the Pi 3's path (the firmware sets the timing, the driver checks the
