@@ -353,6 +353,8 @@ unsafe extern "C" {
 /// `tf` must live at the very top of the current thread's kernel stack (the next exception from
 /// EL0 will reuse that memory) and describe a valid EL0 context (`spsr` EL0t, mapped `elr`).
 pub unsafe fn return_to_user(tf: *const TrapFrame) -> ! {
+    // A program starts running: work for the clock governor (see `return_to_user_hook`).
+    crate::drivers::bcm2835_clk::work_started();
     // SAFETY: guaranteed by the caller.
     unsafe { return_to_user_asm(tf) }
 }
@@ -390,6 +392,12 @@ extern "C" fn el1_irq(_tf: &mut TrapFrame) {
 
 #[unsafe(no_mangle)]
 extern "C" fn el0_sync(tf: &mut TrapFrame) {
+    // A program running is work for the clock governor, also when its CPU never passed
+    // through idle (a shell or sshd starting it on its own CPU): without this, a clock
+    // lowered while the system was quiet stayed low under a busy program (`bench` over SSH
+    // on the Pi 4 ran at 600 MHz). Here, at a user entry, no lock is held (one relaxed load
+    // while the clock is high).
+    crate::drivers::bcm2835_clk::work_started();
     let ec = tf.esr >> 26;
     if ec == ec::SVC64 {
         super::cpu::irq_enable();

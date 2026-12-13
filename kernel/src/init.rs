@@ -51,6 +51,10 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::bcm2835_clk::init,
     },
     InitStage {
+        name: "cpudiag",
+        run: crate::arch::cpudiag::run,
+    },
+    InitStage {
         name: "leds",
         run: crate::drivers::leds::init,
     },

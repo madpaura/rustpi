@@ -188,10 +188,17 @@ pub fn send_ipi(cpu: usize, ipi: Ipi) {
 }
 
 /// Called by the exception vectors: handles every pending interrupt.
+/// Interrupts taken per line (diagnostics: `cpudiag` logs the busiest).
+pub static COUNTS: [core::sync::atomic::AtomicU32; 1024] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 1024];
+
 pub fn dispatch() {
     let Some(g) = irqchip::try_get() else { return };
     crate::sched::irq_enter();
     while let Some(ack) = g.ack() {
+        if let Some(c) = COUNTS.get(ack.intid as usize) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
         let slot = &HANDLERS[ack.intid as usize];
         let h = slot.handler.load(Ordering::Acquire);
         if h != 0 {

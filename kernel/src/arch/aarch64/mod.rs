@@ -4,6 +4,7 @@ pub mod bcm2836;
 pub mod boot;
 pub mod context;
 pub mod cpu;
+pub mod cpudiag;
 pub mod exceptions;
 pub mod fpu;
 pub mod gic;
