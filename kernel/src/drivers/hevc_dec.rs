@@ -19,7 +19,7 @@
 //! description of the block; this code is written for this kernel, not taken from it.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use vibe_abi::hevc as abi;
@@ -92,6 +92,8 @@ pub struct HevcBlock {
     /// Open decoder handles: the clock runs while there is one. Their pictures take turns on
     /// the block (`work`'s lock is held for a whole picture).
     users: Mutex<u32>,
+    /// The clock runs: the registers may be touched (the interrupt handler checks).
+    clocked: AtomicBool,
     work: Mutex<Work>,
     pictures: AtomicU64,
 }
@@ -144,19 +146,20 @@ pub fn init() {
         warn!("hevc: no interrupt in the tree");
         return;
     };
-    let b = BLOCK.call_once(|| HevcBlock {
+    BLOCK.call_once(|| HevcBlock {
         regs,
         intc,
         phase1: Event::new(),
         phase2: Event::new(),
         users: Mutex::new(0),
+        clocked: AtomicBool::new(false),
         work: Mutex::new(Work::default()),
         pictures: AtomicU64::new(0),
     });
-    // Both phases' interrupts enabled, anything pending dropped.
-    b.intc.write32(ICTRL, ACTIVE1_EN | ACTIVE2_EN);
-    let pending = b.intc.read32(ICTRL);
-    b.intc.write32(ICTRL, pending & !ICTRL_SET_ZERO);
+    // No register is touched here: the block's clock is off until a program opens it, and an
+    // access to an unclocked block is a bus error (an SError that killed init on the bench
+    // Pi 4 one boot in three, when the firmware had left the clock off). `claim` sets up the
+    // interrupt controller once the clock runs.
     if let Err(e) = irq::register_spec(spec, on_irq, 0) {
         warn!("hevc: interrupt {}: {:?}", spec.intid, e);
         return;
@@ -170,6 +173,9 @@ pub fn init() {
 
 fn on_irq(_intid: u32, _ctx: usize) {
     let Some(b) = get() else { return };
+    if !b.clocked.load(Ordering::Acquire) {
+        return;
+    }
     let v = b.intc.read32(ICTRL);
     if v & ICTRL_ANY == 0 {
         return;
@@ -230,10 +236,17 @@ impl HevcBlock {
     pub fn claim(&self) -> Result<(), Error> {
         let mut users = self.users.lock();
         if *users == 0 {
-            match bcm2835_clk::set_max(CLOCK_HEVC) {
-                Some(hz) => info!("hevc: clock at {} MHz", hz / 1_000_000),
-                None => warn!("hevc: the firmware did not start the clock"),
-            }
+            let Some(hz) = bcm2835_clk::set_max(CLOCK_HEVC) else {
+                // Not a register is touched without the clock (a bus error).
+                warn!("hevc: the firmware did not start the clock");
+                return Err(Error::Decode);
+            };
+            info!("hevc: clock at {} MHz", hz / 1_000_000);
+            self.clocked.store(true, Ordering::Release);
+            // Both phases' interrupts enabled, anything pending dropped.
+            self.intc.write32(ICTRL, ACTIVE1_EN | ACTIVE2_EN);
+            let pending = self.intc.read32(ICTRL);
+            self.intc.write32(ICTRL, pending & !ICTRL_SET_ZERO);
         }
         *users += 1;
         Ok(())
@@ -246,6 +259,7 @@ impl HevcBlock {
         *users = users.saturating_sub(1);
         if *users == 0 {
             *self.work.lock() = Work::default();
+            self.clocked.store(false, Ordering::Release);
             bcm2835_clk::set_min(CLOCK_HEVC);
         }
     }
