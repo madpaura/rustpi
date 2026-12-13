@@ -344,6 +344,11 @@ fn find_pixelvalve(
         };
         let pv = crate::mm::ioremap(pa as usize, 0x100).map_err(|_| "cannot map PixelValve")?;
         if !hvs5 || (pv.read32(PV_CONTROL) & PV_CONTROL_EN != 0 && pv_shows(&pv, w, h, hvs5)) {
+            if hvs5 {
+                // Which HDMI port the screen is on: where the sound goes (`vibe_rt::audio`).
+                let port = if name.ends_with('4') { "1" } else { "0" };
+                crate::hwinfo::set("display.hdmi_port", port);
+            }
             return Ok((pv, irq));
         }
     }

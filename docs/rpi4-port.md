@@ -158,6 +158,11 @@ on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware
   colour-matrix and filter-kernel words are the Pi 3's. On the bench board the Sintel trailer
   (1080p H.264) plays zero copy: drawing 0.135 ms a picture instead of about 10 ms, 1 late in
   120; the picture checked on the monitor.
+- Sound: the firmware's audio service (`AUDS`) numbers the Pi 4's destinations 0 automatic,
+  1 headphones, 2 HDMI0, 3 HDMI1 (as Raspberry Pi's Linux driver does), and its automatic
+  choice does not follow a monitor on HDMI1 (silence on the bench board). The HVS driver
+  records the screen's port (`display.hdmi_port`, from its PixelValve) and `vibe_rt::audio`
+  sends HDMI and automatic there; the trailer's AAC sound checked on the monitor.
 - Mode switches take the Pi 3's path (the firmware sets the timing, the driver checks the
   channel and the PixelValve): 1920x1080 -> 1280x720 in 0.2 s and back in 0.3 s on the bench
   board, both checked on the monitor.
@@ -283,5 +288,5 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
 | M0 (done) | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
 | M1 (done) | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
 | M2 (Ethernet, WiFi: done) | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
-| M3 (WiFi, Bluetooth, codecs: up) | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
+| M3 (WiFi, Bluetooth, codecs, HVS5, sound: up) | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
 | M4 | Beyond | 8 GB, USB 3, dual HDMI, extra buses |
