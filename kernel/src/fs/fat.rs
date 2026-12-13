@@ -90,7 +90,7 @@ impl vibe_fat::Disk for BlkDisk {
     }
 }
 
-fn map_err(e: vibe_fat::Error) -> Error {
+pub(crate) fn map_err(e: vibe_fat::Error) -> Error {
     use vibe_fat::Error as E;
     match e {
         E::Io => Error::IO,
@@ -112,7 +112,7 @@ fn map_err(e: vibe_fat::Error) -> Error {
 }
 
 /// Timestamps: wall clock when known, else monotonic (as vibe-fs).
-fn now_s() -> u64 {
+pub(crate) fn now_s() -> u64 {
     crate::drivers::rtc::wall_ns().unwrap_or_else(time::now_ns) / 1_000_000_000
 }
 
@@ -183,6 +183,11 @@ impl FatFs {
 
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    /// The block device the volume is on.
+    pub fn block_device(&self) -> &Arc<dyn BlockDevice> {
+        &self.dev
     }
 
     pub fn device(&self) -> &str {

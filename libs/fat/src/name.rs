@@ -152,6 +152,15 @@ pub fn display_short(raw: &[u8], nt: u8) -> String {
     }
 }
 
+/// A volume label (11 bytes, space padded, no dot between base and extension).
+pub fn display_label(raw: &[u8]) -> String {
+    let n = raw.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1);
+    raw[..n]
+        .iter()
+        .map(|&c| if (0x20..0x80).contains(&c) { c as char } else { '_' })
+        .collect()
+}
+
 /// A long name as its records' 13-unit parts: the name, a NUL, then 0xFFFF padding.
 pub fn lfn_parts(name: &str) -> Vec<[u16; 13]> {
     let mut u: Vec<u16> = name.encode_utf16().collect();

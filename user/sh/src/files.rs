@@ -129,6 +129,45 @@ impl Shell {
                     err!(self, "sync: {}\n", msg(e));
                 }
             }
+            "format" => match args {
+                [dir, kind, rest @ ..] if *kind == "fat" || *kind == "exfat" => {
+                    let k = if *kind == "fat" {
+                        fs::FormatKind::Fat
+                    } else {
+                        fs::FormatKind::ExFat
+                    };
+                    let label = if rest.is_empty() {
+                        String::from("USB DISK")
+                    } else {
+                        rest.join(" ")
+                    };
+                    match fs::format(&self.abs(dir), k, &label) {
+                        Ok(()) => {
+                            let shown = if *kind == "fat" {
+                                label.to_ascii_uppercase()
+                            } else {
+                                label.clone()
+                            };
+                            out!(self, "{}: formatted, now {}/{}\n", dir, fs::MEDIA, shown)
+                        }
+                        Err(Error::BUSY) => err!(self, "format: {}: a file on it is open\n", dir),
+                        Err(Error::NOT_FOUND) => {
+                            err!(self, "format: {}: not a removable disk\n", dir)
+                        }
+                        Err(Error::UNSUPPORTED) => {
+                            err!(self, "format: {}: this disk also holds /data\n", dir)
+                        }
+                        Err(Error::INVALID) => err!(
+                            self,
+                            "format: {:?}: not a name a {} volume can have\n",
+                            label,
+                            kind
+                        ),
+                        Err(e) => err!(self, "format: {}: {}\n", dir, msg(e)),
+                    }
+                }
+                _ => err!(self, "usage: format /media/NAME fat|exfat [NAME]\n"),
+            },
             "eject" => {
                 if args.is_empty() {
                     err!(self, "usage: eject /media/NAME\n");
@@ -142,6 +181,11 @@ impl Shell {
                         Err(Error::NOT_FOUND) => {
                             err!(self, "eject: {}: not a removable disk\n", a)
                         }
+                        Err(Error::UNSUPPORTED) => err!(
+                            self,
+                            "eject: {}: this disk also holds /data: power off before removing it\n",
+                            a
+                        ),
                         Err(e) => err!(self, "eject: {}: {}\n", a, msg(e)),
                     }
                 }

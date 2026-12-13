@@ -17,6 +17,7 @@ extern crate alloc;
 
 pub mod exfat;
 pub mod fat;
+pub mod format;
 pub mod name;
 pub mod time;
 

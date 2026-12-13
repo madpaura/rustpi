@@ -150,7 +150,7 @@ impl<D: Disk> Fat<D> {
         };
         let label_at = if kind == Kind::Fat32 { 66 } else { 38 };
         let label = (b[label_at] == 0x29)
-            .then(|| name::display_short(&b[label_at + 5..label_at + 16], 0))
+            .then(|| name::display_label(&b[label_at + 5..label_at + 16]))
             .filter(|l| !l.is_empty() && l != "NO NAME");
         Ok(Geometry {
             disk: None,
@@ -522,7 +522,7 @@ impl<D: Disk> Fat<D> {
                 break;
             }
             if r[0] != 0xe5 && r[11] & ATTR_LFN != ATTR_LFN && r[11] & ATTR_VOLUME != 0 {
-                let l = name::display_short(&r[..11], 0);
+                let l = name::display_label(&r[..11]);
                 if !l.is_empty() {
                     self.label = Some(l);
                 }

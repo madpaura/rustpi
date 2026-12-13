@@ -350,11 +350,15 @@ userspace).
   mounted at `/media/<label>` (else `/media/sda1`) when plugged in, and unmounted when pulled out (open
   files then fail; unwritten changes are lost). Nothing else on such a disk is touched or formatted.
   `FS_EJECT` (87, `vibe_rt::fs::eject`, the shell's `eject`) writes out and unmounts every volume of
-  the disk; `BUSY` while a file on it is open. `FS_MEDIA_WATCH` (88, `vibe_rt::fs::MediaWatch`, object
+  the disk; `BUSY` while a file on it is open, `UNSUPPORTED` when the disk also holds `/data` (a Pi card
+  image on a stick). `FS_FORMAT` (89, `vibe_rt::fs::format`, the shell's `format DIR fat|exfat [NAME]`,
+  Files' folder menu "Format…") erases one such volume and makes a new FAT (FAT32, FAT16/12 when small)
+  or exFAT one (`vibe_fat::format`, Microsoft's cluster sizes; fsck-clean), mounted again under its
+  new name; same refusals. `FS_MEDIA_WATCH` (88, `vibe_rt::fs::MediaWatch`, object
   `obj::MEDIA_WATCH`) is signalled on every mount and unmount there: the Files app lists each volume
   under Locations (USB icon) and shows Eject in its status bar and folder menu on one, without
   polling. `cargo xtask e2e --only media` covers it (a FAT32 stick built by `xtask/src/fat.rs`,
-  QMP hot-unplug and re-plug). FAT volumes (`fs/fat.rs` on `vibe-fat`) commit the FAT
+  QMP hot-unplug and re-plug, `format` to exFAT checked on the host). FAT volumes (`fs/fat.rs` on `vibe-fat`) commit the FAT
   1 s after the first change (the write-back thread's `Committer`); names compare without case, an
   unlinked file is gone for its open handles too.
 - **Secret store** (`kernel/src/fs/secrets.rs`, `vibe_rt::secret`): records in `/data/.secrets`
@@ -641,7 +645,7 @@ userspace).
   a function removes the function), `local`, `shift`, `exit`, `return` (statuses modulo 256; not a number: 255 and a message), `break`,
   `continue`, `.`/`source` (`. /dev/null` is empty), `wait [pid]`, `command -v`, `type`, `which`, `sleep N[smh]`, `seq`, `basename`,
   `dirname`, `mktemp [-d]` (in `$TMPDIR`), `tee [-a]`, `date [-u] [+FORMAT]`, the file
-  commands (`ls cat cd pwd mkdir rm rmdir mv cp touch write df stat sync eject`), `jobs kill ps threads mem uptime
+  commands (`ls cat cd pwd mkdir rm rmdir mv cp touch write df stat sync eject format`), `jobs kill ps threads mem uptime
   uname history clear help poweroff reboot`. `declare`, `typeset`, `readonly`, `trap`, `eval`, `alias`,
   `shopt`, `let`, `exec`, `getopts`, `mapfile`, `pushd`/`popd`... are refused with what to use instead
   (status 2), as are arrays, `${!N}`, `=~`, subshells `( ... )` (use `{ ...; }` or `sh -c`), process

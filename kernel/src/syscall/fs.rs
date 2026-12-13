@@ -49,6 +49,20 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
             let p = path(a[0], a[1])?;
             fs::media::eject(fs::UserPath::parse(&p)?.comps()).map(|_| 0)
         }
+        sys::FS_FORMAT => {
+            let p = path(a[0], a[1])?;
+            let kind = match a[2] {
+                vfs::FORMAT_FAT => vibe_fat::format::Kind::Fat,
+                vfs::FORMAT_EXFAT => vibe_fat::format::Kind::ExFat,
+                _ => return Err(Error::INVALID),
+            };
+            if a[4] > 64 {
+                return Err(Error::INVALID);
+            }
+            let label = String::from_utf8(copy_vec_from_user(a[3] as usize, a[4] as usize, 64)?)
+                .map_err(|_| Error::INVALID)?;
+            fs::media::format(fs::UserPath::parse(&p)?.comps(), kind, &label).map(|_| 0)
+        }
         sys::FS_MEDIA_WATCH => {
             let p = proc::current();
             if a[0] == 0 {

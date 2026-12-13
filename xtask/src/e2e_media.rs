@@ -5,6 +5,8 @@
 //! * the shell writes a file there; the file manager opens the volume and shows its Eject
 //!   button; ejecting is refused while a file on it is open, then done with the button, and
 //!   the app leaves the volume; the file written is on the image afterwards (read on the host);
+//! * formatted as exFAT from the shell (`format`): mounted again as `/media/Fresh Disk`,
+//!   empty, written; the stick checked on the host afterwards (vibe-fat, `fsck.exfat`);
 //! * pulled out (QMP `device_del`) and plugged in again (`blockdev-add` + `device_add`), it is
 //!   mounted again, and pulled out without ejecting it is unmounted;
 //! * the serial log holds no panic.
@@ -109,6 +111,8 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     )?;
     sleep(400);
     shot(s, "media-2-ejected", out)?;
+    // Ejected: what the guest wrote is on the stick (read on the host; QEMU writes through).
+    check_fat32(out, &mut r)?;
 
     // Pulled out, plugged in again: mounted again; pulled out without eject: unmounted.
     s.qmp("device_del", Some(r#"{"id":"stick0"}"#))?;
@@ -136,6 +140,25 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     });
     s.serial_line("ls /media/E2ESTICK")?;
     s.wait_serial("guest.txt", t)?;
+    // Formatted as exFAT from the shell: mounted again under the new name, empty; written.
+    s.serial_line("format /media/E2ESTICK exfat Fresh Disk")?;
+    let f = s.wait_serial("formatted as exFAT", Duration::from_secs(30))?;
+    r.check(f.contains("\"Fresh Disk\""), || format!("format line: {f}"));
+    let m = s.wait_serial("media: exFAT sd", t)?;
+    r.check(m.ends_with("at /media/Fresh Disk"), || {
+        format!("after format: {m}")
+    });
+    // (`ent""ries` so that the echoed command line does not match.)
+    s.serial_line("n=$(ls '/media/Fresh Disk' | wc -l); echo ent\"\"ries=$n")?;
+    let n = s.wait_serial("entries=", t)?;
+    r.check(
+        n.split("entries=").nth(1).map(str::trim) == Some("0"),
+        || format!("after format: {n}"),
+    );
+    s.serial_line(
+        "echo after-format > '/media/Fresh Disk/after format.txt'; sync; echo synced=$?",
+    )?;
+    s.wait_serial("synced=0", t)?;
     s.qmp("device_del", Some(r#"{"id":"stick1"}"#))?;
     s.wait_serial("removed without eject", t)?;
     s.serial_line("ls /media; echo listed=done")?;
@@ -143,8 +166,8 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     Ok(r)
 }
 
-/// After the run: what the guest wrote before ejecting is on the stick.
-pub fn check_stick(out: &Path, r: &mut Report) -> Result<(), String> {
+/// After the eject: what the guest wrote is on the stick's FAT32 volume.
+fn check_fat32(out: &Path, r: &mut Report) -> Result<(), String> {
     let p = stick_path(out);
     let img = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     let fat = crate::fat::Reader::new(&img)?;
@@ -157,5 +180,66 @@ pub fn check_stick(out: &Path, r: &mut Report) -> Result<(), String> {
     r.check(hello.as_deref() == Ok(HELLO), || {
         format!("hello.txt: {hello:?}")
     });
+    Ok(())
+}
+
+/// The stick image, read-only, for vibe-fat.
+struct Mem(Vec<u8>);
+
+impl vibe_fat::Disk for Mem {
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), vibe_fat::Error> {
+        let at = sector as usize * vibe_fat::SECTOR;
+        let src = self.0.get(at..at + buf.len()).ok_or(vibe_fat::Error::Io)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), vibe_fat::Error> {
+        Err(vibe_fat::Error::Io)
+    }
+    fn sectors(&self) -> u64 {
+        (self.0.len() / vibe_fat::SECTOR) as u64
+    }
+}
+
+/// After the run: the stick holds the exFAT volume the guest made, with the file written
+/// after the format; `fsck.exfat` (when the host has it) finds it clean.
+pub fn check_stick(out: &Path, r: &mut Report) -> Result<(), String> {
+    let p = stick_path(out);
+    let img = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut v = match vibe_fat::Volume::open(Mem(img)) {
+        Ok(v) => v,
+        Err((e, _)) => {
+            r.check(false, || {
+                format!("the formatted stick does not open: {e:?}")
+            });
+            return Ok(());
+        }
+    };
+    r.check(
+        v.kind() == "exFAT" && v.label() == Some("Fresh Disk"),
+        || format!("formatted stick: {} {:?}", v.kind(), v.label()),
+    );
+    let root = v.root();
+    let got = v.lookup(root, "after format.txt").and_then(|e| {
+        let mut b = vec![0u8; e.size as usize];
+        v.read(&e, 0, &mut b).map(|_| b)
+    });
+    r.check(got.as_deref() == Ok(b"after-format\n".as_slice()), || {
+        format!("after format.txt: {got:?}")
+    });
+    if let Some(fsck) = ["/usr/sbin/fsck.exfat", "/sbin/fsck.exfat"]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+    {
+        let o = std::process::Command::new(fsck)
+            .arg("-n")
+            .arg(&p)
+            .output()
+            .map_err(|e| e.to_string())?;
+        r.check(o.status.success(), || {
+            format!("fsck.exfat: {}", String::from_utf8_lossy(&o.stdout))
+        });
+    }
     Ok(())
 }
