@@ -507,7 +507,8 @@ The code is under the [MIT licence](LICENSE), except `libs/hevc-rpi` (the Pi 4 H
 command lists, which follow Linux's `hevc_dec` driver): **GPL-2.0-or-later**, see
 [libs/hevc-rpi/COPYING.md](libs/hevc-rpi/COPYING.md). The programs that link it, `/bin/video` and
 `/bin/hevcdec`, are therefore GPL-2.0-or-later as a whole; the kernel and every other program stay
-MIT. The fonts baked into the image, Lato and Source
+MIT. The GPL's text: [libs/hevc-rpi/LICENSE-GPL-2.0](libs/hevc-rpi/LICENSE-GPL-2.0), and
+`/licenses/GPL-2.0.txt` in the system image. The fonts baked into the image, Lato and Source
 Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`). The Raspberry Pi 3's
 firmware files in `firmware/rpi` (boot, WiFi, Bluetooth) are Broadcom's, Cypress's and Raspberry
 Pi's, under their own licences (see [firmware/rpi/README.md](firmware/rpi/README.md)).
