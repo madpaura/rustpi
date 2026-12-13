@@ -419,6 +419,13 @@ impl Wlan {
             net::wake();
         }
         let mut bus = self.bus.lock();
+        // Which command the firmware refused, for the log (chips differ in what they take).
+        let step = |what: &'static str, r: Result<(), BusError>| {
+            if let Err(e) = &r {
+                warn!("wifi: join: {} refused: {:?}", what, e);
+            }
+            r
+        };
         let _ = bus.ioctl(sdpcm::WLC_DISASSOC, true, &mut [0u8; 4]);
         let bsscfg = |v: i32| {
             let mut b = [0u8; 8]; // bss config 0, then the value
@@ -426,11 +433,11 @@ impl Wlan {
             b
         };
         if psk.is_empty() {
-            bus.set_u32(WLC_SET_WSEC, 0)?;
-            bus.set_var("bsscfg:sup_wpa", &bsscfg(0))?;
+            step("WLC_SET_WSEC", bus.set_u32(WLC_SET_WSEC, 0))?;
+            step("sup_wpa", bus.set_var("bsscfg:sup_wpa", &bsscfg(0)))?;
         } else {
-            bus.set_u32(WLC_SET_WSEC, TKIP_AES)?;
-            bus.set_var("bsscfg:sup_wpa", &bsscfg(1))?;
+            step("WLC_SET_WSEC", bus.set_u32(WLC_SET_WSEC, TKIP_AES))?;
+            step("sup_wpa", bus.set_var("bsscfg:sup_wpa", &bsscfg(1)))?;
             let _ = bus.set_var("bsscfg:sup_wpa2_eapver", &bsscfg(-1));
             let _ = bus.set_var("bsscfg:sup_wpa_tmo", &bsscfg(2500));
             sched::sleep(Duration::from_millis(2));
@@ -442,20 +449,20 @@ impl Wlan {
             pmk[4..4 + psk.len()].copy_from_slice(psk);
             let r = bus.ioctl(sdpcm::WLC_SET_WSEC_PMK, true, &mut pmk);
             pmk.fill(0);
-            r?;
+            step("WLC_SET_WSEC_PMK", r)?;
         }
-        bus.set_u32(sdpcm::WLC_SET_INFRA, 1)?;
-        bus.set_u32(sdpcm::WLC_SET_AUTH, 0)?;
+        step("WLC_SET_INFRA", bus.set_u32(sdpcm::WLC_SET_INFRA, 1))?;
+        step("WLC_SET_AUTH", bus.set_u32(sdpcm::WLC_SET_AUTH, 0))?;
         let auth = match (psk.is_empty(), wpa1) {
             (true, _) => 0,
             (false, true) => WPA_AUTH_PSK,
             (false, false) => WPA2_AUTH_PSK,
         };
-        bus.set_u32(WLC_SET_WPA_AUTH, auth)?;
+        step("WLC_SET_WPA_AUTH", bus.set_u32(WLC_SET_WPA_AUTH, auth))?;
         let mut ss = [0u8; 4 + w::SSID_MAX];
         ss[0..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
         ss[4..4 + ssid.len()].copy_from_slice(ssid);
-        bus.ioctl(sdpcm::WLC_SET_SSID, true, &mut ss)?;
+        step("WLC_SET_SSID", bus.ioctl(sdpcm::WLC_SET_SSID, true, &mut ss))?;
         Ok(())
     }
 

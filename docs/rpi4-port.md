@@ -98,8 +98,12 @@ Pi 3's); 4 GB boards first.
   the B+'s `boardflags3` the firmware runs but the chip's HT clock never comes up.
 - The SDIO controller shares its interrupt (GIC SPI 126) with EMMC2: `irq::register_shared`,
   and each handler checks its own controller's status first.
-- On the bench board: firmware 7.45.286 running, interrupt driven, the boot scan (`wifiscan`)
-  found 8 networks. Joining one is not yet checked.
+- The firmware must have its own WPA supplicant (`idsup` in its feature string): the driver
+  joins with `sup_wpa`. linux-firmware's 7.45.286 (20261124) dropped it (`sup_wpa` refused,
+  -23 "unsupported"), so the 43455 firmware is pinned to 7.45.234 (snapshot 20250317).
+- On the bench board: joined the home network saved on a RustPi USB stick's `/data` in 2 s,
+  DHCP over WiFi, pings and a screen capture over it; the boot scan (`wifiscan`) found 8
+  networks.
 
 ## Bluetooth (CYW43455)
 
@@ -264,5 +268,5 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
 | M0 (done) | Kernel log on the Pi 4 and QEMU `raspi4b` | firmware, tooling, GIC, timer, SMP, memory, mailbox, UART |
 | M1 (done) | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
 | M2 (Ethernet, WiFi: done) | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
-| M3 (WiFi, Bluetooth: up) | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
+| M3 (WiFi, Bluetooth, codecs: up) | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
 | M4 | Beyond | 8 GB, USB 3, dual HDMI, extra buses |

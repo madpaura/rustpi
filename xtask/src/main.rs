@@ -975,12 +975,7 @@ fn netboot_cmd(args: &[String], board: Board) -> Result<ExitCode, String> {
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
     // No SD card when booting from the network: `/data` is a USB stick's data partition (the
     // card image on a stick), else a whole stick formatted as vibe-fs.
-    let mut base = rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda");
-    if board == Board::Rpi4 {
-        // Development boots keep the PL011 as the console (`--append bt=on` gives it to
-        // Bluetooth).
-        base = base.replace(" bt=on", "");
-    }
+    let base = rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda");
     let cmd = cmdline(&o, &base);
     let dir = dir.unwrap_or_else(|| {
         let name = if board == Board::Rpi4 { "tftp-rpi4" } else { "tftp" };
