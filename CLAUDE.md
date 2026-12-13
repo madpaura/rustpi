@@ -323,7 +323,10 @@ userspace).
   interrupt-driven 4 KiB queues, `READABLE`/`WRITABLE`; an open port holds the ARM clock at its maximum
   (`bcm2835_clk::hold_max`: the core clock, which divides the baud rate, follows ARM turbo). The ARM clock is
   on demand by default (`bcm2835_clk` governor: 600 MHz after a quiet second, back up when an idle CPU finds
-  work, no wake-ups while idle; `armclk=max|keep`). `SYS_INFO` `info::POWER` (`PowerInfo`): the firmware's
+  work or a program enters the kernel, `work_started` at EL0 entry: a program started on a busy CPU, as
+  sshd starts one, otherwise ran at 600 MHz; no wake-ups while idle; `armclk=max|keep`). `cpudiag` (boot
+  argument, Cortex-A72): the core's control registers, in-kernel ALU/L1/L2/RAM timings by the cycle
+  counter, and the busiest interrupt lines every 10 s (`irq::COUNTS`). `SYS_INFO` `info::POWER` (`PowerInfo`): the firmware's
   throttled/under-voltage bits, which the panel shows as a lightning bolt. `/bin/rtc` (an I2C DS3231/DS1307:
   init runs `rtc --boot` before ntp, which then writes each sync back, `--rtc`). `vibe_rt::uart`, `/bin/uart`.
   `UART_OPEN` ports 1 and up are USB serial adapters (`drivers/usb/serial.rs` behind the `drivers::serial::

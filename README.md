@@ -118,15 +118,44 @@ back to the card. The port's notes, with what the board showed:
 
 ### Boot
 
-Measured on the bench Pi 4 (release build, network boot, kernel entry = 0):
+Measured on the bench Pi 4 (release card image from the SD card, kernel entry = 0):
 
 | Milestone | Time |
 |---|---|
 | All four CPUs online | 0.14 s |
-| USB keyboard and mouse (VL805 over PCIe) | 0.86 s |
-| `/data` mounted (USB stick) | 1.33 s |
-| Desktop on screen | **2.0 s** |
-| WiFi joined (the saved network) | 5.1 s |
+| USB keyboard and mouse (VL805 over PCIe) | 0.88 s |
+| `/data` mounted (the SD card's data partition) | 1.01 s |
+| Desktop on screen | **1.7 s** (2.0 s booted over the network) |
+| Ethernet link, address by DHCP | 3.4 s, 6.7 s |
+
+### Performance
+
+Measured with `bench` (release build, RustPi 0.10.0, Raspberry Pi 4 Model B Rev 1.5, 4 GB; `/data`
+on a USB 2.0 stick, the network over WiFi, as in the Pi 3's table). The Pi 3's numbers in brackets.
+
+| Area | Measurement | Result |
+|---|---|---|
+| CPU | SHA-256, 1 core / 4 cores together | 67.7 / 273 MB/s, 4.03× scaling (38.4 / 155) |
+| CPU | inflate (gzip decompression), 1 core | 133 MB/s (72.7) |
+| CPU | sort 1M u32 keys, 1 core | 15.0 Mkeys/s (9.08) |
+| Memory | read / fill / copy 64 MiB, 1 core | 3.97 / 3.16 / 2.24 GB/s (1.96 / 1.52 / 0.90) |
+| Memory | load latency L1 / L2 / RAM | 8.67 / 19.5 / 170 ns (5.83 / 17.5 / 193) |
+| System | null system call | 316 ns (216) |
+| System | channel round trip, across CPUs | 11.0 µs (8.57) |
+| System | thread start + join / process start + exit + wait | 24.9 µs / 0.05 ms (28 µs / 0.07 ms) |
+| Disk | sequential read / write + sync (USB 2.0 stick as `/data`) | 32.6 / 7.33 MB/s (30.6 / 6.78) |
+| Disk | create 1000 files of 1 KiB | 30,258 files/s (16,573) |
+| Network | TCP loopback | 154 MB/s, 16,614 connections/s (62.5 MB/s, 10,012) |
+| Network | TCP over WiFi to a PC: download / upload | 42.3 / 23.6 Mbit/s (28.0 / 17.9) |
+| Crypto | ChaCha20-Poly1305 (TLS, SSH) / AES-128-GCM | 110 / 32.4 MB/s (73.5 / 18.4) |
+| Crypto | X25519 / Ed25519 sign / Ed25519 verify | 3270 / 2819 / 2611 ops/s (1916 / 1675 / 1554) |
+| Graphics | window blend, full frame: scalar / NEON | 138 / 266 Mpx/s (61.3 / 117) |
+| Graphics | translucent fill, full frame: scalar / NEON | 191 / 349 Mpx/s (99.5 / 221) |
+| Video | H.265 on the HEVC block, 1080p / 4K | 3.3 / 13.8 ms a picture (below) |
+| Power | ARM clock idle / busy (on demand) | 600 MHz / 1.5 GHz |
+
+System calls and channel round trips are slower than on the Pi 3 despite the faster core; why is
+not known yet.
 
 ### H.265
 
