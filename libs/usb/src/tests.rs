@@ -943,3 +943,45 @@ fn descriptors_never_panic() {
         let _ = PortStatus::parse(b);
     });
 }
+
+#[test]
+fn ss_hub_descriptor_and_port_status() {
+    use crate::desc::{LinkState, SsHubDescriptor, SsPortStatus};
+    // A 4-port SuperSpeed hub (a VIA VL817's, as USB 3.2 10.15.2.1 lays it out).
+    let d: [u8; 12] = [12, 0x2a, 4, 0x09, 0x00, 50, 0, 0, 0, 0, 0b0000_0100, 0];
+    let h = SsHubDescriptor::parse(&d).unwrap();
+    assert_eq!(
+        (h.ports, h.characteristics, h.power_on_to_good_2ms, h.removable),
+        (4, 0x0009, 50, 0b100)
+    );
+    assert_eq!(SsHubDescriptor::parse(&d[..11]), Err(DescError::Short));
+    let mut bad = d;
+    bad[1] = 0x29;
+    assert_eq!(SsHubDescriptor::parse(&bad), Err(DescError::BadType));
+    bad = d;
+    bad[2] = 16;
+    assert!(SsHubDescriptor::parse(&bad).is_err());
+
+    // Connected, enabled, U0, powered; connection change.
+    let s = SsPortStatus::parse(&[0x03, 0x02, 0x01, 0x00]).unwrap();
+    assert!(s.connected() && s.enabled() && s.powered() && !s.resetting());
+    assert_eq!(s.link_state(), LinkState::U0);
+    assert!(s.connection_changed() && !s.reset_changed());
+    // Nothing attached: RxDetect (5 << 5 = 0xa0), powered.
+    let s = SsPortStatus::parse(&[0xa0, 0x02, 0, 0]).unwrap();
+    assert_eq!(s.link_state(), LinkState::RxDetect);
+    assert!(!s.connected() && !s.needs_warm_reset());
+    // SS.Inactive (6 << 5 = 0xc0) needs a warm reset; warm reset and link changes.
+    let s = SsPortStatus::parse(&[0xc1, 0x02, 0x60, 0x00]).unwrap();
+    assert!(s.needs_warm_reset());
+    assert!(s.warm_reset_changed() && s.link_state_changed() && !s.config_error_changed());
+    // Setup packets.
+    assert_eq!(
+        crate::setup::Setup::set_hub_depth(1).to_bytes(),
+        [0x20, 12, 1, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        crate::setup::Setup::ss_hub_descriptor().to_bytes(),
+        [0xa0, 6, 0, 0x2a, 0, 0, 12, 0]
+    );
+}

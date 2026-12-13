@@ -49,6 +49,8 @@ struct Pipes {
     bulk_out: PipeId,
     interface: u16,
     tag: u32,
+    /// `usbbench`: microseconds spent in the CBW, data and CSW stages (when `Some`).
+    timing: Option<[u64; 3]>,
 }
 
 pub struct Storage {
@@ -125,7 +127,16 @@ impl Pipes {
         cbw[13] = 0; // LUN
         cbw[14] = cdb.len() as u8;
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
-        if let Err(e) = self.bulk(false, &mut cbw) {
+        let mut t = crate::time::Instant::now();
+        let mut lap = |p: &mut Pipes, k: usize| {
+            if let Some(tm) = &mut p.timing {
+                tm[k] += t.elapsed().as_micros() as u64;
+                t = crate::time::Instant::now();
+            }
+        };
+        let r = self.bulk(false, &mut cbw);
+        lap(self, 0);
+        if let Err(e) = r {
             if e == XferError::Stall {
                 self.reset_recovery();
             }
@@ -133,7 +144,9 @@ impl Pipes {
         }
         let mut moved = 0;
         if !data.is_empty() {
-            match self.bulk(dir_in, data) {
+            let r = self.bulk(dir_in, data);
+            lap(self, 1);
+            match r {
                 Ok(n) => moved = n,
                 // A stalled data stage: clear it and read the CSW anyway (BOT 6.7.2).
                 Err(XferError::Stall) => self.clear_halt(dir_in),
@@ -141,7 +154,9 @@ impl Pipes {
             }
         }
         let mut csw = [0u8; 13];
-        let n = match self.bulk(true, &mut csw) {
+        let r = self.bulk(true, &mut csw);
+        lap(self, 2);
+        let n = match r {
             Ok(n) => n,
             Err(XferError::Stall) => {
                 self.clear_halt(true);
@@ -171,11 +186,22 @@ impl Pipes {
 
 impl Storage {
     fn io(&self, lba: u64, buf: &mut [u8], write: bool) -> Result<(), BlockError> {
+        self.io_in(lba, buf, write, MAX_COMMAND_BYTES)
+    }
+
+    /// I/O in SCSI commands of at most `max_command` bytes.
+    fn io_in(
+        &self,
+        lba: u64,
+        buf: &mut [u8],
+        write: bool,
+        max_command: usize,
+    ) -> Result<(), BlockError> {
         if self.gone.load(Ordering::Acquire) {
             return Err(BlockError::Io);
         }
         let mut p = self.pipes.lock();
-        let per = (MAX_COMMAND_BYTES / self.block_size).max(1);
+        let per = (max_command / self.block_size).clamp(1, 0xffff);
         for (k, chunk) in buf.chunks_mut(per * self.block_size).enumerate() {
             let at = lba + (k * per) as u64;
             let at32 = u32::try_from(at).map_err(|_| BlockError::OutOfRange)?;
@@ -287,6 +313,7 @@ pub fn attach(usb: &UsbDevice, iface: &Interface) -> Option<Handle> {
         bulk_out: usb.pipe(&eout)?,
         interface: iface.number as u16,
         tag: 0,
+        timing: None,
     };
     let mut inq = [0u8; 36];
     let name_str = match p.command(&[0x12, 0, 0, 0, 36, 0], &mut inq, true) {
@@ -357,6 +384,10 @@ pub fn attach(usb: &UsbDevice, iface: &Interface) -> Option<Handle> {
         gone: AtomicBool::new(false),
     });
     block::register(s.clone());
+    if crate::bootargs::has("usbbench") {
+        let b = s.clone();
+        let _ = sched::spawn("usb-bench", move || bench(&b));
+    }
     // The Pi card image on a stick (booting from USB): its data partition first.
     let disk: Arc<dyn block::BlockDevice> = s.clone();
     for p in crate::drivers::partition::scan_mbr(&disk) {
@@ -367,6 +398,80 @@ pub fn attach(usb: &UsbDevice, iface: &Interface) -> Option<Handle> {
         crate::fs::media::disk_added(disk);
     }
     Some(Handle(s))
+}
+
+/// `usbbench`: reads the first 64 MiB of the disk (or all of a smaller one) once with each
+/// SCSI command size and logs the speeds. Read-only: no filesystem is involved, nothing is
+/// written.
+fn bench(s: &Storage) {
+    let total = (64usize << 20).min(s.blocks as usize * s.block_size);
+    let mut buf = alloc::vec![0u8; 1 << 20];
+    let mut line = String::new();
+    for cmd in [64usize << 10, 256 << 10, 1 << 20] {
+        let t = crate::time::Instant::now();
+        let mut at = 0usize;
+        let mut ok = true;
+        while at < total {
+            let n = (total - at).min(buf.len());
+            let lba = (at / s.block_size) as u64;
+            if s.io_in(lba, &mut buf[..n], false, cmd).is_err() {
+                ok = false;
+                break;
+            }
+            at += n;
+        }
+        let us = t.elapsed().as_micros() as u64;
+        if ok {
+            line.push_str(&format!(
+                ", {} KiB commands {} MB/s",
+                cmd >> 10,
+                total as u64 / us.max(1)
+            ));
+        } else {
+            line.push_str(&format!(", {} KiB commands failed", cmd >> 10));
+        }
+    }
+    info!(
+        "usb: {} bench: read {} MiB{}",
+        s.name,
+        total >> 20,
+        line
+    );
+    // Where the time goes: 256 commands of 64 KiB, each stage timed; USB 3 link errors
+    // counted meanwhile.
+    let hc = s.pipes.lock().hc;
+    let before = hc.link_errors();
+    s.pipes.lock().timing = Some([0; 3]);
+    let n = 256u64;
+    // 1 GiB in when the disk is that large (another region than the passes above).
+    let base = if s.blocks * s.block_size as u64 > 2 << 30 {
+        (1u64 << 30) / s.block_size as u64
+    } else {
+        0
+    };
+    for k in 0..n {
+        let lba = base + k * (65536 / s.block_size as u64);
+        if s.io_in(lba, &mut buf[..65536], false, 65536).is_err() {
+            break;
+        }
+    }
+    let tm = s.pipes.lock().timing.take().unwrap_or_default();
+    for (p, e, sc) in hc.link_errors() {
+        if sc & 1 != 0 {
+            let e0 = before.iter().find(|b| b.0 == p).map_or(0, |b| b.1);
+            info!(
+                "usb: {} bench: USB 3 root port {}: link errors {} -> {}, PORTSC {:#010x}",
+                s.name, p, e0, e, sc
+            );
+        }
+    }
+    info!(
+        "usb: {} bench: per 64 KiB command: CBW {} us, data {} us, CSW {} us",
+        s.name,
+        tm[0] / n,
+        tm[1] / n,
+        tm[2] / n
+    );
 }
 
 /// The device went away: its I/O fails from now on.

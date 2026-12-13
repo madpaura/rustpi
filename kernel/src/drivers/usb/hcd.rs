@@ -393,6 +393,14 @@ impl Hcd {
         }
     }
 
+    /// Diagnostics: link error counts of USB 3 root ports `(port, errors, PORTSC)` (xHCI).
+    pub fn link_errors(&self) -> alloc::vec::Vec<(u8, u16, u32)> {
+        match self {
+            Hcd::Dwc2(_) => alloc::vec::Vec::new(),
+            Hcd::Xhci(h) => h.link_errors(),
+        }
+    }
+
     /// Root ports are `1..=root_ports()`.
     pub fn root_ports(&self) -> u8 {
         match self {

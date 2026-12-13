@@ -10,6 +10,8 @@ pub mod desc_type {
     pub const HID: u8 = 0x21;
     pub const HID_REPORT: u8 = 0x22;
     pub const HUB: u8 = 0x29;
+    /// The SuperSpeed hub descriptor (USB 3.2 10.15.2.1).
+    pub const SS_HUB: u8 = 0x2a;
 }
 
 /// Hub port feature selectors (USB 2.0 table 11-17).
@@ -26,6 +28,12 @@ pub mod port_feature {
     pub const C_SUSPEND: u16 = 18;
     pub const C_OVER_CURRENT: u16 = 19;
     pub const C_RESET: u16 = 20;
+    /// SuperSpeed hubs (USB 3.2 table 10-11): link state, warm ("BH") reset, their changes.
+    pub const PORT_LINK_STATE: u16 = 5;
+    pub const C_PORT_LINK_STATE: u16 = 25;
+    pub const C_PORT_CONFIG_ERROR: u16 = 26;
+    pub const BH_PORT_RESET: u16 = 28;
+    pub const C_BH_PORT_RESET: u16 = 29;
 }
 
 // bmRequestType: direction | type | recipient.
@@ -38,6 +46,7 @@ const OTHER: u8 = 3;
 const GET_STATUS: u8 = 0;
 const CLEAR_FEATURE: u8 = 1;
 const SET_FEATURE: u8 = 3;
+const SET_HUB_DEPTH: u8 = 12;
 const SET_ADDRESS: u8 = 5;
 const GET_DESCRIPTOR: u8 = 6;
 const SET_CONFIGURATION: u8 = 9;
@@ -129,6 +138,18 @@ impl Setup {
     }
 
     /// Ports are numbered from 1.
+    /// The SuperSpeed hub descriptor (12 bytes).
+    pub fn ss_hub_descriptor() -> Setup {
+        let value = u16::from(desc_type::SS_HUB) << 8;
+        Setup::new(IN | CLASS, GET_DESCRIPTOR, value, 0, 12)
+    }
+
+    /// SET_HUB_DEPTH (USB 3.2 10.16.2.9): a SuperSpeed hub's tier below the root (0 on a
+    /// root port), needed for routing before its ports are used.
+    pub fn set_hub_depth(depth: u16) -> Setup {
+        Setup::new(CLASS, SET_HUB_DEPTH, depth, 0, 0)
+    }
+
     pub fn hub_port_status(port: u16) -> Setup {
         Setup::new(IN | CLASS | OTHER, GET_STATUS, 0, port, 4)
     }
