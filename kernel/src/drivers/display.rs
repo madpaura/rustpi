@@ -425,8 +425,11 @@ pub struct VideoPicture {
     /// The memory (kept alive while shown).
     pub buffer: Arc<crate::drivers::vcsm::VcBuffer>,
     pub bt709: bool,
-    /// One premultiplied ARGB plane (`offsets[0]`, `pitches[0]`), else I420.
+    /// One premultiplied ARGB plane (`offsets[0]`, `pitches[0]`), else I420 or SAND.
     pub argb: bool,
+    /// SAND (0: not; else the bit depth, 8 or 10): columns of `pitches[0]` rows, luma rows
+    /// from `offsets[0]`, chroma rows from `offsets[1]`.
+    pub sand: u8,
     /// Over the framebuffer (an animating window), else under it.
     pub above: bool,
     /// The plane's own opacity, multiplied with its per-pixel alpha (255: as drawn).

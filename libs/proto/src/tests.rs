@@ -59,6 +59,7 @@ fn requests() -> Vec<Request> {
             offsets: [0, 1920 * 1088, 1920 * 1088 * 5 / 4],
             pitches: [1920, 960, 960],
             bt709: true,
+            format: VIDEO_SAND8,
         },
         Request::VideoShow { window: 3, slot: 0, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
         Request::VideoShow { window: 3, slot: MAX_VIDEO_SLOTS - 1, index: MAX_VIDEO_BUFFERS - 1, area: Rect::new(4, 4, 640, 360), crop: Rect::new(0, 0, 1280, 720) },
@@ -493,6 +494,7 @@ fn video_buffer_index_and_handles_are_checked() {
         offsets: [0; 3],
         pitches: [2, 1, 1],
         bt709: false,
+        format: VIDEO_I420,
     };
     req.encode(&mut b, &mut h).unwrap();
     assert_eq!(h, [5]);

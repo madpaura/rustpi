@@ -26,7 +26,7 @@ use crate::decoder::{DecodeError, Decoder, Layout};
 const BUSY: &str = "The hardware decoder is out of memory: too many videos playing? Close one";
 
 /// Pictures decoded ahead of the one on screen.
-const QUEUE: usize = 4;
+pub const QUEUE: usize = 4;
 /// Zero copy: shared picture buffers (queued, on screen, up to four it replaced, the
 /// decoder's two).
 const POOL: usize = 11;
@@ -196,10 +196,13 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
         Err(e) => return shared.fail(e),
     };
     let Some(track) = movie.video() else {
-        return shared.fail(String::from("no H.264 video in this file"));
+        return shared.fail(String::from("no H.264 or H.265 video in this file"));
     };
+    if let Codec::Hevc(cfg) = &track.codec {
+        return crate::hevc::run(shared.clone(), resource, src, &movie, track, cfg);
+    }
     let Codec::Avc(avc) = &track.codec else {
-        return shared.fail(String::from("H.265 video cannot be played yet"));
+        return;
     };
     let fps = (track.samples.len() as u64 * track.timescale as u64)
         .checked_div(track.duration)
@@ -482,6 +485,7 @@ fn make_pool(
         offsets: [0, y, y + y / 4],
         pitches: [stride, stride / 2, stride / 2],
         bt709: height >= 720,
+        format: vibe_app::VIDEO_I420,
     };
     let mut pool = Vec::new();
     let mut give = Vec::new();

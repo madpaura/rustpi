@@ -77,6 +77,10 @@ pub struct VideoLayout {
     pub pitches: [u32; 3],
     /// BT.709 colours (HD video), else BT.601.
     pub bt709: bool,
+    /// `vibe_proto::VIDEO_I420` (planes at `offsets`, rows `pitches` apart) or the HEVC
+    /// block's SAND (`VIDEO_SAND8`/`VIDEO_SAND10`: chroma rows at `offsets[1]`, the column
+    /// height in `pitches[0]`).
+    pub format: u8,
 }
 
 /// The app's handle on its event loop, given to the `build` closure of [`crate::run`].
@@ -306,6 +310,7 @@ impl<M: Clone + 'static> Context<M> {
             offsets: layout.offsets,
             pitches: layout.pitches,
             bt709: layout.bt709,
+            format: layout.format,
         };
         i.outbox_handles.push((r, vmo));
     }

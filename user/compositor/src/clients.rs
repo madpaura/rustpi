@@ -65,7 +65,7 @@ impl Buffer {
 }
 
 /// A picture buffer a client registered for a window's video (`VideoBuffer`): a `VC_BUFFER`
-/// VMO and its I420 layout (checked by the kernel when shown).
+/// VMO and its layout (checked by the kernel when shown).
 pub struct VideoBuffer {
     pub window: u32,
     pub index: u8,
@@ -75,6 +75,8 @@ pub struct VideoBuffer {
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
     pub bt709: bool,
+    /// `vibe_proto::VIDEO_I420`, `VIDEO_SAND8` or `VIDEO_SAND10`.
+    pub format: u8,
     /// Mapped (read only) once the compositor draws it itself (`videodraw`).
     pub map: Option<vibe_rt::vmo::Mapping>,
 }

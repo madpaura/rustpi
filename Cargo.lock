@@ -697,6 +697,8 @@ dependencies = [
  "vibe-aac",
  "vibe-app",
  "vibe-gfx",
+ "vibe-hevc",
+ "vibe-hevc-rpi",
  "vibe-mmal",
  "vibe-mp4",
  "vibe-rt",

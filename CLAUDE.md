@@ -145,7 +145,10 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              every crate here is built and installed
                              as /bin/<name> in the system image; `video` plays H.264 MP4 on the Pi's hardware
                              decoder with its AAC sound (or a WAV file), the pictures timed by the sound's clock
-                             (launcher "Video", capability `media`)
+                             (launcher "Video", capability `media`), and H.265 MP4 (Main, Main 10) on the Pi 4's
+                             HEVC block (`user/video/src/hevc.rs`: the session's DPB slots over a growing pool of
+                             SAND buffers shown on video planes; the app links vibe-hevc-rpi, so `/bin/video` is
+                             GPL-2.0-or-later as a whole)
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input,
                              the Raspberry Pi 3 card image (`rpi3-image`, `rpi3-flash`) and JTAG (`rpi3-jtag`)
 firmware/rpi/                the Raspberry Pis' firmware files (see rule 1): boot/ onto the card, brcm/ into the system
@@ -436,6 +439,9 @@ userspace).
   not drawn yet black. A new picture goes onto its plane at once, without waiting for a frame (only places
   wait for one): a client gives a picture's buffer back to its decoder a while after a newer one replaced
   it (the Video app: 120 ms, at most 4 held, a pool of 11), since the display may still be showing it.
+  H.265 pictures are the HEVC block's SAND columns (`VideoBuffer::format` `VIDEO_SAND8`/`VIDEO_SAND10`,
+  `display::VIDEO_SAND8`/`VIDEO_SAND10`): the HVS5 scans them out as they are (format `H264`/`YCBCR_10BIT`
+  with 128-byte tiling, the column height as pitch); the compositor's fallback reads them too.
   The Video app decodes into them (zero copy, no CPU per picture) and falls back to
   converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default, 128 on
   the RustPi card: 1080p takes ~30 MiB, 720p ~16) limits the decoders: the app asks it (`GCMD`
