@@ -1,6 +1,6 @@
 # RustPi
 
-**vibeOS on the Raspberry Pi 3**: an operating system for the Raspberry Pi, written from scratch in Rust.
+**vibeOS on the Raspberry Pi 3 and 4**: an operating system for the Raspberry Pi, written from scratch in Rust.
 
 ![The RustPi desktop on a Raspberry Pi 3 Model B](docs/media/rustpi-desktop.png)
 
@@ -11,12 +11,17 @@ hardware-decoded 1080p video, and gives your programs the 40-pin header: GPIO, P
 Like vibeOS, it uses no third-party code (the Pi's own closed firmware files aside). The port was
 written by **Claude Opus 5.5** in Claude Code, directed and tested on the bench Pi by Vishwa.
 
-A second board family is being added: the **Banana Pi BPI-M5 and BPI-M2 Pro** (Amlogic S905X3,
+The **Raspberry Pi 4 Model B** (BCM2711, four Cortex-A72 cores) runs the same desktop, with its
+own drivers for PCIe USB, gigabit Ethernet, the newer WiFi/Bluetooth chip and display hardware, and
+hardware **H.265** (HEVC) decoding up to 4K60: see [On the Raspberry Pi 4](#on-the-raspberry-pi-4).
+
+A further board family is being added: the **Banana Pi BPI-M5 and BPI-M2 Pro** (Amlogic S905X3,
 four Cortex-A55 cores) boot from their own SD card to the same desktop, with a USB keyboard and
 mouse, wired Ethernet and persistent storage: see [On the Banana Pi](#on-the-banana-pi).
 
 - [Videos](#videos)
 - [On the Pi](#on-the-pi): boot times, performance, hardware support
+- [On the Raspberry Pi 4](#on-the-raspberry-pi-4): boot, H.265 decoding, hardware support
 - [On the Banana Pi](#on-the-banana-pi): the BPI-M5 and BPI-M2 Pro, what works so far
 - [Getting started](#getting-started): install from the release image, or build from source
 - [Development](#development): QEMU, the JTAG loop, tests
@@ -102,6 +107,58 @@ Every driver below was written for this port, in Rust:
 
 ![A tour: System Monitor, htop, a download, Files and the theme switch](docs/media/rustpi-desktop-tour.gif)
 
+## On the Raspberry Pi 4
+
+New in 0.10.0. Everything below was seen on a bench **Raspberry Pi 4 Model B** (4 GB, revision
+1.5) booted over the network, with `/data` on a USB stick; the card image boots the same kernel
+and system image (checked in QEMU `raspi4b`). The port's notes, with what the board showed:
+[docs/rpi4-port.md](docs/rpi4-port.md); the network-boot loop: [docs/rpi4-netboot.md](docs/rpi4-netboot.md).
+
+### Boot
+
+Measured on the bench Pi 4 (release build, network boot, kernel entry = 0):
+
+| Milestone | Time |
+|---|---|
+| All four CPUs online | 0.14 s |
+| USB keyboard and mouse (VL805 over PCIe) | 0.86 s |
+| `/data` mounted (USB stick) | 1.33 s |
+| Desktop on screen | **2.0 s** |
+| WiFi joined (the saved network) | 5.1 s |
+
+### H.265
+
+The BCM2711 has a separate H.265 decoder block, which the firmware does not offer: RustPi drives
+it itself. A new bitstream parser (`libs/hevc`, from the H.265 specification) reads what the
+block needs; the kernel checks every command list sent to the block and supplies every memory
+address; the pictures go straight onto the display's video planes. Every frame of the test
+streams (Main and Main 10, B-frames, wavefronts, weighted prediction, scaling lists, 1080p, 4K) is
+identical to ffmpeg's decode.
+
+| Picture | The block alone |
+|---|---|
+| 1920×1080 (the Sintel trailer, x265) | 3.3 ms (306 pictures/s) |
+| 3840×2160 | 13.8 ms (76 pictures/s) |
+
+The Video app plays H.265 MP4 files: two 1080p videos at once, or 4K60 fullscreen (each
+picture's size within what the display can scale: a 4K picture in a small window is drawn by the
+compositor and is not smooth). The block is shared: every program may use it, a picture at a time.
+
+### Hardware support
+
+| Area | Support |
+|---|---|
+| CPU | 4 × Cortex-A72, clock on demand (600 MHz idle, 1.5 GHz busy), GIC-400, watchdog reset |
+| Display | HVS5: page flips, hardware cursor, video planes (several at once, within the display's per-line budget), modes from EDID switched live, the screen on either HDMI port |
+| Video and sound | H.265 Main/Main 10 on the HEVC block (above); H.264 decode, H.264/JPEG encode and JPEG decode by the VideoCore; sound to the HDMI port with the screen |
+| USB | the BCM2711's PCIe root complex and the VL805's xHCI: keyboards, mice, hubs, USB sticks, serial adapters (USB 2 speeds) |
+| Wired network | GENET v5 with the BCM54213PE PHY; network boot |
+| WiFi | the CYW43455 over SDIO: scan, WPA2 join, the saved network rejoined at boot |
+| Bluetooth | the CYW43455 over the PL011 UART: LE keyboards and mice, pairing |
+| Storage | SD card (EMMC2, ADMA2); a USB stick as `/data` |
+| Header | GPIO with the BCM2711's pull registers, PWM, I2C, SPI, the mini UART; ACT/PWR LEDs; hardware random numbers (RNG200) |
+| Not yet | USB 3 speeds, both HDMI outputs at once, 4K display modes, 8 GB boards, the camera, the headphone jack (not checked), writes to the SD card's data partition (not yet checked on the board) |
+
 ## On the Banana Pi
 
 ![The RustPi desktop with the Banana Pi's wallpaper (a QEMU screenshot at the board's 1280×720)](docs/media/rustpi-banana-desktop.png)
@@ -152,6 +209,8 @@ over its serial console. The hardware facts, with their sources and what the boa
 
 ### What you need
 
+- A **Raspberry Pi 4 Model B** takes its own image (`rustpi-X.Y.Z-rpi4b.img.gz`, new in 0.10.0;
+  see [On the Raspberry Pi 4](#on-the-raspberry-pi-4)).
 - A **Raspberry Pi 3 Model B** (the **B+** boots the same card with experimental drivers for its
   WiFi, Bluetooth and Ethernet, not yet run on one: [docs/rpi3-b-plus.md](docs/rpi3-b-plus.md); other
   models are not supported yet)
@@ -167,8 +226,8 @@ over its serial console. The hardware facts, with their sources and what the boa
 
 ### Install from the release image
 
-1. Download `rustpi-<version>-rpi3b.img.gz` from the
-   [latest release](https://github.com/madpaura/rustpi/releases/latest).
+1. Download `rustpi-<version>-rpi3b.img.gz` (Pi 3) or `rustpi-<version>-rpi4b.img.gz` (Pi 4)
+   from the [latest release](https://github.com/madpaura/rustpi/releases/latest).
 2. Write it to the card with [Raspberry Pi Imager](https://www.raspberrypi.com/software/)
    ("Choose OS" → "Use custom") or [balenaEtcher](https://etcher.balena.io/). Skip the Imager's
    OS customisation: RustPi does not use it.
@@ -189,6 +248,10 @@ cargo xtask rpi3-image
 # 3. Write it to the card. `lsblk` shows which device is the card; this checks that it is a
 #    removable, unmounted disk and asks before erasing it.
 cargo xtask rpi3-flash /dev/sdX
+
+# Pi 4: build target/vibeos/release/rustpi-rpi4b.img and write that one instead.
+cargo xtask rpi4-image
+cargo xtask rpi3-flash /dev/sdX --image target/vibeos/release/rustpi-rpi4b.img
 ```
 
 ### First boot
@@ -286,6 +349,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
+| 0.10.0 | **Raspberry Pi 4 Model B** (its own card image): PCIe USB, gigabit Ethernet, WiFi and Bluetooth (CYW43455), HVS5 display with video planes, HDMI sound, the header; **H.265 decoding** on the Pi 4's HEVC block (Main, Main 10, up to 4K60, several videos at once, bit-exact with ffmpeg) |
 | 0.9.1 | USB-stick boot confirmed on the Model B; video controls over the picture, the picture in step with resize drags, no flicker, several videos per window; desktop accent colour; experimental window animations on the display's planes; Banana Pi BPI-M5 / BPI-M2 Pro (work in progress); UDP reassembly; apps started with the desktop (`/data/etc/autostart`) |
 | 0.9.0 | USB-stick and network boot; desktop in 1.8 s; WiFi and wired icons in the top bar (WiFi on/off); CPU clock on demand, power warning; SD card by DMA; header PWM, I2C, SPI, UART; USB serial adapters; clock chip; hardware H.264/JPEG encoding, JPEG wallpapers; LEDs, power button; Pi 3 B+ (experimental) |
 | 0.8.0 | Bay desktop (top bar, app dock, menus, Control Centre, app icons, frosted glass); Ember wallpaper; GPIO for programs (`gpio`, `vibe_rt::gpio`) |
@@ -439,7 +503,11 @@ This is a demonstration, not a product.
 
 ## Licence
 
-The code is under the [MIT licence](LICENSE). The fonts baked into the image, Lato and Source
+The code is under the [MIT licence](LICENSE), except `libs/hevc-rpi` (the Pi 4 H.265 block's
+command lists, which follow Linux's `hevc_dec` driver): **GPL-2.0-or-later**, see
+[libs/hevc-rpi/COPYING.md](libs/hevc-rpi/COPYING.md). The programs that link it, `/bin/video` and
+`/bin/hevcdec`, are therefore GPL-2.0-or-later as a whole; the kernel and every other program stay
+MIT. The fonts baked into the image, Lato and Source
 Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`). The Raspberry Pi 3's
 firmware files in `firmware/rpi` (boot, WiFi, Bluetooth) are Broadcom's, Cypress's and Raspberry
 Pi's, under their own licences (see [firmware/rpi/README.md](firmware/rpi/README.md)).
