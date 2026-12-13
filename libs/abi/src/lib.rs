@@ -277,6 +277,13 @@ pub mod sys {
     /// `BUSY` (a file on one of its volumes is open; nothing changed), `IO` (a volume could not
     /// be written; it stays mounted), `INVALID`.
     pub const FS_EJECT: u64 = 87;
+    /// `fs_media_watch(h) -> watch_h | 0`. With `h` = 0: a new media watch (`obj::MEDIA_WATCH`,
+    /// rights `BASIC | READ`) whose `SIGNALED` is asserted whenever a removable volume is
+    /// mounted under `/media` or unmounted (plugged in, pulled out, ejected). With a watch
+    /// handle: clears its `SIGNALED` (needs `READ`) and returns 0 — call it *before* listing
+    /// `/media`, so a change after the listing asserts it again. No right needed to create
+    /// one. Errors: `LIMIT`, `BAD_HANDLE`, `WRONG_TYPE`, `ACCESS`.
+    pub const FS_MEDIA_WATCH: u64 = 88;
 
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
@@ -1084,6 +1091,8 @@ pub mod obj {
     pub const UART: u32 = 18;
     /// The Pi 4's H.265 decoder (`HEVC_OPEN`).
     pub const HEVC_DECODER: u32 = 19;
+    /// Change notification for removable volumes (`sys::FS_MEDIA_WATCH`).
+    pub const MEDIA_WATCH: u32 = 20;
 }
 
 /// Handle rights.

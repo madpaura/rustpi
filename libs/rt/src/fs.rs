@@ -691,6 +691,33 @@ pub fn eject(path: &str) -> Result<()> {
     raw::eject(path)
 }
 
+/// Tells when removable volumes come and go (`FS_MEDIA_WATCH`): wait for `SIGNALED` on it,
+/// then [`MediaWatch::clear`] before listing [`MEDIA`] (a change after the listing signals
+/// it again).
+pub struct MediaWatch(Handle);
+
+impl MediaWatch {
+    pub fn new() -> Result<MediaWatch> {
+        let h = sys::syscall(nr::FS_MEDIA_WATCH, [0; 6]);
+        if h < 0 {
+            return Err(Error(-h));
+        }
+        // SAFETY: a fresh handle the kernel just gave this process; owned here only.
+        Ok(MediaWatch(unsafe { Handle::from_raw(h as u32) }))
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let r = sys::syscall(nr::FS_MEDIA_WATCH, [self.0.raw() as u64, 0, 0, 0, 0, 0]);
+        if r < 0 { Err(Error(-r)) } else { Ok(()) }
+    }
+}
+
+impl AsHandle for MediaWatch {
+    fn as_handle(&self) -> &Handle {
+        &self.0
+    }
+}
+
 /// Maps a whole file read-only for the rest of the process and returns its bytes: zero-copy
 /// on the system image (fonts, images, data tables). The mapping is never unmapped.
 pub fn map_static(path: &str) -> Result<&'static [u8]> {

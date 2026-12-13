@@ -350,7 +350,11 @@ userspace).
   mounted at `/media/<label>` (else `/media/sda1`) when plugged in, and unmounted when pulled out (open
   files then fail; unwritten changes are lost). Nothing else on such a disk is touched or formatted.
   `FS_EJECT` (87, `vibe_rt::fs::eject`, the shell's `eject`) writes out and unmounts every volume of
-  the disk; `BUSY` while a file on it is open. FAT volumes (`fs/fat.rs` on `vibe-fat`) commit the FAT
+  the disk; `BUSY` while a file on it is open. `FS_MEDIA_WATCH` (88, `vibe_rt::fs::MediaWatch`, object
+  `obj::MEDIA_WATCH`) is signalled on every mount and unmount there: the Files app lists each volume
+  under Locations (USB icon) and shows Eject in its status bar and folder menu on one, without
+  polling. `cargo xtask e2e --only media` covers it (a FAT32 stick built by `xtask/src/fat.rs`,
+  QMP hot-unplug and re-plug). FAT volumes (`fs/fat.rs` on `vibe-fat`) commit the FAT
   1 s after the first change (the write-back thread's `Committer`); names compare without case, an
   unlinked file is gone for its open handles too.
 - **Secret store** (`kernel/src/fs/secrets.rs`, `vibe_rt::secret`): records in `/data/.secrets`

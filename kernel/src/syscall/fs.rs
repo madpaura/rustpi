@@ -49,6 +49,20 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
             let p = path(a[0], a[1])?;
             fs::media::eject(fs::UserPath::parse(&p)?.comps()).map(|_| 0)
         }
+        sys::FS_MEDIA_WATCH => {
+            let p = proc::current();
+            if a[0] == 0 {
+                if !p.with_handles(|t| t.has_room(1)) {
+                    return Err(Error::LIMIT);
+                }
+                p.add_handle(fs::media::MediaWatch::new(), rights::BASIC | rights::READ)
+                    .map(u64::from)
+            } else {
+                let h = u32::try_from(a[0]).map_err(|_| Error::BAD_HANDLE)?;
+                p.get::<fs::media::MediaWatch>(h, rights::READ)?.clear();
+                Ok(0)
+            }
+        }
         sys::FS_WAIT_DATA => {
             let deadline = (a[0] != vibe_abi::DEADLINE_INFINITE)
                 .then(|| crate::time::Instant::from_nanos(a[0]));

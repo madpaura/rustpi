@@ -38,6 +38,7 @@ pub struct W {
     pub status: WidgetId,
     pub free: WidgetId,
     pub usage: WidgetId,
+    pub eject: WidgetId,
 }
 
 fn section(b: &mut Builder<'_, Msg>, title: &str) {
@@ -192,6 +193,13 @@ pub fn build(ui: &mut Ui<Msg>, w: &mut W, favourites: Places, locations: Places,
                         b.label("").small().dim().fill().bind(&mut w.status);
                         b.label("").small().dim().bind(&mut w.free);
                         b.progress(0.0).width(72).bind(&mut w.usage);
+                        // Shown on a USB disk's volume.
+                        b.button("Eject")
+                            .flat()
+                            .tooltip("Write everything out so the disk can be removed")
+                            .on_click(Msg::Eject)
+                            .visible(false)
+                            .bind(&mut w.eject);
                     });
             });
         });

@@ -14,6 +14,7 @@ mod e2e_display;
 mod e2e_display_fixed;
 mod e2e_editor;
 mod e2e_files;
+mod e2e_media;
 mod e2e_net;
 mod e2e_netui;
 mod e2e_remote;

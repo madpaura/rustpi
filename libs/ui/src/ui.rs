@@ -791,6 +791,19 @@ impl<M: Clone + 'static> Ui<M> {
         }
     }
 
+    /// Changes a widget's fixed height (logical units; `None`: its natural height), as the
+    /// builder's `height` sets it: a list sized to its rows when they change.
+    pub fn set_height(&mut self, id: WidgetId, h: Option<i32>) {
+        let Some(i) = self.core.index(id) else { return };
+        if self.core.nodes[i].lp.height == h {
+            return;
+        }
+        self.core.damage_node_bounds(i);
+        self.core.nodes[i].lp.height = h;
+        self.core.mark_dirty_up(i);
+        self.core.repaint(i);
+    }
+
     /// Changes a canvas's cursor (e.g. hidden over a video while its controls are), at once if
     /// the pointer is over it.
     pub fn set_canvas_cursor(&mut self, id: WidgetId, shape: crate::event::CursorShape) {
