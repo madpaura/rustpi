@@ -330,6 +330,15 @@ impl Xhci {
         }
     }
 
+    /// PORTLI: for a USB 3 port, its link error count (bits 0..15, USB 3.2's "link errors
+    /// detected"; cleared at reset).
+    pub fn port_link_info(&self, port: u8) -> u32 {
+        match regs::port_offset(port) {
+            Some(o) if port <= self.caps.max_ports => self.op_read(o + op::PORTLI),
+            _ => 0,
+        }
+    }
+
     fn portsc_write(&self, port: u8, v: u32) {
         if let Some(o) = regs::port_offset(port) {
             self.op_write(o + op::PORTSC, v);

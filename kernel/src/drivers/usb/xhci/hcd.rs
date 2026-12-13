@@ -28,7 +28,7 @@ use crate::drivers::usb::hcd::{
     RootPortStatus, Speed, XferError,
 };
 use crate::sync::{Mutex, SpinLock};
-use crate::{info, warn};
+use crate::{debug, info, warn};
 use alloc::sync::Arc;
 use vibe_usb::desc::{self, SsEndpointCompanion, TransferType};
 use vibe_usb::setup::Setup;
@@ -114,6 +114,14 @@ impl XhciHcd {
 
     pub fn root_ports(&self) -> u8 {
         self.hc.root_ports()
+    }
+
+    /// Diagnostics: the link error counts of the USB 3 root ports, `(port, errors, PORTSC)`.
+    pub fn link_errors(&self) -> Vec<(u8, u16, u32)> {
+        (1..=self.hc.root_ports())
+            .filter(|&p| self.hc.port_usb3(p))
+            .map(|p| (p, self.hc.port_link_info(p) as u16, self.hc.portsc(p)))
+            .collect()
     }
 
     pub fn root_port_status(&self, port: u8) -> Option<RootPortStatus> {
@@ -313,15 +321,8 @@ impl XhciHcd {
 
     pub fn set_hub(&self, dev: DeviceId, hub: &HubInfo) -> Result<(), XferError> {
         let (slot, speed, mut sc) = self.with(dev, |d| (d.slot, d.speed, d.slot_ctx))?;
-        if speed >= Speed::Super {
-            info!(
-                "xhci: slot {}: SuperSpeed hubs are not supported yet (their hub class \
-                 requests differ); its USB 2 half works on a USB 2 port",
-                slot
-            );
-            return Err(XferError::Invalid);
-        }
         sc.set_hub(hub.ports, hub.tt_think_time_bits, hub.multi_tt && speed == Speed::High);
+        // Only a high-speed hub has transaction translators (none on SuperSpeed).
         if speed != Speed::High {
             sc.ttt = 0;
             sc.mtt = false;
@@ -389,11 +390,22 @@ impl XhciHcd {
                     bytes_per_interval: c.bytes_per_interval,
                 }),
             };
+            let ctx = EndpointContext::for_endpoint(class, &d, deq, dcs);
+            if speed >= Speed::Super {
+                debug!(
+                    "xhci: slot {}: endpoint {:#04x}: max packet {}, max burst {} (companion {})",
+                    slot,
+                    e.address,
+                    ctx.max_packet,
+                    ctx.max_burst,
+                    if e.companion.is_some() { "present" } else { "MISSING" }
+                );
+            }
             pipes.push(Pipe {
                 dci,
                 kind: e.kind,
                 dir_in: e.is_in(),
-                ctx: EndpointContext::for_endpoint(class, &d, deq, dcs),
+                ctx,
             });
             new_eps.push(ep);
         }

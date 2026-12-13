@@ -24,7 +24,8 @@ use super::{hid, lan78xx, serial, smsc95xx, storage};
 use crate::sync::Event;
 use crate::{info, sched, warn};
 use vibe_usb::desc::{
-    Configuration, DeviceDescriptor, Endpoint, HubDescriptor, PortStatus, TransferType, class,
+    Configuration, DeviceDescriptor, Endpoint, HubDescriptor, PortStatus, SsHubDescriptor,
+    SsPortStatus, TransferType, class,
 };
 use vibe_usb::setup::{Setup, desc_type, port_feature};
 
@@ -76,6 +77,8 @@ struct HubPipe {
 
 struct Hub {
     ports: u8,
+    /// A SuperSpeed hub (USB 3.2 chapter 10): its own descriptor and port status layout.
+    ss: bool,
     pipe: Option<(PipeId, Arc<HubPipe>)>,
 }
 
@@ -387,14 +390,7 @@ impl Manager {
                 .iter()
                 .flatten()
                 .any(|i| i.class == class::HUB);
-        if is_hub && speed >= Speed::Super {
-            // A SuperSpeed hub has its own descriptor (0x2a), port status layout and
-            // SET_HUB_DEPTH: not implemented. Its USB 2 half works on a USB 2 port.
-            info!(
-                "usb: hub {}: SuperSpeed hubs are not supported yet (its USB 2 half is)",
-                addr
-            );
-        } else if is_hub {
+        if is_hub {
             dev.hub = self.hub_attach(&dev, &cfg);
         } else if smsc95xx::matches(dd.vendor, dd.product) {
             if let Some(iface) = cfg.interfaces.iter().flatten().next() {
@@ -435,32 +431,68 @@ impl Manager {
 
     fn hub_attach(&self, dev: &Device, cfg: &Configuration) -> Option<Hub> {
         let usb = &dev.usb;
-        let mut b = [0u8; 71];
-        let hd = match usb
-            .control(Setup::hub_descriptor(71), &mut b)
-            .ok()
-            .and_then(|n| HubDescriptor::parse(&b[..n]).ok())
-        {
-            Some(h) => h,
-            None => {
-                warn!("usb: hub {}: unreadable hub descriptor", usb.addr);
-                return None;
-            }
+        let ss = usb.speed >= Speed::Super;
+        let (ports, power_on_to_good_2ms, info) = if ss {
+            let mut b = [0u8; 12];
+            let hd = match usb
+                .control(Setup::ss_hub_descriptor(), &mut b)
+                .ok()
+                .and_then(|n| SsHubDescriptor::parse(&b[..n]).ok())
+            {
+                Some(h) => h,
+                None => {
+                    warn!("usb: hub {}: unreadable SuperSpeed hub descriptor", usb.addr);
+                    return None;
+                }
+            };
+            // No transaction translators on SuperSpeed.
+            let info = HubInfo {
+                ports: hd.ports,
+                tt_think_time_bits: 0,
+                multi_tt: false,
+            };
+            (hd.ports, hd.power_on_to_good_2ms, info)
+        } else {
+            let mut b = [0u8; 71];
+            let hd = match usb
+                .control(Setup::hub_descriptor(71), &mut b)
+                .ok()
+                .and_then(|n| HubDescriptor::parse(&b[..n]).ok())
+            {
+                Some(h) => h,
+                None => {
+                    warn!("usb: hub {}: unreadable hub descriptor", usb.addr);
+                    return None;
+                }
+            };
+            let iface = cfg
+                .interfaces
+                .iter()
+                .flatten()
+                .find(|i| i.class == class::HUB);
+            let info = HubInfo {
+                ports: hd.ports,
+                tt_think_time_bits: hd.tt_think_time_bits(),
+                // Alternate setting 0 is selected: its protocol says whether it is multi-TT.
+                multi_tt: iface.is_some_and(|i| i.protocol == 2),
+            };
+            (hd.ports, hd.power_on_to_good_2ms, info)
         };
-        let iface = cfg
-            .interfaces
-            .iter()
-            .flatten()
-            .find(|i| i.class == class::HUB);
-        let info = HubInfo {
-            ports: hd.ports,
-            tt_think_time_bits: hd.tt_think_time_bits(),
-            // Alternate setting 0 is selected: its protocol says whether it is multi-TT.
-            multi_tt: iface.is_some_and(|i| i.protocol == 2),
+        let hd = HubPorts {
+            ports,
+            power_on_to_good_2ms,
         };
         if let Err(e) = self.hc.set_hub(usb.id, &info) {
             warn!("usb: hub {}: {:?}", usb.addr, e);
             return None;
+        }
+        if ss {
+            // Its tier below the root (0 on a root port), before any port is used.
+            let depth = dev.route.hub_ports().len() as u16;
+            if let Err(e) = usb.control(Setup::set_hub_depth(depth), &mut []) {
+                warn!("usb: hub {}: SET_HUB_DEPTH {}: {:?}", usb.addr, depth, e);
+                return None;
+            }
         }
         for port in 1..=hd.ports as u16 {
             let _ = usb.control(
@@ -482,6 +514,7 @@ impl Manager {
             warn!("usb: hub {}: no status-change endpoint", usb.addr);
             return Some(Hub {
                 ports: hd.ports,
+                ss,
                 pipe: None,
             });
         };
@@ -496,9 +529,15 @@ impl Manager {
                 None
             }
         };
-        info!("usb: hub {}: {} ports", usb.addr, hd.ports);
+        info!(
+            "usb: hub {}: {} ports{}",
+            usb.addr,
+            hd.ports,
+            if ss { ", SuperSpeed" } else { "" }
+        );
         Some(Hub {
             ports: hd.ports,
+            ss,
             pipe,
         })
     }
@@ -511,10 +550,133 @@ impl Manager {
             .and_then(|n| PortStatus::parse(&b[..n]))
     }
 
+    fn ss_port_status(&self, hub: &Device, port: u8) -> Option<SsPortStatus> {
+        let mut b = [0u8; 4];
+        hub.usb
+            .control(Setup::hub_port_status(port as u16), &mut b)
+            .ok()
+            .and_then(|n| SsPortStatus::parse(&b[..n]))
+    }
+
+    /// A port of a SuperSpeed hub changed (USB 3.2 10.3): its devices are SuperSpeed (a
+    /// slower one appears on the hub's USB 2 half instead). The link trains by itself; a
+    /// device is reset (warm when its link failed) before it is addressed.
+    fn ss_hub_port(&mut self, hub_id: DeviceId, port: u8) {
+        let Some(hub) = self.find(hub_id) else {
+            return;
+        };
+        let (hub_route, hub_addr) = (hub.route, hub.usb.addr);
+        let Some(st) = self.ss_port_status(hub, port) else {
+            return;
+        };
+        let hc = self.hc;
+        let clear = |f| {
+            let _ = hc.control(
+                hub_id,
+                Setup::hub_clear_port_feature(port as u16, f),
+                &mut [],
+            );
+        };
+        let acknowledge = |s: &SsPortStatus| {
+            for (on, f) in [
+                (s.connection_changed(), port_feature::C_CONNECTION),
+                (s.over_current_changed(), port_feature::C_OVER_CURRENT),
+                (s.reset_changed(), port_feature::C_RESET),
+                (s.warm_reset_changed(), port_feature::C_BH_PORT_RESET),
+                (s.link_state_changed(), port_feature::C_PORT_LINK_STATE),
+                (s.config_error_changed(), port_feature::C_PORT_CONFIG_ERROR),
+            ] {
+                if on {
+                    clear(f);
+                }
+            }
+        };
+        acknowledge(&st);
+        let child = self
+            .devices
+            .iter()
+            .find(|d| d.parent == Some((hub_id, port)))
+            .map(|d| d.usb.id);
+        if let Some(c) = child
+            && (!st.connected() || st.connection_changed() || st.needs_warm_reset())
+        {
+            self.remove(c);
+        }
+        if !st.connected() && !st.needs_warm_reset() {
+            return;
+        }
+        if self
+            .devices
+            .iter()
+            .any(|d| d.parent == Some((hub_id, port)))
+        {
+            return;
+        }
+        let Some(route) = hub_route.child(port) else {
+            warn!(
+                "usb: hub {} port {}: more than {} hubs deep",
+                hub_addr,
+                port,
+                hcd::MAX_TIERS
+            );
+            return;
+        };
+        let warm = st.needs_warm_reset();
+        let _ = hc.control(
+            hub_id,
+            Setup::hub_set_port_feature(
+                port as u16,
+                if warm {
+                    port_feature::BH_PORT_RESET
+                } else {
+                    port_feature::RESET
+                },
+            ),
+            &mut [],
+        );
+        let mut st = st;
+        // A warm reset may take up to 100 ms (USB 3.2 7.5.4.6), a hot one far less.
+        for _ in 0..60 {
+            sched::sleep(Duration::from_millis(10));
+            let Some(hub) = self.find(hub_id) else {
+                return;
+            };
+            match self.ss_port_status(hub, port) {
+                Some(s)
+                    if s.reset_changed()
+                        || s.warm_reset_changed()
+                        || (!s.resetting() && s.enabled()) =>
+                {
+                    st = s;
+                    break;
+                }
+                Some(s) => st = s,
+                None => return,
+            }
+        }
+        acknowledge(&st);
+        if !st.connected() || !st.enabled() {
+            warn!(
+                "usb: hub {} port {}: SuperSpeed link not enabled after {} reset ({:?})",
+                hub_addr,
+                port,
+                if warm { "warm" } else { "hot" },
+                st.link_state()
+            );
+            return;
+        }
+        sched::sleep(Duration::from_millis(10));
+        self.enumerate(Speed::Super, route, Some((hub_id, port)), None);
+    }
+
     fn hub_port(&mut self, hub_id: DeviceId, port: u8) {
         let Some(hub) = self.find(hub_id) else {
             return;
         };
+        if hub.hub.as_ref().is_some_and(|h| h.ss) {
+            self.ss_hub_port(hub_id, port);
+            return;
+        }
         let (hub_speed, hub_tt, hub_route, hub_addr) =
             (hub.usb.speed, hub.tt, hub.route, hub.usb.addr);
         let Some(st) = self.port_status(hub, port) else {
@@ -652,6 +814,12 @@ impl Manager {
         crate::hwinfo::remove_prefix(&alloc::format!("usb.{addr:03}"));
         info!("usb: device {} removed", addr);
     }
+}
+
+/// What powering a hub's ports needs from either descriptor.
+struct HubPorts {
+    ports: u8,
+    power_on_to_good_2ms: u8,
 }
 
 fn hub_report(ctx: usize, data: Result<&[u8], XferError>) {
