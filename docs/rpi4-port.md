@@ -150,10 +150,14 @@ on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware
   RAM through the 0xC0000000 alias of the first GiB.
 - On the bench board (HDMI1, 1920x1080): channel 0 on our lists, flips completing, the cursor
   plane where the pointer is; the picture and pointer checked on the monitor.
-- **Not yet**: video planes (scaled YUV, the animations' ARGB planes): their HVS5 words
-  (scaler, colour matrix, line memory) are not in the firmware's list. `has_video_plane` is
-  false: the Video app converts pictures itself (a 1080p24 H.264 trailer plays from the
-  hardware decoder with a few late frames in hundreds), the compositor draws animations.
+- Video planes (scaled YUV pictures, the animations' ARGB planes) with the HVS5's words from
+  Linux's vc4 driver (`vc4_plane_mode_set`, generation 5): control 0 with alpha and RGB
+  expansion, position 0 without alpha, control 2 (the alpha mode: fixed for YUV, pipeline and
+  premultiplied for ARGB; a 12-bit plane alpha), the source size without alpha bits; line
+  memory in 128-byte steps of 4 pixels a word, allocations of 64 words. The scaler (PPF/TPZ),
+  colour-matrix and filter-kernel words are the Pi 3's. On the bench board the Sintel trailer
+  (1080p H.264) plays zero copy: drawing 0.135 ms a picture instead of about 10 ms, 1 late in
+  120; the picture checked on the monitor.
 - Mode switches take the Pi 3's path (the firmware sets the timing, the driver checks the
   channel and the PixelValve): 1920x1080 -> 1280x720 in 0.2 s and back in 0.3 s on the bench
   board, both checked on the monitor.
