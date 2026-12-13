@@ -153,13 +153,25 @@ compositor and is not smooth). The block is shared: every program may use it, a 
 | CPU | 4 × Cortex-A72, clock on demand (600 MHz idle, 1.5 GHz busy), GIC-400, watchdog reset |
 | Display | HVS5: page flips, hardware cursor, video planes (several at once, within the display's per-line budget), modes from EDID switched live, the screen on either HDMI port |
 | Video and sound | H.265 Main/Main 10 on the HEVC block (above); H.264 decode, H.264/JPEG encode and JPEG decode by the VideoCore; sound to the HDMI port with the screen |
-| USB | the BCM2711's PCIe root complex and the VL805's xHCI: keyboards, mice, hubs, USB sticks, serial adapters (USB 2 speeds) |
+| USB | the BCM2711's PCIe root complex and the VL805's xHCI: keyboards, mice, hubs, card readers, USB sticks and disks (FAT32/exFAT under `/media`, below), serial adapters; USB 3 devices at SuperSpeed on the blue ports (SuperSpeed hubs: experimental) |
 | Wired network | GENET v5 with the BCM54213PE PHY; network boot |
 | WiFi | the CYW43455 over SDIO: scan, WPA2 join, the saved network rejoined at boot |
 | Bluetooth | the CYW43455 over the PL011 UART: LE keyboards and mice, pairing |
 | Storage | SD card (EMMC2, ADMA2); a USB stick as `/data` |
-| Header | GPIO with the BCM2711's pull registers, PWM, I2C, SPI, the mini UART; ACT/PWR LEDs; hardware random numbers (RNG200) |
-| Not yet | USB 3 speeds, both HDMI outputs at once, 4K display modes, 8 GB boards, the camera, the headphone jack (not checked), writes to the SD card's data partition (not yet checked on the board) |
+| Header | GPIO with the BCM2711's pull registers, PWM, I2C, SPI, the mini UART; ACT/PWR LEDs; hardware random numbers (RNG200); experimental (tested on QEMU, not yet on a board): UART2–5, I2C3–6, SPI3–6 |
+| Not yet | both HDMI outputs at once, 4K display modes, 8 GB boards, the camera, the headphone jack (not checked), writes to the SD card's data partition (not yet checked on the board) |
+
+## USB disks
+
+New in 0.10.0, on every board: a USB stick, disk or card reader formatted by another computer is
+mounted as soon as it is plugged in, at `/media/<its label>`. FAT32 (and FAT12/16) and exFAT are
+read and written by a new filesystem library (`libs/fat`, checked against Linux's `fsck` after
+every kind of change); NTFS and Linux filesystems are left alone, and nothing is ever formatted
+without asking. The Files app lists each disk in its sidebar and shows **Eject** (write
+everything out, then "can be removed safely") and **Format…** (FAT32 or exFAT, with a name);
+the shell has `eject` and `format`, and `df` lists the disks. A disk that also holds `/data` (the
+card image on a stick) cannot be ejected while RustPi runs. Seen on the Pi 4 with USB 2 and USB 3
+sticks and a card reader behind a hub; the Pi 3 uses the same code over its USB 2 controller.
 
 ## On the Banana Pi
 
@@ -351,7 +363,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
-| 0.10.0 | **Raspberry Pi 4 Model B** (its own card image): PCIe USB, gigabit Ethernet, WiFi and Bluetooth (CYW43455), HVS5 display with video planes, HDMI sound, the header; **H.265 decoding** on the Pi 4's HEVC block (Main, Main 10, up to 4K60, several videos at once, bit-exact with ffmpeg) |
+| 0.10.0 | **Raspberry Pi 4 Model B** (its own card image): PCIe USB with USB 3 SuperSpeed, gigabit Ethernet, WiFi and Bluetooth (CYW43455), HVS5 display with video planes, HDMI sound, the header; **H.265 decoding** on the Pi 4's HEVC block (Main, Main 10, up to 4K60, several videos at once, bit-exact with ffmpeg); **USB disks**: FAT32 and exFAT read and written, mounted under `/media` on plug, Eject and Format in Files; experimental: SuperSpeed hubs, the Pi 4's UART2–5, I2C3–6 and SPI3–6 |
 | 0.9.1 | USB-stick boot confirmed on the Model B; video controls over the picture, the picture in step with resize drags, no flicker, several videos per window; desktop accent colour; experimental window animations on the display's planes; Banana Pi BPI-M5 / BPI-M2 Pro (work in progress); UDP reassembly; apps started with the desktop (`/data/etc/autostart`) |
 | 0.9.0 | USB-stick and network boot; desktop in 1.8 s; WiFi and wired icons in the top bar (WiFi on/off); CPU clock on demand, power warning; SD card by DMA; header PWM, I2C, SPI, UART; USB serial adapters; clock chip; hardware H.264/JPEG encoding, JPEG wallpapers; LEDs, power button; Pi 3 B+ (experimental) |
 | 0.8.0 | Bay desktop (top bar, app dock, menus, Control Centre, app icons, frosted glass); Ember wallpaper; GPIO for programs (`gpio`, `vibe_rt::gpio`) |

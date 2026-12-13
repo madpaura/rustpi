@@ -219,8 +219,12 @@ only on context switch between user threads.
   host mode; USB 2 speeds only, the USB3 PHY is left alone) and hands over as `dwc3::host()`. The boards'
   controller memory is not cache-coherent: rings and contexts live in uncached mappings, data goes through
   bounce buffers with cache maintenance (`xhci=noncoherent` forces that path on QEMU). The bus and class
-  drivers reach a controller only through `usb/hcd.rs`; SuperSpeed hubs are refused (their USB 2 half
-  works).
+  drivers reach a controller only through `usb/hcd.rs`. SuperSpeed devices work on the xHCI's USB 3 root
+  ports (the Pi 4's blue ports, seen at 5 Gbit/s); SuperSpeed hubs (`bus.rs` `ss_hub_port`: their own
+  descriptor, `SET_HUB_DEPTH`, port status layout, warm reset) are written but not yet seen on a board.
+  Hub ports are debounced (100 ms of a stable connection before the reset, as Linux) and say why a
+  device is removed. `usbbench` (boot argument): each USB disk's first 64 MiB read at three command
+  sizes, per-stage times and USB 3 link error counts (read-only).
 - SD cards and eMMC (`kernel/src/drivers/mmc.rs` on `vibe-mmc`): the Pi's SDHOST (`sdhost.rs`) and the
   Banana Pi's `meson-gx-mmc` (`meson_mmc.rs`: `amlogic,meson-axg-mmc` or U-Boot's
   `amlogic,meson-sm1-mmc`; the SD slot is `mmc0`, the eMMC `mmc1`; commands complete by interrupt, data
@@ -303,12 +307,19 @@ userspace).
   keeps its mode and level. Userspace: `vibe_rt::gpio`, `/bin/gpio`; programmer's guide `docs/gpio.md`.
   `I2cBus`, `SpiBus`, `Pwm` (`I2C_OPEN`..`PWM_SET`, syscalls 173..=180, `object/bus.rs` on
   `drivers/bcm2835_{i2c,spi,pwm}.rs`): I2C bus 1 (GPIO 2/3), SPI0 (GPIO 7..=11), PWM 0/1 (GPIO 18/19);
+  on the Pi 4 also I2C3..=6 (GPIO 4/5, 8/9, 12/13, 22/23, pull-ups on) and SPI3..=6 (MISO/MOSI/SCLK on 1-3,
+  5-7, 13-15, 19-21; chip selects 0/24, 4/25, 12/26, 18/27 driven as GPIO outputs, as the Pi 4's tree
+  does), found by the tree's `i2cN`/`spiN` aliases (experimental: not yet seen on a board; QEMU
+  `raspi3b`'s generated tree has no I2C/SPI: `UNSUPPORTED` there); the controllers of a kind share an
+  interrupt line (`irq::register_shared`, Bluetooth's PL011 included);
   no right needed, one handle each, opening takes the pins (`gpio::take_for_bus`: mark, then check
   GPIO owners; `GPIO_OPEN` takes, then checks). I2C/SPI transfers are interrupt-driven with a timeout,
   their dividers from the firmware's *measured* core clock (up to 400 MHz with `disable-bt`). PWM and
   the firmware's audio service (`AUDS`) exclude each other (`object::vc_service::audio_open`).
   Userspace: `vibe_rt::{i2c,spi,pwm}`, `/bin/i2c`, `/bin/spi`, `/bin/pwm`. `UartPort` (`UART_OPEN`..`UART_PENDING`,
-  181..=185, `drivers/bcm2835_uart1.rs`): the mini UART on GPIO 14/15 (free while Bluetooth has the PL011),
+  181..=185, `drivers/bcm2835_uart1.rs`): the mini UART on GPIO 14/15 (free while Bluetooth has the PL011);
+  with `uart::OPEN_HEADER` the SoC's UART n, on the Pi 4 also UART2..=5 (`drivers/bcm2711_pl011.rs`, TXD/RXD
+  on GPIO 0/1, 4/5, 8/9, 12/13, 48 MHz UART clock; experimental, not yet seen on a board),
   interrupt-driven 4 KiB queues, `READABLE`/`WRITABLE`; an open port holds the ARM clock at its maximum
   (`bcm2835_clk::hold_max`: the core clock, which divides the baud rate, follows ARM turbo). The ARM clock is
   on demand by default (`bcm2835_clk` governor: 600 MHz after a quiet second, back up when an idle CPU finds
