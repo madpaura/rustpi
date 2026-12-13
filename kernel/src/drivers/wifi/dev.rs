@@ -166,10 +166,11 @@ impl Wlan {
     /// The SDIO controller's interrupt (IRQ context): the card has something for us.
     pub fn on_irq(&self) {
         if let Some(r) = &self.irq_regs {
-            // The line may be shared (the Pi 4): nothing to do unless the card raised it.
-            if !super::super::sdhci::card_irq_pending(r) {
-                return;
-            }
+            // On the Pi 4 the line is shared with the SD card's EMMC2. The card's interrupt is
+            // not checked first: it is DAT1, which data transfers use too, so its status can
+            // read clear for a raised line, and that interrupt was lost (the thread then
+            // waited for its fallback wake-up: seconds of latency). An EMMC2 interrupt costs
+            // the thread one look at the card instead.
             super::super::sdhci::mask_card_irq(r);
         }
         self.irqs.fetch_add(1, Ordering::Relaxed);

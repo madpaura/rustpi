@@ -108,6 +108,28 @@ const fn dispstat_euflow(chan: usize) -> u32 {
 /// An unscaled plane: control, position 0, position 2, context, pointer, context, pitch.
 const PLANE_WORDS: usize = 7;
 
+/// The BCM2711's HVS5 (Raspberry Pi 4): list memory further up, the channel's width in bits
+/// 28:16, and planes of 8 words (control 0, position 0, control 2 with the alpha, source size,
+/// context, pointer, pointer context, pitch); unity and pixel order elsewhere in control 0. The
+/// values are those the Pi 4's firmware writes for its own framebuffer (read over JTAG).
+mod gen5 {
+    pub const DLIST_START: usize = 0x4000;
+    pub const PLANE_WORDS: u32 = 8;
+    pub const CTL0_UNITY: u32 = 1 << 15;
+    /// Pixel order and alpha/RGB expansion for our `0xAARRGGBB` pixels.
+    pub const CTL0_ORDER_RGBA: u32 = 0x5800;
+    pub const CTL2_ALPHA_FIXED: u32 = 1 << 30;
+    pub const CTL2_ALPHA_PREMULT: u32 = 1 << 29;
+    /// The plane's own alpha (12 bits at 15:4), opaque.
+    pub const CTL2_ALPHA_OPAQUE: u32 = 0xfff << 4;
+}
+
+/// Room for the biggest screen plane (the HVS5's).
+const SCREEN_WORDS_MAX: usize = 8;
+
+/// PixelValve control: enabled.
+const PV_CONTROL: usize = 0x00;
+const PV_CONTROL_EN: u32 = 1 << 0;
 /// PixelValve interrupt enable/status, and the vertical front porch start.
 const PV_INTEN: usize = 0x24;
 const PV_INTSTAT: usize = 0x28;
@@ -131,7 +153,7 @@ struct State {
     /// The HVS channel, the firmware's plane words (pointer and contexts replaced when used),
     /// the buffers' bus addresses and the mode: they change with the mode.
     chan: usize,
-    plane: [u32; PLANE_WORDS],
+    plane: [u32; SCREEN_WORDS_MAX],
     bus: [u32; 2],
     mode: ModeInfo,
     /// A mode switch is under way: lists are left alone (the firmware owns the channel).
@@ -175,6 +197,10 @@ struct Cursor {
 
 pub struct Hvs {
     hvs: MmioRegion,
+    /// The Pi 4's HVS5 (plane layout, list memory, channel size), and where its list memory
+    /// starts.
+    hvs5: bool,
+    dlist: usize,
     pv: MmioRegion,
     /// What clients draw into (cacheable RAM); replaced by a mode switch (the old one stays
     /// valid while mapped).
@@ -225,12 +251,16 @@ pub fn register(mode: ModeInfo) -> bool {
 
 /// The enabled HVS channel showing `w x h` (the firmware may take a moment after a timing
 /// change: look for a second).
-fn find_channel(hvs: &MmioRegion, w: u32, h: u32) -> Option<usize> {
-    let size = (w << 12) | h;
+fn find_channel(hvs: &MmioRegion, w: u32, h: u32, hvs5: bool) -> Option<usize> {
+    let (size, mask) = if hvs5 {
+        ((w << 16) | h, 0x1fff_0fff)
+    } else {
+        ((w << 12) | h, 0x00ff_ffff)
+    };
     for _ in 0..50 {
         if let Some(c) = (0..3).find(|&c| {
             let ctrl = hvs.read32(dispctrl(c));
-            ctrl & DISPCTRL_ENABLE != 0 && ctrl & 0x00ff_ffff == size
+            ctrl & DISPCTRL_ENABLE != 0 && ctrl & mask == size
         }) {
             return Some(c);
         }
@@ -241,7 +271,23 @@ fn find_channel(hvs: &MmioRegion, w: u32, h: u32) -> Option<usize> {
 
 /// The plane words of an opaque, unscaled RGBA8888 plane of `mode` at the top left (the layout
 /// the firmware uses for its own framebuffer on this board: pixel order and alpha as there).
-fn screen_plane(mode: ModeInfo) -> [u32; PLANE_WORDS] {
+fn screen_plane(mode: ModeInfo, hvs5: bool) -> [u32; SCREEN_WORDS_MAX] {
+    if hvs5 {
+        return [
+            CTL0_VALID
+                | gen5::PLANE_WORDS << CTL0_SIZE_SHIFT
+                | gen5::CTL0_UNITY
+                | gen5::CTL0_ORDER_RGBA
+                | FORMAT_RGBA8888,
+            0,
+            gen5::CTL2_ALPHA_FIXED | gen5::CTL2_ALPHA_OPAQUE,
+            (mode.height << 16) | mode.width,
+            CONTEXT,
+            0,
+            CONTEXT,
+            mode.stride,
+        ];
+    }
     [
         CTL0_VALID
             | (PLANE_WORDS as u32) << CTL0_SIZE_SHIFT
@@ -254,21 +300,68 @@ fn screen_plane(mode: ModeInfo) -> [u32; PLANE_WORDS] {
         0,
         CONTEXT,
         mode.stride,
+        0,
     ]
+}
+
+/// Whether PixelValve `pv` runs `w x h`. The BCM2711's HDMI PixelValves move two pixels a
+/// clock: their active width is half the screen's.
+fn pv_shows(pv: &MmioRegion, w: u32, h: u32, hvs5: bool) -> bool {
+    let (pw, ph) = (pv.read32(PV_HORZB) & 0xffff, pv.read32(PV_VERTB) & 0xffff);
+    ph == h && (pw == w || (hvs5 && pw * 2 == w))
+}
+
+/// The HVS node: the Pi 2/3's (`brcm,bcm2835-hvs`) or the Pi 4's HVS5 (`brcm,bcm2711-hvs`).
+fn hvs_node<'a>(fdt: &'a vibe_fdt::Fdt<'a>) -> Option<dtb::Node<'a>> {
+    fdt.find_compatible("brcm,bcm2835-hvs")
+        .next()
+        .or_else(|| fdt.find_compatible("brcm,bcm2711-hvs").next())
+}
+
+/// The PixelValve that runs the screen and its interrupt: the Pi 3's PixelValve 2 (HDMI);
+/// on the Pi 4 the enabled one of PixelValve 2 (HDMI0) and 4 (HDMI1) whose active size is
+/// the screen's.
+fn find_pixelvalve(
+    fdt: &vibe_fdt::Fdt<'_>,
+    hvs5: bool,
+    w: u32,
+    h: u32,
+) -> Result<(MmioRegion, dtb::IrqSpec), &'static str> {
+    let names: &[&str] = if hvs5 {
+        &["brcm,bcm2711-pixelvalve2", "brcm,bcm2711-pixelvalve4"]
+    } else {
+        &["brcm,bcm2835-pixelvalve2"]
+    };
+    for name in names {
+        let Some(node) = fdt.find_compatible(name).next() else {
+            continue;
+        };
+        let (Some((pa, _)), Some(irq)) = (
+            fdt.translate_reg(&node).next(),
+            dtb::irq_spec(fdt, &node, 0),
+        ) else {
+            continue;
+        };
+        let pv = crate::mm::ioremap(pa as usize, 0x100).map_err(|_| "cannot map PixelValve")?;
+        if !hvs5 || (pv.read32(PV_CONTROL) & PV_CONTROL_EN != 0 && pv_shows(&pv, w, h, hvs5)) {
+            return Ok((pv, irq));
+        }
+    }
+    Err("no PixelValve running the screen")
 }
 
 /// The bus address the HVS reads RAM at `pa` through.
 fn bus_of(pa: u64) -> Option<u32> {
     let fdt = dtb::get();
-    let node = fdt.find_compatible("brcm,bcm2835-hvs").next()?;
+    let node = hvs_node(fdt)?;
     dtb::dma_address(fdt, &node, pa).and_then(|b| u32::try_from(b).ok())
 }
 
 /// Two scanout buffers of `mode` in RAM (zeroed and written back to memory) and their bus
 /// addresses.
 fn ram_buffers(mode: ModeInfo) -> Option<([Framebuffer; 2], [u32; 2])> {
-    let a = Framebuffer::new(mode.width, mode.height, mode.format)?;
-    let b = Framebuffer::new(mode.width, mode.height, mode.format)?;
+    let a = Framebuffer::new_dma(mode.width, mode.height, mode.format)?;
+    let b = Framebuffer::new_dma(mode.width, mode.height, mode.format)?;
     let buses = [
         bus_of(a.phys_base().as_usize() as u64)?,
         bus_of(b.phys_base().as_usize() as u64)?,
@@ -285,29 +378,19 @@ impl Hvs {
         // `status` deliberately not checked: the firmware's tree says "disabled" for the HVS
         // and PixelValve 2 (they are Linux's vc4 driver's to take; the firmware drives the
         // display without it). Only a Pi's tree has these compatibles.
-        let hvs_node = fdt
-            .find_compatible("brcm,bcm2835-hvs")
-            .next()
-            .ok_or("no HVS in the device tree")?;
-        let pv_node = fdt
-            .find_compatible("brcm,bcm2835-pixelvalve2")
-            .next()
-            .ok_or("no PixelValve 2 in the device tree")?;
+        let hvs_node = hvs_node(fdt).ok_or("no HVS in the device tree")?;
+        let hvs5 = hvs_node.is_compatible("brcm,bcm2711-hvs");
+        let dlist = if hvs5 { gen5::DLIST_START } else { DLIST_START };
         let (hvs_pa, _) = fdt
             .translate_reg(&hvs_node)
             .next()
             .ok_or("HVS without reg")?;
-        let (pv_pa, _) = fdt
-            .translate_reg(&pv_node)
-            .next()
-            .ok_or("PixelValve without reg")?;
-        let pv_irq = dtb::irq_spec(fdt, &pv_node, 0).ok_or("PixelValve without interrupt")?;
-        let hvs = crate::mm::ioremap(hvs_pa as usize, DLIST_START + DLIST_WORDS as usize * 4)
+        let hvs = crate::mm::ioremap(hvs_pa as usize, dlist + DLIST_WORDS as usize * 4)
             .map_err(|_| "cannot map the HVS")?;
-        let pv = crate::mm::ioremap(pv_pa as usize, 0x100).map_err(|_| "cannot map PixelValve")?;
-        let chan = find_channel(&hvs, mode.width, mode.height)
+        let (pv, pv_irq) = find_pixelvalve(fdt, hvs5, mode.width, mode.height)?;
+        let chan = find_channel(&hvs, mode.width, mode.height, hvs5)
             .ok_or("no enabled HVS channel of the screen's size")?;
-        let plane = screen_plane(mode);
+        let plane = screen_plane(mode, hvs5);
 
         let shadow = Framebuffer::new(mode.width, mode.height, mode.format)
             .ok_or("no memory for the shadow framebuffer")?;
@@ -351,6 +434,8 @@ impl Hvs {
 
         let h = Hvs {
             hvs,
+            hvs5,
+            dlist,
             pv,
             shadow: SpinLock::new(Arc::new(shadow)),
             scanout: Mutex::new(scanout),
@@ -391,12 +476,12 @@ impl Hvs {
         // Both buffers start black, as the shadow: nothing to catch up on.
         h.pv.write32(PV_INTEN, 0);
         h.pv.write32(PV_INTSTAT, 0xffff_ffff);
-        if irq::register_spec(pv_irq, vblank_irq, 0).is_err() {
+        // Shared on the Pi 4 (PixelValves 1 and 4 have one line); the handler reads its own.
+        if irq::register_shared(pv_irq, vblank_irq, 0).is_err() {
             return Err("PixelValve interrupt taken");
         }
         for (i, w) in video::filter_kernel().iter().enumerate() {
-            h.hvs
-                .write32(DLIST_START + (FILTER_AT as usize + i) * 4, *w);
+            h.hvs.write32(dlist + (FILTER_AT as usize + i) * 4, *w);
         }
         // Our own list for the same picture, so everything from now on is ours.
         {
@@ -423,7 +508,14 @@ impl Hvs {
                 names.join(" ")
             }
         );
-        crate::hwinfo::set("display.engine", "HVS (page flips, hardware cursor)");
+        crate::hwinfo::set(
+            "display.engine",
+            if hvs5 {
+                "HVS5 (page flips, hardware cursor)"
+            } else {
+                "HVS (page flips, hardware cursor)"
+            },
+        );
         Ok(h)
     }
 
@@ -455,7 +547,7 @@ impl Hvs {
         let p = st.plane;
         // Planes under the screen bottom to top, each with its line memory (the list keeps
         // room for the screen, the cursor and the end: planes that would not fit are left out).
-        let room = SLOT_WORDS as usize - 2 * PLANE_WORDS - 1;
+        let room = SLOT_WORDS as usize - 2 * SCREEN_WORDS_MAX - 1;
         let video = st.video.iter().any(|(p, _)| !p.above);
         let mut used = 0;
         let mut dropped = 0;
@@ -471,18 +563,25 @@ impl Hvs {
             }
         }
         // Planes over it (windows animating) are pushed after the screen.
-        push(p[0]);
-        push(p[1]);
-        // Over video planes the screen blends with its own (premultiplied) alpha.
-        push(if video {
-            (p[2] & !POS2_ALPHA_MODE_MASK) | POS2_ALPHA_PREMULT
+        if self.hvs5 {
+            // No video planes on the HVS5 yet: the screen is always opaque.
+            for (i, v) in p.iter().enumerate() {
+                push(if i == 5 { st.bus[buf] } else { *v });
+            }
         } else {
-            p[2]
-        });
-        push(CONTEXT);
-        push(st.bus[buf]);
-        push(CONTEXT);
-        push(p[6]);
+            push(p[0]);
+            push(p[1]);
+            // Over video planes the screen blends with its own (premultiplied) alpha.
+            push(if video {
+                (p[2] & !POS2_ALPHA_MODE_MASK) | POS2_ALPHA_PREMULT
+            } else {
+                p[2]
+            });
+            push(CONTEXT);
+            push(st.bus[buf]);
+            push(CONTEXT);
+            push(p[6]);
+        }
         for (pic, lbm) in st.video.iter().filter(|(p, _)| p.above) {
             let words = video::plane(pic, FILTER_AT, *lbm);
             if used + words.len() > room {
@@ -498,7 +597,21 @@ impl Hvs {
             st.overflow_logged = true;
             warn!("hvs: {} planes left out: the display list is full", dropped);
         }
-        if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height) {
+        if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height)
+            && self.hvs5
+        {
+            // Per-pixel alpha, premultiplied (the pipeline's alpha: mode 0), the plane opaque.
+            push(p[0]);
+            push((c.y << 16) | c.x);
+            push(gen5::CTL2_ALPHA_PREMULT | gen5::CTL2_ALPHA_OPAQUE);
+            push((c.h << 16) | c.w);
+            push(CONTEXT);
+            push(
+                self.cursor_bus[st.cursor.img].wrapping_add((c.src_y * CURSOR_SIZE + c.src_x) * 4),
+            );
+            push(CONTEXT);
+            push(CURSOR_SIZE * 4);
+        } else if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height) {
             push(p[0]);
             push((0xff << 24) | (c.y << 12) | c.x);
             // Per-pixel alpha, premultiplied (the system's pixel format).
@@ -518,12 +631,16 @@ impl Hvs {
         push(CTL0_END);
         let off = Self::slot_offset(slot);
         for (i, v) in w[..n].iter().enumerate() {
-            self.hvs.write32(DLIST_START + (off as usize + i) * 4, *v);
+            self.hvs.write32(self.dlist + (off as usize + i) * 4, *v);
         }
         dsb_sy();
         st.slot_buf[slot] = buf;
+        // The background fill is the Pi 3's video planes' business (the HVS5's firmware sets
+        // it and nothing here changes it).
         let bk = self.hvs.read32(dispbkgnd(chan));
-        let fill = if video {
+        let fill = if self.hvs5 {
+            bk
+        } else if video {
             (bk | DISPBKGND_FILL) & !0x00ff_ffff
         } else {
             bk & !DISPBKGND_FILL
@@ -626,11 +743,11 @@ impl Hvs {
         let fresh = Framebuffer::new(w, h, mode.format).ok_or(DisplayError::NoMemory)?;
         let (bufs, bus) = ram_buffers(mode).ok_or(DisplayError::NoMemory)?;
         super::bcm2835_fb::set_timing(t).map_err(|_| DisplayError::Device)?;
-        let chan = find_channel(&self.hvs, w, h).ok_or(DisplayError::Device)?;
+        let chan = find_channel(&self.hvs, w, h, self.hvs5).ok_or(DisplayError::Device)?;
         // The firmware's timing on the display hardware (it answers without a status).
-        let pv_h = self.pv.read32(PV_HORZB) & 0xffff;
-        let pv_v = self.pv.read32(PV_VERTB) & 0xffff;
-        if (pv_h, pv_v) != (w, h) {
+        if !pv_shows(&self.pv, w, h, self.hvs5) {
+            let pv_h = self.pv.read32(PV_HORZB) & 0xffff;
+            let pv_v = self.pv.read32(PV_VERTB) & 0xffff;
             warn!(
                 "hvs: asked for {}x{}, the display runs {}x{}: the firmware refused the timing",
                 w, h, pv_h, pv_v
@@ -642,7 +759,7 @@ impl Hvs {
         *self.timing.lock() = Some(*t);
         let mut st = self.st.lock();
         st.chan = chan;
-        st.plane = screen_plane(mode);
+        st.plane = screen_plane(mode, self.hvs5);
         st.bus = bus;
         st.mode = mode;
         st.front = 0;
@@ -669,7 +786,7 @@ impl Hvs {
         if super::bcm2835_fb::set_timing(&t).is_err() {
             return false;
         }
-        let Some(chan) = find_channel(&self.hvs, t.width as u32, t.height as u32) else {
+        let Some(chan) = find_channel(&self.hvs, t.width as u32, t.height as u32, self.hvs5) else {
             return false;
         };
         let mut st = self.st.lock();
@@ -1156,7 +1273,11 @@ fn copy_rect(src: &Framebuffer, dst: &Framebuffer, r: Rect) {
 
 impl DisplayDevice for Hvs {
     fn name(&self) -> &'static str {
-        "bcm2835-hvs"
+        if self.hvs5 {
+            "bcm2711-hvs"
+        } else {
+            "bcm2835-hvs"
+        }
     }
 
     fn fixed_mode(&self) -> bool {
@@ -1331,7 +1452,9 @@ impl DisplayDevice for Hvs {
     }
 
     fn has_video_plane(&self) -> bool {
-        true
+        // The HVS5's scaled planes are not written yet: the Video app converts pictures
+        // itself there, and window animations are drawn by the compositor.
+        !self.hvs5
     }
 
     fn set_video(&self, mut pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {

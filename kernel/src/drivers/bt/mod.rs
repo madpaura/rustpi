@@ -43,6 +43,25 @@ pub fn takes_uart() -> bool {
         && bcm2835_gpio::node(dtb::get()).is_some()
 }
 
+/// Bring-up attempts before Bluetooth is left off until the next boot.
+const BRING_UP_TRIES: u32 = 3;
+
+/// Power-cycles the chip (BT_ON low, then high) so it starts from reset at its boot speed.
+/// Always ends with it high: a firmware that refuses the first request may take the second.
+fn power_cycle() {
+    let off = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, false);
+    sched::sleep(Duration::from_millis(10));
+    let on = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, true);
+    sched::sleep(Duration::from_millis(100));
+    match (off, on, bcm2835_mbox::expander_gpio(EXPANDER_BT_ON)) {
+        (Ok(()), Ok(()), Ok(true)) => {}
+        (off, on, state) => info!(
+            "bt: BT_ON power cycle: off {:?}, on {:?}, now high {:?}",
+            off, on, state
+        ),
+    }
+}
+
 /// Late-init stage `bluetooth`: starts the thread.
 pub fn init() {
     if !takes_uart() {
@@ -101,33 +120,38 @@ fn thread() {
         bcm2835_gpio::set_pull(30..=30, Pull::Up);
         bcm2835_gpio::set_pull(31..=31, Pull::None);
     }
-    // Power-cycle the chip (BT_ON low, then high) so it starts from reset at its boot speed.
-    // Always end with it high: a firmware that refuses the first request may take the second.
-    let off = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, false);
-    sched::sleep(Duration::from_millis(10));
-    let on = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, true);
-    sched::sleep(Duration::from_millis(100));
-    match (off, on, bcm2835_mbox::expander_gpio(EXPANDER_BT_ON)) {
-        (Ok(()), Ok(()), Ok(true)) => {}
-        (off, on, state) => info!(
-            "bt: BT_ON power cycle: off {:?}, on {:?}, now high {:?}",
-            off, on, state
-        ),
-    }
     let clock = bcm2835_clk::uart_clock_hz().unwrap_or(48_000_000);
     let u = UART.call_once(|| Uart::new(regs, clock, flow_control));
-    u.configure(BOOT_BAUD);
     if irq::register_spec(spec, bt_irq, 0).is_err() {
         warn!("bt: UART interrupt {} already taken", spec.intid);
         return;
     }
-    let mut h = Hci::new(u);
+    // The chip sometimes stops answering during bring-up (on the Pi 4, once, right after its
+    // patch, while the WiFi half of the same chip was starting): start again from a power
+    // cycle, a few times, as the WiFi driver does.
     let t = Instant::now();
-    if let Err(e) = h.bring_up() {
-        warn!("bt: {}", e);
-        warn!("bt: UART: {}", u.describe());
-        return;
-    }
+    let mut attempt = 0;
+    let h = loop {
+        attempt += 1;
+        power_cycle();
+        u.configure(BOOT_BAUD);
+        let mut h = Hci::new(u);
+        match h.bring_up() {
+            Ok(()) => break h,
+            Err(e) => {
+                warn!("bt: {}", e);
+                warn!("bt: UART: {}", u.describe());
+                if attempt >= BRING_UP_TRIES {
+                    return;
+                }
+                warn!(
+                    "bt: starting again (attempt {} of {})",
+                    attempt + 1,
+                    BRING_UP_TRIES
+                );
+            }
+        }
+    };
     info!("bt: ready in {} ms", (Instant::now() - t).as_millis());
     let _ = SHARED.call_once(Shared::default);
     host::Host::new(h).run()
