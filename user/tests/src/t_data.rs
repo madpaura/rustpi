@@ -490,9 +490,16 @@ fn hostile() {
     check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
     check_eq!(nr::FS_EJECT, nr::FS_WAIT_DATA + 1);
     check_eq!(nr::FS_MEDIA_WATCH, nr::FS_EJECT + 1);
-    for n in [nr::FS_MEDIA_WATCH + 1, nr::FS_LAST] {
-        check_eq!(raw(n, [0; 6]), err(E::NOSYS));
+    check_eq!(nr::FS_FORMAT, nr::FS_MEDIA_WATCH + 1);
+    check_eq!(nr::FS_FORMAT, nr::FS_LAST);
+    // Only removable volumes format; a bad kind or label is refused first.
+    let fat = vibe_rt::fs::FormatKind::Fat;
+    for p in ["/data", "/", "/media", "/media/none"] {
+        check_eq!(vibe_rt::fs::format(p, fat, "X"), Err(vibe_rt::Error::NOT_FOUND));
     }
+    check_eq!(vibe_rt::fs::format("/data", fat, "bad/label"), Err(vibe_rt::Error::INVALID));
+    let p = "/media/x";
+    check_eq!(raw(nr::FS_FORMAT, [p.as_ptr() as u64, p.len() as u64, 7, 0, 0, 0]), err(E::INVALID));
     // Only removable volumes eject: not the data volume, not the system image, not /media.
     for p in ["/data", "/", "/media", "/media/none"] {
         check_eq!(vibe_rt::fs::eject(p), Err(vibe_rt::Error::NOT_FOUND));

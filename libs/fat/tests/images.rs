@@ -462,3 +462,53 @@ fn damaged_volumes_never_panic() {
         println!("{name}: {opened} of 400 damaged images opened, none panicked");
     }
 }
+
+/// Volumes made by the library itself ([`vibe_fat::format`]): the host's fsck finds them
+/// clean, before and after files are written, and they open with the right kind and label.
+#[test]
+fn formatted_volumes_pass_fsck() {
+    use vibe_fat::format::{Kind, format};
+    if tool("fsck.vfat").is_none() || tool("fsck.exfat").is_none() {
+        eprintln!("fsck.vfat/fsck.exfat missing: skipped");
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fat-images");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, kib, kind, want) in [
+        ("fmt12", 1440u64, Kind::Fat, "FAT12"),
+        ("fmt16", 20 << 10, Kind::Fat, "FAT16"),
+        ("fmt32", 300 << 10, Kind::Fat, "FAT32"),
+        ("fmt32big", 1200 << 10, Kind::Fat, "FAT32"),
+        ("exfat_fmt", 64 << 10, Kind::ExFat, "exFAT"),
+        ("exfat_fmtbig", 600 << 10, Kind::ExFat, "exFAT"),
+    ] {
+        // Old contents first: a format must not depend on zeros.
+        let mut disk = Mem(vec![0x5a; (kib << 10) as usize]);
+        format(&mut disk, kind, "New Stick", NOW).unwrap();
+        let path = dir.join(format!("{name}.img"));
+        fsck(&path, &disk.0);
+        let mut v = Volume::open(disk).map_err(|(e, _)| e).unwrap();
+        assert_eq!(v.kind(), want, "{name}");
+        let label = if kind == Kind::Fat { "NEW STICK" } else { "New Stick" };
+        assert_eq!(v.label(), Some(label), "{name}");
+        let root = v.root();
+        assert!(v.list(root).unwrap().is_empty(), "{name}: not empty");
+        let u = v.usage().unwrap();
+        assert!(u.free > u.clusters - 300, "{name}: {u:?}");
+        let d = v.create(root, "A folder", true, NOW).unwrap();
+        let dd = v.dir_of(&d).unwrap();
+        let mut e = v.create(dd, "some data.bin", false, NOW).unwrap();
+        let data = pattern(7, 100_000.min(u.free as usize * u.cluster_bytes as usize / 2));
+        v.write(&mut e, 0, &data, NOW).unwrap();
+        v.flush().unwrap();
+        let Mem(bytes) = v.into_disk();
+        fsck(&path, &bytes);
+        let mut v = Volume::open(Mem(bytes)).map_err(|(e, _)| e).unwrap();
+        let r = v.root();
+        let d = v.lookup(r, "a folder").unwrap();
+        let dd = v.dir_of(&d).unwrap();
+        let e = v.lookup(dd, "SOME DATA.BIN").unwrap();
+        assert!(read_all(&mut v, &e) == data, "{name}: data");
+        println!("{name}: {want} formatted, written, fsck clean");
+    }
+}

@@ -758,6 +758,7 @@ dependencies = [
  "vibe-abi",
  "vibe-agent",
  "vibe-crypto",
+ "vibe-fat",
  "vibe-fdt",
  "vibe-flate",
  "vibe-fs",

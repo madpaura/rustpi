@@ -294,30 +294,87 @@ pub fn disk_removed(disk: &str) {
     }
 }
 
-/// `FS_EJECT`: makes every volume of the disk holding the mount `path` durable and unmounts
-/// them, so the disk can be pulled out. `BUSY` (nothing changed) while a file on one of them
-/// is open; `NOT_FOUND` if `path` is not a removable volume; `IO` if a volume cannot be written
-/// (it stays mounted).
-pub fn eject(comps: &[&str]) -> KResult<()> {
+/// The mounted removable volume at `comps`: its disk, mount path, filesystem and every volume
+/// of its disk. Refused with `UNSUPPORTED` when the disk also holds the data volume, `BUSY`
+/// while a file on the disk is open.
+fn removable(comps: &[&str]) -> KResult<(String, String, Arc<FatFs>, Vec<Arc<FatFs>>)> {
     let mut p = String::from("/");
     p.push_str(&comps.join("/"));
-    let (disk, vols): (String, Vec<Arc<FatFs>>) = {
-        let m = MEDIA.lock();
-        let disk = m
-            .iter()
-            .find(|x| x.path == p)
-            .map(|x| x.disk.clone())
-            .ok_or(Error::NOT_FOUND)?;
-        let vols = m
-            .iter()
-            .filter(|x| x.disk == disk)
-            .map(|x| x.fs.clone())
-            .collect();
-        (disk, vols)
-    };
+    let m = MEDIA.lock();
+    let me = m.iter().find(|x| x.path == p).ok_or(Error::NOT_FOUND)?;
+    let disk = me.disk.clone();
+    let fs = me.fs.clone();
+    let vols: Vec<Arc<FatFs>> = m
+        .iter()
+        .filter(|x| x.disk == disk)
+        .map(|x| x.fs.clone())
+        .collect();
+    drop(m);
+    // The disk may also hold the data volume (the Pi card image on a stick: `sda2` is
+    // `/data`), which stays mounted for as long as the system runs: never "safe to remove".
+    let holds_data = super::mounted().iter().any(|(path, f)| {
+        path == "/data"
+            && f.name().rsplit(' ').next().is_some_and(|dev| {
+                dev.strip_prefix(disk.as_str())
+                    .is_some_and(|rest| rest.bytes().all(|c| c.is_ascii_digit()))
+            })
+    });
+    if holds_data {
+        return Err(Error::UNSUPPORTED);
+    }
     if vols.iter().any(|v| v.open_files() > 0) {
         return Err(Error::BUSY);
     }
+    Ok((disk, p, fs, vols))
+}
+
+/// `FS_FORMAT`: erases the removable volume at `comps` and makes a new one of `kind` named
+/// `label` in its place, then mounts it (see `sys::FS_FORMAT`).
+pub fn format(comps: &[&str], kind: vibe_fat::format::Kind, label: &str) -> KResult<()> {
+    vibe_fat::format::check_label(kind, label).map_err(|_| Error::INVALID)?;
+    let (disk, path, fs, _) = removable(comps)?;
+    let dev = fs.block_device().clone();
+    if dev.read_only() {
+        return Err(Error::READ_ONLY);
+    }
+    // This volume only goes: the disk's other volumes stay mounted.
+    MEDIA.lock().retain(|x| x.path != path);
+    let _ = super::unmount(&path);
+    fs.detach();
+    changed();
+    let t = crate::time::Instant::now();
+    let mut d = super::fat::BlkDisk(dev.clone());
+    let r = vibe_fat::format::format(&mut d, kind, label, super::fat::now_s())
+        .map_err(super::fat::map_err)
+        .and_then(|_| dev.flush().map_err(|_| Error::IO));
+    match &r {
+        Ok(()) => info!(
+            "media: {} formatted as {} \"{}\" in {} ms",
+            dev.name(),
+            if kind == vibe_fat::format::Kind::Fat {
+                "FAT"
+            } else {
+                "exFAT"
+            },
+            label,
+            t.elapsed().as_millis()
+        ),
+        Err(e) => warn!("media: formatting {} failed: {:?}", dev.name(), e),
+    }
+    // Whatever is there now (the new volume; after a failure, what is left, if it mounts).
+    if let Some(fs) = FatFs::open(dev) {
+        mount_volume(&disk, fs);
+    }
+    r
+}
+
+/// `FS_EJECT`: makes every volume of the disk holding the mount `path` durable and unmounts
+/// them, so the disk can be pulled out. `BUSY` (nothing changed) while a file on one of them
+/// is open; `UNSUPPORTED` (nothing changed) when the disk also holds the data volume;
+/// `NOT_FOUND` if `path` is not a removable volume; `IO` if a volume cannot be written (it
+/// stays mounted).
+pub fn eject(comps: &[&str]) -> KResult<()> {
+    let (disk, _, _, vols) = removable(comps)?;
     for v in &vols {
         v.sync()?;
     }

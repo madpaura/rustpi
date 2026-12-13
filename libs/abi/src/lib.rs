@@ -274,8 +274,9 @@ pub mod sys {
     /// `fs_eject(path, len) -> 0`. `path` is a removable volume's mount point (`/media/NAME`):
     /// every volume of its disk is made durable and unmounted, so the disk can be pulled out.
     /// **Blocks** while writing. No right needed. Errors: `NOT_FOUND` (not a removable volume),
-    /// `BUSY` (a file on one of its volumes is open; nothing changed), `IO` (a volume could not
-    /// be written; it stays mounted), `INVALID`.
+    /// `BUSY` (a file on one of its volumes is open; nothing changed), `UNSUPPORTED` (the disk
+    /// also holds the data volume, `/data`, which cannot be unmounted; nothing changed), `IO` (a
+    /// volume could not be written; it stays mounted), `INVALID`.
     pub const FS_EJECT: u64 = 87;
     /// `fs_media_watch(h) -> watch_h | 0`. With `h` = 0: a new media watch (`obj::MEDIA_WATCH`,
     /// rights `BASIC | READ`) whose `SIGNALED` is asserted whenever a removable volume is
@@ -284,6 +285,17 @@ pub mod sys {
     /// `/media`, so a change after the listing asserts it again. No right needed to create
     /// one. Errors: `LIMIT`, `BAD_HANDLE`, `WRONG_TYPE`, `ACCESS`.
     pub const FS_MEDIA_WATCH: u64 = 88;
+    /// `fs_format(path, len, kind, label, label_len) -> 0`. Erases the removable volume mounted
+    /// at `path` (`/media/NAME`) and makes a new, empty one in its place (`fs::FORMAT_FAT` or
+    /// `fs::FORMAT_EXFAT`), named `label` (FAT: up to 11 characters of letters, digits, space
+    /// and ``!#$%&'()-@^_`{}~``, stored upper case; exFAT: up to 11 UTF-16 units, no control
+    /// characters or `"*/:<>?\|`); it is mounted again under its new name. Only that volume is
+    /// touched (not the disk's other partitions). **Blocks** while writing. No right needed.
+    /// Errors: `NOT_FOUND` (not a removable volume), `BUSY` (a file on it is open; nothing
+    /// changed), `UNSUPPORTED` (the disk also holds the data volume; nothing changed),
+    /// `INVALID` (kind, label), `READ_ONLY`, `NO_SPACE` (too small for the kind),
+    /// `OUT_OF_RANGE` (too large for FAT: over 2 TiB), `IO`.
+    pub const FS_FORMAT: u64 = 89;
 
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
@@ -1188,6 +1200,9 @@ pub mod fs {
     /// The protected secret store: a directory of this name at the root of the data volume
     /// (`/data/.secrets`), reached only through `sys::SECRET_*`.
     pub const SECRETS_DIR: &str = ".secrets";
+    /// `FS_FORMAT` kinds: FAT (FAT32; FAT16/FAT12 on volumes too small for it) and exFAT.
+    pub const FORMAT_FAT: u64 = 1;
+    pub const FORMAT_EXFAT: u64 = 2;
 
     /// A valid record name of the secret store: 1..=`limits::SECRET_NAME_MAX` bytes of
     /// `[a-z0-9_-]`.
