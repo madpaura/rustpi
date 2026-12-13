@@ -8,8 +8,8 @@
 //!
 //! An on-demand governor then follows the load ([`governor`]): after a second with every core
 //! nearly idle it lowers the clock to the firmware's minimum (600 MHz), and the first CPU that
-//! leaves idle with work raises it again (the idle loop wakes the governor through
-//! [`work_started`]). An idle system makes no wake-ups for it. `armclk=max` keeps the maximum,
+//! leaves idle with work, or a program entering the kernel (a system call or fault from EL0), raises
+//! it again (the idle loop and the EL0 entry wake the governor through [`work_started`]). An idle system makes no wake-ups for it. `armclk=max` keeps the maximum,
 //! `armclk=keep` leaves the clock alone.
 
 use super::bcm2835_mbox::{self as mbox, MboxError};

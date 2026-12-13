@@ -392,7 +392,15 @@ el2_to_el1:
     msr     cptr_el2, x9
     msr     hstr_el2, xzr
     mrs     x9, midr_el1
-    msr     vpidr_el2, x9
+    // Cortex-A72 (the Pi 4): let EL1 read its implementation-defined control registers
+    // (CPUACTLR, CPUECTLR, L2CTLR, L2ECTLR, L2ACTLR: ACTLR_EL2 bits 0, 1, 4, 5, 6) for
+    // diagnostics (`cpudiag`); the firmware's ACTLR_EL3 grants EL2 the same.
+    ubfx    x10, x9, #4, #12
+    cmp     x10, #0xd08
+    b.ne    3f
+    mov     x10, #0x73
+    msr     actlr_el2, x10
+3:  msr     vpidr_el2, x9
     mrs     x9, mpidr_el1
     msr     vmpidr_el2, x9
     msr     vttbr_el2, xzr
