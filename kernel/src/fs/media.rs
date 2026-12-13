@@ -13,17 +13,17 @@
 //! `/media` itself is an empty, read-only directory whose listing shows the mounted volumes.
 
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use vibe_abi::{DirEntry, fs as vfs};
+use vibe_abi::{DirEntry, fs as vfs, obj, signals};
 
 use super::fat::FatFs;
 use super::{FileSystem, Node};
 use crate::drivers::block::BlockDevice;
 use crate::drivers::partition::Partition;
-use crate::object::{Error, KResult};
+use crate::object::{Error, KResult, KernelObject, SignalState, new_koid};
 use crate::sync::SpinLock;
 use crate::{info, warn};
 
@@ -51,6 +51,57 @@ struct Mounted {
 }
 
 static MEDIA: SpinLock<Vec<Mounted>> = SpinLock::new(Vec::new());
+
+static WATCHES: SpinLock<Vec<Weak<MediaWatch>>> = SpinLock::new(Vec::new());
+
+/// A media watch (`obj::MEDIA_WATCH`): its own level-triggered `SIGNALED`, asserted on every
+/// mount and unmount under `/media`, cleared by its owner before it lists `/media`.
+pub struct MediaWatch {
+    koid: u64,
+    signals: SignalState,
+}
+
+impl MediaWatch {
+    pub fn new() -> Arc<MediaWatch> {
+        let w = Arc::new(MediaWatch {
+            koid: new_koid(),
+            signals: SignalState::new(0),
+        });
+        let mut ws = WATCHES.lock();
+        ws.retain(|w| w.strong_count() > 0);
+        ws.push(Arc::downgrade(&w));
+        w
+    }
+
+    pub fn clear(&self) {
+        self.signals.update(signals::SIGNALED, 0);
+    }
+}
+
+impl KernelObject for MediaWatch {
+    fn obj_type(&self) -> u32 {
+        obj::MEDIA_WATCH
+    }
+    fn koid(&self) -> u64 {
+        self.koid
+    }
+    fn signals(&self) -> Option<&SignalState> {
+        Some(&self.signals)
+    }
+}
+
+/// Something was mounted or unmounted under `/media`.
+fn changed() {
+    CHANGES.store(crate::time::now_ns(), core::sync::atomic::Ordering::Release);
+    let ws: Vec<Arc<MediaWatch>> = {
+        let mut ws = WATCHES.lock();
+        ws.retain(|w| w.strong_count() > 0);
+        ws.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    for w in ws {
+        w.signals.update(0, signals::SIGNALED);
+    }
+}
 
 /// Counts mounts and unmounts under `/media` (the directory's mtime moves with it).
 static CHANGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -151,7 +202,7 @@ fn mount_volume(disk: &str, fs: Arc<FatFs>) {
         path,
         fs,
     });
-    CHANGES.store(crate::time::now_ns(), core::sync::atomic::Ordering::Release);
+    changed();
 }
 
 /// The FAT/exFAT partitions of `disk` from its MBR or GPT: `(name, start, blocks)`.
@@ -229,7 +280,7 @@ fn unmount_disk(disk: &str) -> Vec<Mounted> {
         let _ = super::unmount(&g.path);
     }
     if !gone.is_empty() {
-        CHANGES.store(crate::time::now_ns(), core::sync::atomic::Ordering::Release);
+        changed();
     }
     gone
 }
@@ -239,7 +290,7 @@ fn unmount_disk(disk: &str) -> Vec<Mounted> {
 pub fn disk_removed(disk: &str) {
     for g in unmount_disk(disk) {
         g.fs.detach();
-        warn!("media: {} removed without eject ({})", g.path, g.fs.name());
+        info!("media: {} removed without eject ({})", g.path, g.fs.name());
     }
 }
 

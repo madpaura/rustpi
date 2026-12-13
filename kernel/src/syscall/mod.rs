@@ -106,6 +106,7 @@ pub fn name(nr: u64) -> &'static str {
         sys::SECRET_REMOVE => "secret_remove",
         sys::FS_WAIT_DATA => "fs_wait_data",
         sys::FS_EJECT => "fs_eject",
+        sys::FS_MEDIA_WATCH => "fs_media_watch",
         sys::SOCKET_CREATE => "socket_create",
         sys::SOCKET_BIND => "socket_bind",
         sys::SOCKET_CONNECT => "socket_connect",

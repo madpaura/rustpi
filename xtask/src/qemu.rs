@@ -207,7 +207,9 @@ impl QemuConfig {
         }
         if self.usb || self.usb_disk.is_some() {
             d.extend(self.usb_devices());
-        } else {
+        }
+        // Input on USB only with `--usb`: a stick alone keeps the virtio keyboard and tablet.
+        if !self.usb {
             d.extend([
                 "-device".into(),
                 self.virtio("keyboard", false),

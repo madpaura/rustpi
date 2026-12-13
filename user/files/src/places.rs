@@ -39,10 +39,40 @@ pub fn ensure_home() -> bool {
 }
 
 pub struct Place {
-    pub name: &'static str,
+    pub name: String,
     pub icon: Icon,
     pub path: String,
     pub available: bool,
+    /// A USB disk's volume (`/media/NAME`): can be ejected.
+    pub removable: bool,
+}
+
+impl Place {
+    fn new(name: &str, icon: Icon, path: String, available: bool) -> Place {
+        Place {
+            name: String::from(name),
+            icon,
+            path,
+            available,
+            removable: false,
+        }
+    }
+}
+
+/// The removable volumes mounted now (`/media/NAME`), by name.
+pub fn media() -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(fs::MEDIA)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.name).collect())
+        .unwrap_or_default();
+    v.sort_by_key(|n| n.to_lowercase());
+    v
+}
+
+/// The removable volume `path` is on (`/media/NAME`), if any.
+pub fn volume_of(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(fs::MEDIA)?.strip_prefix('/')?;
+    let name_len = rest.find('/').unwrap_or(rest.len());
+    (name_len > 0).then(|| &path[..fs::MEDIA.len() + 1 + name_len])
 }
 
 /// A sidebar section.
@@ -51,44 +81,26 @@ pub struct Places(pub Vec<Place>);
 impl Places {
     pub fn favourites(home: bool) -> Places {
         let mut v = Vec::new();
-        v.push(Place {
-            name: "Home",
-            icon: Icon::Home,
-            path: String::from(HOME),
-            available: home,
-        });
+        v.push(Place::new("Home", Icon::Home, String::from(HOME), home));
         for (name, icon) in STANDARD {
-            v.push(Place {
-                name,
-                icon,
-                path: join(HOME, name),
-                available: home && fs::exists(&join(HOME, name)),
-            });
+            let path = join(HOME, name);
+            let ok = home && fs::exists(&path);
+            v.push(Place::new(name, icon, path, ok));
         }
         Places(v)
     }
 
+    /// The data disk, then each USB disk's volume, then the system's folders.
     pub fn locations(data: bool) -> Places {
-        Places(Vec::from([
-            Place {
-                name: "Data disk",
-                icon: Icon::Memory,
-                path: String::from("/data"),
-                available: data,
-            },
-            Place {
-                name: "System",
-                icon: Icon::Cpu,
-                path: String::from("/"),
-                available: true,
-            },
-            Place {
-                name: "Programs",
-                icon: Icon::Terminal,
-                path: String::from("/bin"),
-                available: true,
-            },
-        ]))
+        let mut v = Vec::from([Place::new("Data disk", Icon::Memory, String::from("/data"), data)]);
+        for name in media() {
+            let mut p = Place::new(&name, Icon::Usb, join(fs::MEDIA, &name), true);
+            p.removable = true;
+            v.push(p);
+        }
+        v.push(Place::new("System", Icon::Cpu, String::from("/"), true));
+        v.push(Place::new("Programs", Icon::Terminal, String::from("/bin"), true));
+        Places(v)
     }
 
     pub fn index_of(&self, path: &str) -> Option<usize> {
@@ -104,6 +116,6 @@ impl ListModel for Places {
     fn row<'a>(&'a self, index: usize, row: &mut Row<'a>) {
         let p = &self.0[index];
         let tone = if p.available { Tone::Normal } else { Tone::Dim };
-        row.icon(p.icon, Tone::Dim).cell_tone(p.name, tone);
+        row.icon(p.icon, Tone::Dim).cell_tone(&p.name, tone);
     }
 }

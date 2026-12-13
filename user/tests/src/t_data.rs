@@ -489,13 +489,21 @@ fn hostile() {
     // Unused numbers of the range (the secret store's calls follow FILE_SET_TIMES).
     check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
     check_eq!(nr::FS_EJECT, nr::FS_WAIT_DATA + 1);
-    for n in [nr::FS_EJECT + 1, nr::FS_LAST] {
+    check_eq!(nr::FS_MEDIA_WATCH, nr::FS_EJECT + 1);
+    for n in [nr::FS_MEDIA_WATCH + 1, nr::FS_LAST] {
         check_eq!(raw(n, [0; 6]), err(E::NOSYS));
     }
     // Only removable volumes eject: not the data volume, not the system image, not /media.
     for p in ["/data", "/", "/media", "/media/none"] {
         check_eq!(vibe_rt::fs::eject(p), Err(vibe_rt::Error::NOT_FOUND));
     }
+    // A media watch: created unsignalled, cleared through itself; nothing else is one.
+    let mw = vibe_rt::fs::MediaWatch::new().unwrap();
+    check_eq!(mw.as_handle().signals().unwrap() & vibe_rt::abi::signals::SIGNALED, 0);
+    check_eq!(mw.clear(), Ok(()));
+    check_eq!(raw(nr::FS_MEDIA_WATCH, [vh, 0, 0, 0, 0, 0]), err(E::WRONG_TYPE));
+    check_eq!(raw(nr::FS_MEDIA_WATCH, [0xdead, 0, 0, 0, 0, 0]), err(E::BAD_HANDLE));
+    drop(mw);
     // The data volume is mounted here: waiting for it returns at once.
     check_eq!(nr::FS_WAIT_DATA, nr::SECRET_REMOVE + 1);
     check_eq!(raw(nr::FS_WAIT_DATA, [0; 6]), 0);

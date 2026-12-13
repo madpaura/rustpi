@@ -492,7 +492,17 @@ impl Node for FatNode {
                 continue;
             }
             let kind = if e.dir { vfs::KIND_DIR } else { vfs::KIND_FILE };
-            out[n] = dirent(&e.name, kind, e.size, to_ns(e.mtime));
+            // A directory's size is its number of entries (as on vibe-fs): FAT keeps no count,
+            // so it is listed (one directory read each).
+            let size = if e.dir {
+                match g.vol.dir_of(e) {
+                    Ok(sd) => g.vol.list(sd).map_or(0, |l| l.len() as u64),
+                    Err(_) => 0,
+                }
+            } else {
+                e.size
+            };
+            out[n] = dirent(&e.name, kind, size, to_ns(e.mtime));
             n += 1;
         }
         Ok((n, next))
