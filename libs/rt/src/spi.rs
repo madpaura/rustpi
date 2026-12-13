@@ -41,7 +41,14 @@ pub struct Spi {
 impl Spi {
     /// Opens SPI0 (mode 0, 1 MHz). Errors: `UNSUPPORTED`, `BUSY`.
     pub fn open() -> Result<Spi> {
-        let h = sys::spi_open(0)?;
+        Self::open_bus(0)
+    }
+
+    /// Opens bus `n`: 0 on every Pi; on the Raspberry Pi 4 also 3..=6 (MISO/MOSI/SCLK on GPIO
+    /// 1-3, 5-7, 13-15, 19-21; CE0/CE1 on 0/24, 4/25, 12/26, 18/27). Errors as
+    /// [`open`](Self::open), and `INVALID` (no such bus on this board).
+    pub fn open_bus(n: u32) -> Result<Spi> {
+        let h = sys::spi_open(n)?;
         // SAFETY: a fresh handle owned by us.
         Ok(Spi { h: unsafe { Handle::from_raw(h as u32) } })
     }

@@ -953,8 +953,8 @@ pub fn hevc_decode(h: u32, job: &vibe_abi::hevc::Job) -> Result<u64> {
     ))
 }
 
-pub fn uart_open(port: u32) -> Result<u64> {
-    ret(raw(sys::UART_OPEN, port as u64, 0, 0, 0, 0, 0))
+pub fn uart_open(port: u32, flags: u64) -> Result<u64> {
+    ret(raw(sys::UART_OPEN, port as u64, flags, 0, 0, 0, 0))
 }
 
 pub fn uart_config(h: u32, baud: u32) -> Result<u64> {

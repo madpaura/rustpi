@@ -29,7 +29,14 @@ impl I2c {
     /// Opens bus 1 at 100 kHz. Errors: `UNSUPPORTED` (not a Raspberry Pi), `BUSY` (another
     /// program has it, or a GPIO handle has GPIO 2 or 3).
     pub fn open() -> Result<I2c> {
-        let h = sys::i2c_open(1)?;
+        Self::open_bus(1)
+    }
+
+    /// Opens bus `n`: 1 (SDA GPIO 2, SCL 3) on every Pi; on the Raspberry Pi 4 also 3..=6 (SDA/SCL
+    /// on GPIO 4/5, 8/9, 12/13, 22/23). Errors as [`open`](Self::open), and `INVALID` (no such
+    /// bus on this board).
+    pub fn open_bus(n: u32) -> Result<I2c> {
+        let h = sys::i2c_open(n)?;
         // SAFETY: a fresh handle owned by us.
         Ok(I2c { h: unsafe { Handle::from_raw(h as u32) } })
     }

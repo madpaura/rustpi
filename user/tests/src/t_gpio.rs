@@ -77,11 +77,61 @@ fn buses() {
     use vibe_rt::i2c::I2c;
     use vibe_rt::pwm::Pwm;
     use vibe_rt::spi::Spi;
+    use vibe_rt::uart::Uart;
     if !gpio::available() {
         check!(matches!(I2c::open(), Err(Error::UNSUPPORTED)));
         check!(matches!(Spi::open(), Err(Error::UNSUPPORTED)));
         check!(matches!(Pwm::open(0), Err(Error::UNSUPPORTED)));
+        check!(matches!(I2c::open_bus(3), Err(Error::UNSUPPORTED)));
+        check!(matches!(Spi::open_bus(6), Err(Error::UNSUPPORTED)));
+        check!(matches!(Uart::open_header(2, 9600), Err(Error::UNSUPPORTED)));
         return;
+    }
+    // A bus that exists on no Pi: INVALID, or UNSUPPORTED where the tree has no such
+    // controller at all (QEMU `raspi3b`'s generated tree has no I2C or SPI).
+    let no_i2c = matches!(I2c::open().map(drop), Err(Error::UNSUPPORTED));
+    let no_spi = matches!(Spi::open().map(drop), Err(Error::UNSUPPORTED));
+    let missing = |none: bool| Some(if none { Error::UNSUPPORTED } else { Error::INVALID });
+    for n in [2, 7] {
+        let r = I2c::open_bus(n).err();
+        check!(r == missing(no_i2c), "I2C{}: {:?}", n, r);
+    }
+    let r = Spi::open_bus(1).err();
+    check!(r == missing(no_spi), "SPI1: {:?}", r);
+    for n in [0, 6] {
+        let r = Uart::open_header(n, 9600).err();
+        check!(r == Some(Error::INVALID), "UART{}: {:?}", n, r);
+    }
+    match I2c::open_bus(3) {
+        Ok(bus) => {
+            check!(matches!(I2c::open_bus(3), Err(Error::BUSY)));
+            check!(matches!(Pin::open(4), Err(Error::BUSY)));
+            check!(matches!(Uart::open_header(3, 9600), Err(Error::BUSY)));
+            check!(matches!(Spi::open_bus(4), Err(Error::BUSY)));
+            drop(bus);
+            check!(gpio::info(5).is_ok_and(|i| !i.reserved));
+        }
+        Err(e) => check!(Some(e) == missing(no_i2c), "I2C3: {:?}", e),
+    }
+    match Spi::open_bus(6) {
+        Ok(spi) => {
+            check!(matches!(Pin::open(18), Err(Error::BUSY)), "CE0 held");
+            check!(matches!(Pin::open(27), Err(Error::BUSY)), "CE1 held");
+            check!(matches!(Pin::open(20), Err(Error::BUSY)), "MOSI held");
+            drop(spi);
+            check!(gpio::info(18).is_ok_and(|i| !i.reserved));
+            check!(gpio::info(21).is_ok_and(|i| !i.reserved));
+        }
+        Err(e) => check!(Some(e) == missing(no_spi), "SPI6: {:?}", e),
+    }
+    match Uart::open_header(5, 9600) {
+        Ok(u) => {
+            check!(matches!(Uart::open_header(5, 9600), Err(Error::BUSY)));
+            check!(matches!(Pin::open(13), Err(Error::BUSY)));
+            drop(u);
+            check!(gpio::info(12).is_ok_and(|i| !i.reserved));
+        }
+        Err(e) => check!(e == Error::INVALID, "UART5: {:?}", e),
     }
     if let Ok(bus) = I2c::open() {
         check!(matches!(I2c::open(), Err(Error::BUSY)));

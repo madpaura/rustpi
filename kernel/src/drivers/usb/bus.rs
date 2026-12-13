@@ -710,6 +710,10 @@ impl Manager {
         if let Some(c) = child
             && (!st.connected() || st.connection_changed())
         {
+            info!(
+                "usb: hub {} port {}: status {:#06x} change {:#06x}: its device goes",
+                hub_addr, port, st.status, st.change
+            );
             self.remove(c);
         }
         if !st.connected() {
@@ -731,7 +735,41 @@ impl Manager {
             );
             return;
         };
-        sched::sleep(Duration::from_millis(100));
+        // Debounce (USB 2.0 7.1.7.3, as Linux's hub driver): the connection must hold for
+        // 100 ms with no new change before the port is reset; a bouncing plug or a hub
+        // browning out as its ports power up would otherwise be enumerated mid-bounce and
+        // dropped at the next change.
+        let mut stable = 0;
+        let mut waited = 0;
+        loop {
+            sched::sleep(Duration::from_millis(25));
+            waited += 25;
+            let Some(hub) = self.find(hub_id) else {
+                return;
+            };
+            let Some(s) = self.port_status(hub, port) else {
+                return;
+            };
+            if s.connection_changed() {
+                clear(port_feature::C_CONNECTION);
+                stable = 0;
+            } else if s.connected() {
+                stable += 25;
+            }
+            if !s.connected() && stable == 0 && waited >= 100 {
+                return; // gone again
+            }
+            if stable >= 100 {
+                break;
+            }
+            if waited >= 1500 {
+                warn!(
+                    "usb: hub {} port {}: connection never settled (status {:#06x})",
+                    hub_addr, port, s.status
+                );
+                return;
+            }
+        }
         let _ = hc.control(
             hub_id,
             Setup::hub_set_port_feature(port as u16, port_feature::RESET),
