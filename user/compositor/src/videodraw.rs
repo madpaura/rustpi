@@ -31,6 +31,18 @@ pub struct Fallback {
     pub above: Vec<vibe_gfx::Rect>,
 }
 
+/// Copies `out.len()` bytes from `src`, memory this process sees uncached (normal
+/// non-cacheable): every load waits for memory. Measured on the Pi 4: about 50 MB/s with the
+/// plain copy's 8-byte loads; NEON's 64-byte loads were three times slower. This is what a
+/// video drawn here costs: a row of a 1080p picture's three planes, about 75 us.
+///
+/// # Safety
+/// `src..src + out.len()` must be readable.
+unsafe fn copy_uncached(out: &mut [u8], src: *const u8) {
+    // SAFETY: the caller vouches for `src`; `out` is ours.
+    unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
+}
+
 /// Maps `b` (read only) for drawing; `None` if it cannot be.
 pub fn map(b: &VideoBuffer) -> Option<Mapping> {
     let size = b.vmo.info().ok()?.size as usize;
@@ -72,8 +84,7 @@ pub fn draw(
             // SAFETY: `off + out.len()` is inside the mapping (checked); the decoder may be
             // writing other pictures of the buffer pool meanwhile, never this one while it is
             // the window's current picture (the client keeps it until a newer one is shown).
-            let s = unsafe { core::slice::from_raw_parts(base.add(off), out.len()) };
-            out.copy_from_slice(s);
+            unsafe { copy_uncached(out, base.add(off)) };
         }
     };
     let mut last_sy = usize::MAX;
@@ -81,11 +92,6 @@ pub fn draw(
     for y in dst.y..dst.bottom() {
         let sy = c.y as usize + (y - f.dst.y) as usize * c.h as usize / f.dst.h.max(1) as usize;
         let row = &mut fb[y as usize * stride..y as usize * stride + w as usize];
-        // Only rows with a hole need the picture.
-        let span = &row[dst.x as usize..dst.right() as usize];
-        if span.iter().all(|&p| p >> 24 == 0xff) {
-            continue;
-        }
         // The areas above it that cross this row.
         above.clear();
         above.extend(
@@ -94,6 +100,14 @@ pub fn draw(
                 .filter(|r| y >= r.y && y < r.bottom())
                 .copied(),
         );
+        // Only rows with a pixel of this video to draw need the picture (reading it is the
+        // expensive part: a covered video reads nothing).
+        let mine = |x: i32| {
+            row[x as usize] >> 24 != 0xff && !above.iter().any(|r| x >= r.x && x < r.right())
+        };
+        if !(dst.x..dst.right()).any(mine) {
+            continue;
+        }
         if sy != last_sy {
             src(0, sy, cx, ry);
             src(1, sy / 2, cx / 2, ru);

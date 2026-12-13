@@ -204,6 +204,9 @@ struct Compositor {
     /// row scratch for it.
     fallback: Vec<videodraw::Fallback>,
     fallback_rows: Vec<u8>,
+    /// Pictures drawn that way and the time it took, since `fallback_since` (for the log).
+    fallback_stats: (u32, u64),
+    fallback_since: u64,
     /// Windows animating on the display (`gpuanim`), and what the display was last given.
     anim: Option<animplanes::AnimPlanes>,
     anim_last: Vec<vibe_wm::AnimPlane>,
@@ -429,6 +432,8 @@ fn main() -> i32 {
         video_shown: 0,
         fallback: Vec::new(),
         fallback_rows: Vec::new(),
+        fallback_stats: (0, 0),
+        fallback_since: 0,
         anim: None,
         anim_last: Vec::new(),
         start_ns,
@@ -765,6 +770,10 @@ impl Compositor {
     /// Draws the videos the display left without a plane into their windows' areas (only
     /// where the framebuffer is not opaque: the area the engine has just repainted).
     fn draw_fallback(&mut self, w: i32, h: i32, stride: usize) {
+        if self.fallback.is_empty() {
+            return;
+        }
+        let t0 = Instant::now().as_nanos();
         for f in &self.fallback {
             let Some(c) = self.clients.iter_mut().find(|c| c.id == f.client) else {
                 continue;
@@ -782,6 +791,22 @@ impl Compositor {
             let b: &clients::VideoBuffer = b;
             let Some(m) = &b.map else { continue };
             videodraw::draw(self.fb.pixels(), stride, (w, h), f, b, m, &mut self.fallback_rows);
+        }
+        let t1 = Instant::now().as_nanos();
+        let (n, ns) = &mut self.fallback_stats;
+        *n += 1;
+        *ns += t1 - t0;
+        if t1 - self.fallback_since >= 10_000_000_000 {
+            if *n > 0 {
+                println!(
+                    "compositor: drawing {} video(s) without a plane: {} frames, {} us each",
+                    self.fallback.len(),
+                    n,
+                    *ns / 1000 / *n as u64
+                );
+            }
+            self.fallback_stats = (0, 0);
+            self.fallback_since = t1;
         }
     }
 
