@@ -460,6 +460,24 @@ and the rate holds. The full UART belongs to Bluetooth, which is on by default; 
 off (`bt=off`) GPIO 14/15 carry the serial console instead and the port refuses to open
 (`ACCESS`).
 
+### The Raspberry Pi 4's extra buses (experimental)
+
+The Pi 4 has more controllers on the same header pins, opened by number (each takes its pins
+while open; pins are shared between them, so I2C3, UART3 and SPI4 cannot be open at once). They
+work on QEMU; they have not yet been tried on a board.
+
+| Bus | Pins (BCM GPIO) | Shell | Library |
+|---|---|---|---|
+| UART2 / 3 / 4 / 5 | TXD/RXD 0/1, 4/5, 8/9, 12/13 | `uart -u 2 send hello` | `Uart::open_header(2, 115_200)` |
+| I2C3 / 4 / 5 / 6 | SDA/SCL 4/5, 8/9, 12/13, 22/23 (internal pull-ups on) | `i2c -b 3 scan` | `I2c::open_bus(3)` |
+| SPI3 / 4 / 5 / 6 | MISO/MOSI/SCLK 1-3, 5-7, 13-15, 19-21; CE0/CE1 0/24, 4/25, 12/26, 18/27 | `spi -b 6 test` | `Spi::open_bus(6)` |
+
+The extra SPIs' chip selects are ordinary GPIO outputs the kernel drives around each transfer
+(as Linux does on the Pi 4). The PL011 UARTs run from a fixed 48 MHz clock, so unlike the mini
+UART they do not hold the CPU at full speed. A loopback test needs one wire: GPIO 0 to GPIO 1
+(header pins 27 and 28) for `uart -u 2 test`, GPIO 20 to GPIO 19 (pins 38 and 35) for
+`spi -b 6 test`.
+
 ### USB serial adapters
 
 A USB serial cable or board is a serial port too, with the same commands and library: **port
