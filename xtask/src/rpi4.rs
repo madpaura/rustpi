@@ -97,7 +97,7 @@ initramfs vibeos-system.img followkernel
 cmdline=cmdline-vibeos.txt
 enable_uart=1
 dtoverlay=disable-bt
-gpu_mem=128
+gpu_mem=256
 ";
 
 /// Writes the JTAG stub's files for a card shared with Raspberry Pi OS into `out` (its mounted
@@ -134,14 +134,16 @@ pub fn write_jtag_card(out: &Path, system: &Path, cmdline: &str) -> Result<(), S
 }
 
 /// `config.txt` of the Pi 4 card (`rpi4-image`): the kernel 64-bit with the system image behind
-/// it, the PL011 on GPIO 14/15 as the console (`disable-bt`).
+/// it, the PL011 on GPIO 14/15 as the console (`disable-bt`). 256 MiB for the VideoCore (the
+/// Pi 3's 128 leave room for three 1080p decoders at about 35 MiB each; every Pi 4 has 1 GiB
+/// or more, and the kernel's device memory still has most of the first GiB).
 pub const CONFIG_TXT_CARD: &str = "\
 arm_64bit=1
 kernel=kernel8.img
 initramfs system.img followkernel
 enable_uart=1
 dtoverlay=disable-bt
-gpu_mem=128
+gpu_mem=256
 ";
 
 /// The Pi 4 card's command line: the Pi 3's (`/data` on the card or a stick, Bluetooth on).
@@ -203,7 +205,7 @@ kernel=kernel8.img
 initramfs system.img followkernel
 enable_uart=1
 dtoverlay=disable-bt
-gpu_mem=128
+gpu_mem=256
 ";
 
 /// The Pi 4's firmware files a network boot fetches (from `firmware/rpi/boot`).

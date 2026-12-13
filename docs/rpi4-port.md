@@ -163,6 +163,16 @@ on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware
   choice does not follow a monitor on HDMI1 (silence on the bench board). The HVS driver
   records the screen's port (`display.hdmi_port`, from its PixelValve) and `vibe_rt::audio`
   sends HDMI and automatic there; the trailer's AAC sound checked on the monitor.
+- **Plane budget**: the HVS5 drops HDMI over and over (the monitor goes off and on, the mouse
+  seems stuck) when its planes read more than it can fetch. Its status bits do not show it
+  (the firmware, which keeps the HVS's interrupts, clears them; "output buffer low" is set
+  even for the bare desktop), so the budget is calibrated by eye: bytes the planes read per
+  output line (a plane reads its whole source while drawing its own lines, so a small window
+  over a 1080p picture costs most): two 1080p videos at about 2:1 (11.8 KB) steady; three at
+  2:1 (17.7 KB) or two at about 4:1 (21 KB) drop out. Limit 12.5 KB; a video left out shows
+  black in its window (no CPU fallback yet). Videos in covered windows take no plane.
+- `gpu_mem=256` on the Pi 4 (card and network boot): the Pi 3's 128 MiB leave room for three
+  1080p decoders (about 35 MiB each); the fourth was refused.
 - Mode switches take the Pi 3's path (the firmware sets the timing, the driver checks the
   channel and the PixelValve): 1920x1080 -> 1280x720 in 0.2 s and back in 0.3 s on the bench
   board, both checked on the monitor.
