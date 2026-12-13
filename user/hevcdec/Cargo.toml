@@ -1,0 +1,18 @@
+[package]
+name = "hevcdec"
+version.workspace = true
+edition.workspace = true
+# Links vibe-hevc-rpi: GPL-2.0-or-later as a whole (libs/hevc-rpi/COPYING.md).
+license = "GPL-2.0-or-later"
+
+[[bin]]
+name = "hevcdec"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-hevc = { workspace = true }
+vibe-hevc-rpi = { workspace = true }
+vibe-mp4 = { workspace = true }
+vibe-crypto = { workspace = true }

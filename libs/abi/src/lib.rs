@@ -636,8 +636,23 @@ pub mod sys {
     /// Errors: `NOT_FOUND` (no such LED here: QEMU `virt`), `INVALID`.
     pub const LED: u64 = 186;
 
+    // ---- H.265 decoding (`obj::HEVC_DECODER`; the Raspberry Pi 4's HEVC block) ---------------
+    /// `hevc_open(resource_h) -> handle`. The Pi 4's H.265 decoder, for one program at a time
+    /// (its clock runs while a handle is open). Needs a resource with `rights::MEDIA`. The
+    /// handle has `BASIC | WRITE`. Errors: `ACCESS`, `UNSUPPORTED` (no such block: not a Pi 4),
+    /// `BUSY` (another program has it), `NO_MEMORY`.
+    pub const HEVC_OPEN: u64 = 187;
+    /// `hevc_decode(h, job: *const hevc::Job) -> 0`. Decodes one picture: runs the job's
+    /// command list (phase 1), then reconstructs into its output buffer (phase 2); blocks until
+    /// done (bounded). Needs `WRITE`. What the kernel checks is [`super::hevc`]'s contract.
+    /// Errors: `INVALID` (a command or a parameter refused), `BAD_HANDLE`/`WRONG_TYPE` (a
+    /// buffer that is not a `VC_BUFFER` VMO), `BUFFER_TOO_SMALL` (a picture or the bitstream
+    /// does not fit its buffer), `IO` (the block reported a decoding error), `TIMED_OUT`,
+    /// `NO_MEMORY`.
+    pub const HEVC_DECODE: u64 = 188;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 187;
+    pub const COUNT: u64 = 189;
 }
 
 /// UART (`sys::UART_*`).
@@ -708,6 +723,221 @@ pub mod gpio {
 }
 
 /// VideoCore services (`sys::VC_*`).
+/// `HEVC_DECODE` (the BCM2711's HEVC block). A picture is decoded in two phases: phase 1 runs a
+/// list of register writes ([`Cmd`]) that the block reads from memory (slice by slice: CABAC
+/// state, slice messages, the bitstream to read), producing intermediate data in kernel-owned
+/// buffers; phase 2 turns that into pixels in the output buffer, reading the reference pictures.
+///
+/// **The contract** (what the kernel checks; physical addresses never come from userspace):
+/// * Every buffer is a `VC_BUFFER` VMO (contiguous; its base is page aligned).
+/// * Commands write only phase-1 registers: [`REG_SPS0`]..=[`REG_STATUS`] (not `VERSION`),
+///   [`REG_BFBASE`], [`REG_BFNUM`], [`REG_BFCONTROL`], [`REG_SLICECMDS`],
+///   [`REG_BEGINTILEEND`], [`REG_TRANSFER`], and the block's tables: CABAC probabilities
+///   [`PROB_BASE`] + 0..[`PROB_BYTES`], scaling factors [`SCALING_BASE`] +
+///   0..[`SCALING_BYTES`], slice messages [`SLICE_MSG_BASE`] + 0..[`SLICE_MSG_BYTES`];
+///   addresses multiples of 4. Never the intermediate buffers' registers, the command FIFO's
+///   own, or phase 2's.
+/// * [`REG_BFBASE`]'s value is a byte offset into the job's bitstream buffer (the kernel puts
+///   the address there). A [`REG_BFNUM`] count needs a `BFBASE` before it, and the offset plus
+///   the count plus [`BITSTREAM_PAD`] must fit the buffer (the block may read a little ahead).
+///   A [`REG_BFCONTROL`] that starts reading (bit 7 clear) needs both, and its low 6 bits must
+///   be the offset's (`offset & 63`); only bits 0..=7 may be set.
+/// * Pictures (the output, the references, the collocated one) are SAND: 128-byte-wide
+///   columns of `col_height` rows each, the luma rows first, the chroma (interleaved U/V) from
+///   row `align8(height)`; `col_height >= align8(height) * 3 / 2`. 8-bit: 128 pixels per
+///   column; 10-bit: 96 (three 10-bit samples per 32-bit word). After the columns, at
+///   [`mv_offset`], each picture keeps its motion vectors (used when it is the collocated
+///   picture); every picture buffer must hold [`picture_size`] bytes.
+/// * `config2`'s bit depths (bits 0..=3, 4..=7; 8 or 10, equal) and `log2_ctb_size`
+///   (bits 10..=12; 4..=6) must agree with the job: the kernel derives the number of CTB rows
+///   from them.
+pub mod hevc {
+    /// One phase-1 register write.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Cmd {
+        pub addr: u32,
+        pub data: u32,
+    }
+
+    /// One picture to decode.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Job {
+        /// User address of `cmd_count` [`Cmd`]s.
+        pub cmds: u64,
+        pub cmd_count: u32,
+        /// `VC_BUFFER` VMO handles.
+        pub bitstream: u32,
+        pub output: u32,
+        /// The collocated picture (temporal motion vectors), 0 if none.
+        pub col: u32,
+        /// The reference pictures by the index the slice messages use; 0: unused (the
+        /// output buffer takes its place).
+        pub refs: [u32; 16],
+        pub width: u16,
+        pub height: u16,
+        /// Rows per 128-byte column.
+        pub col_height: u32,
+        /// 8 or 10.
+        pub bit_depth: u32,
+        /// Phase 2's configuration word (bit depths, CTB size, flags, chroma QP offsets).
+        pub config2: u32,
+        /// The picture's POC.
+        pub currpoc: u32,
+        /// Bit 0 ([`JOB_WRITE_MV`]): keep this picture's motion vectors (it may be a
+        /// collocated picture later). Other bits zero.
+        pub flags: u32,
+    }
+
+    pub const JOB_WRITE_MV: u32 = 1;
+
+    pub const REG_SPS0: u32 = 0;
+    pub const REG_SPS1: u32 = 4;
+    pub const REG_PPS: u32 = 8;
+    pub const REG_SLICE: u32 = 12;
+    pub const REG_TILESTART: u32 = 16;
+    pub const REG_TILEEND: u32 = 20;
+    pub const REG_SLICESTART: u32 = 24;
+    pub const REG_MODE: u32 = 28;
+    pub const REG_LEFT0: u32 = 32;
+    pub const REG_QP: u32 = 48;
+    pub const REG_CONTROL: u32 = 52;
+    pub const REG_STATUS: u32 = 56;
+    pub const REG_VERSION: u32 = 60;
+    pub const REG_BFBASE: u32 = 64;
+    pub const REG_BFNUM: u32 = 68;
+    pub const REG_BFCONTROL: u32 = 72;
+    pub const REG_SLICECMDS: u32 = 96;
+    pub const REG_BEGINTILEEND: u32 = 100;
+    pub const REG_TRANSFER: u32 = 104;
+    pub const PROB_BASE: u32 = 0x1000;
+    pub const PROB_BYTES: u32 = 156;
+    pub const SCALING_BASE: u32 = 0x2000;
+    pub const SCALING_BYTES: u32 = 4064;
+    pub const SLICE_MSG_BASE: u32 = 0x4000;
+    /// 259 16-bit messages, one per word.
+    pub const SLICE_MSG_BYTES: u32 = 259 * 4;
+    /// Bytes a bitstream buffer keeps free after what a slice reads.
+    pub const BITSTREAM_PAD: u64 = 64;
+    /// The most commands one job may have.
+    pub const CMDS_MAX: u32 = 1 << 18;
+    pub const WIDTH_MAX: u32 = 4096;
+    pub const HEIGHT_MAX: u32 = 2304;
+
+    /// Whether `addr` is a register a command may write ([`REG_BFBASE`], [`REG_BFNUM`] and
+    /// [`REG_BFCONTROL`] included: they have their own rules).
+    pub fn writable(addr: u32) -> bool {
+        const SINGLE: [u32; 6] = [
+            REG_BFBASE,
+            REG_BFNUM,
+            REG_BFCONTROL,
+            REG_SLICECMDS,
+            REG_BEGINTILEEND,
+            REG_TRANSFER,
+        ];
+        let table = |base: u32, len: u32| addr >= base && addr < base + len;
+        addr.is_multiple_of(4)
+            && ((REG_SPS0..=REG_STATUS).contains(&addr)
+                || SINGLE.contains(&addr)
+                || table(PROB_BASE, PROB_BYTES)
+                || table(SCALING_BASE, SCALING_BYTES)
+                || table(SLICE_MSG_BASE, SLICE_MSG_BYTES))
+    }
+
+    /// Why a command list breaks the contract.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CheckError {
+        /// Command `.0` writes a register commands may not write, or a value it may not have.
+        Refused(usize),
+        /// Command `.0` makes the block read past the bitstream buffer.
+        PastBitstream(usize),
+        /// Too many commands, or none.
+        Count,
+    }
+
+    /// Checks a command list against the contract for a bitstream buffer of `bitstream_size`
+    /// bytes, calling `each(i, value)` for every command that passes with the value the block is
+    /// to get ([`REG_BFBASE`]: still the offset; the kernel turns it into an address).
+    pub fn check(
+        cmds: &[Cmd],
+        bitstream_size: u64,
+        mut each: impl FnMut(usize, u32),
+    ) -> Result<(), CheckError> {
+        if cmds.is_empty() || cmds.len() > CMDS_MAX as usize {
+            return Err(CheckError::Count);
+        }
+        let mut offset: Option<u64> = None;
+        let mut counted = false;
+        for (i, c) in cmds.iter().enumerate() {
+            if !writable(c.addr) {
+                return Err(CheckError::Refused(i));
+            }
+            match c.addr {
+                REG_BFBASE => {
+                    if c.data as u64 >= bitstream_size {
+                        return Err(CheckError::PastBitstream(i));
+                    }
+                    offset = Some(c.data as u64);
+                    counted = false;
+                }
+                REG_BFNUM => {
+                    let off = offset.ok_or(CheckError::Refused(i))?;
+                    if off + c.data as u64 + BITSTREAM_PAD > bitstream_size {
+                        return Err(CheckError::PastBitstream(i));
+                    }
+                    counted = true;
+                }
+                REG_BFCONTROL => {
+                    if c.data & !0xff != 0 {
+                        return Err(CheckError::Refused(i));
+                    }
+                    // Bit 7 clear starts reading: where and how much must be known.
+                    if c.data & (1 << 7) == 0 {
+                        let off = offset.ok_or(CheckError::Refused(i))?;
+                        if !counted || (c.data & 63) as u64 != off & 63 {
+                            return Err(CheckError::Refused(i));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            each(i, c.data);
+        }
+        Ok(())
+    }
+
+    /// Pixels per 128-byte column.
+    pub fn column_pixels(bit_depth: u32) -> u32 {
+        if bit_depth > 8 { 96 } else { 128 }
+    }
+
+    pub fn align8(x: u32) -> u32 {
+        x.div_ceil(8) * 8
+    }
+
+    /// Bytes of the columns of a `width`-pixel picture with `col_height` rows per column.
+    pub fn image_size(width: u32, col_height: u32, bit_depth: u32) -> u64 {
+        width.div_ceil(column_pixels(bit_depth)) as u64 * col_height as u64 * 128
+    }
+
+    /// Where a picture's motion vectors start (after the columns, 4 KiB aligned).
+    pub fn mv_offset(width: u32, col_height: u32, bit_depth: u32) -> u64 {
+        image_size(width, col_height, bit_depth).div_ceil(4096) * 4096
+    }
+
+    /// Bytes of a picture's motion vectors: a row of `align64(width)` bytes per 16 lines of the
+    /// 64-aligned height.
+    pub fn mv_size(width: u32, height: u32) -> u64 {
+        width.div_ceil(64) as u64 * 64 * (height.div_ceil(64) as u64 * 64 / 16)
+    }
+
+    /// The bytes a picture buffer must have.
+    pub fn picture_size(width: u32, height: u32, col_height: u32, bit_depth: u32) -> u64 {
+        mv_offset(width, col_height, bit_depth) + mv_size(width, height)
+    }
+}
+
 pub mod vc {
     /// Largest message (a VCHIQ slot less its header).
     pub const MSG_MAX: usize = 4088;
@@ -845,6 +1075,8 @@ pub mod obj {
     pub const PWM: u32 = 17;
     /// A serial port (`UART_OPEN`).
     pub const UART: u32 = 18;
+    /// The Pi 4's H.265 decoder (`HEVC_OPEN`).
+    pub const HEVC_DECODER: u32 = 19;
 }
 
 /// Handle rights.

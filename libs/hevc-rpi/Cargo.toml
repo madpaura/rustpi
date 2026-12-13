@@ -1,0 +1,14 @@
+[package]
+name = "vibe-hevc-rpi"
+version.workspace = true
+edition.workspace = true
+# Not MIT like the rest of vibeOS: this crate follows Linux's hevc_dec driver closely.
+license = "GPL-2.0-or-later"
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+vibe-abi.workspace = true
+vibe-hevc.workspace = true

@@ -88,6 +88,7 @@ pub mod fs;
 pub mod gpio;
 pub mod handle;
 pub mod heap;
+pub mod hevc;
 pub mod i2c;
 pub mod initctl;
 pub mod input;

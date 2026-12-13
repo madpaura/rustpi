@@ -937,6 +937,22 @@ pub fn led(which: u32, mode: u32) -> Result<u64> {
     ret(raw(sys::LED, which as u64, mode as u64, 0, 0, 0, 0))
 }
 
+pub fn hevc_open(resource: u32) -> Result<u64> {
+    ret(raw(sys::HEVC_OPEN, resource as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn hevc_decode(h: u32, job: &vibe_abi::hevc::Job) -> Result<u64> {
+    ret(raw(
+        sys::HEVC_DECODE,
+        h as u64,
+        job as *const vibe_abi::hevc::Job as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
 pub fn uart_open(port: u32) -> Result<u64> {
     ret(raw(sys::UART_OPEN, port as u64, 0, 0, 0, 0, 0))
 }

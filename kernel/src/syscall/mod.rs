@@ -14,6 +14,7 @@ mod handlers;
 pub mod vc;
 mod bus;
 mod gpio;
+mod hevc;
 pub mod net;
 
 use crate::arch::TrapFrame;
@@ -148,6 +149,8 @@ pub fn name(nr: u64) -> &'static str {
         sys::UART_WRITE => "uart_write",
         sys::UART_PENDING => "uart_pending",
         sys::LED => "led",
+        sys::HEVC_OPEN => "hevc_open",
+        sys::HEVC_DECODE => "hevc_decode",
         _ => "?",
     }
 }

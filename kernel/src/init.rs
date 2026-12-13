@@ -116,6 +116,11 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "genet",
         run: crate::drivers::genet::init,
     },
+    // The Raspberry Pi 4's H.265 decoder block. Silent elsewhere.
+    InitStage {
+        name: "hevc",
+        run: crate::drivers::hevc_dec::init,
+    },
     InitStage {
         name: "net",
         run: crate::net::init,

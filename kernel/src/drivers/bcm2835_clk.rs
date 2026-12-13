@@ -87,6 +87,47 @@ pub fn emmc2_clock_hz() -> Option<u32> {
     get_clock(TAG_GET_CLOCK_RATE, 12).ok().filter(|&hz| hz > 0)
 }
 
+const TAG_SET_CLOCK_STATE: u32 = 0x0003_8001;
+
+/// Turns firmware clock `clock` on at its maximum rate (a block's clock while a program uses
+/// it: the HEVC decoder's). The rate set, if the firmware says.
+pub fn set_max(clock: u32) -> Option<u32> {
+    if !mbox::available() {
+        return None;
+    }
+    let max = get_clock(TAG_GET_MAX_CLOCK_RATE, clock).ok()?;
+    set_state_rate(clock, true, max)
+}
+
+/// Lowers firmware clock `clock` to its minimum and turns it off.
+pub fn set_min(clock: u32) {
+    if !mbox::available() {
+        return;
+    }
+    let min = get_clock(TAG_GET_MIN_CLOCK_RATE, clock).unwrap_or(0);
+    let _ = set_state_rate(clock, false, min);
+}
+
+fn set_state_rate(clock: u32, on: bool, rate: u32) -> Option<u32> {
+    let mut msg = [0u32; 24];
+    // State word: bit 0 on. The rate's third word 1: no turbo (no voltage change for it).
+    let tags: &[(u32, &[u32])] = if on {
+        &[
+            (TAG_SET_CLOCK_STATE, &[clock, 1]),
+            (TAG_SET_CLOCK_RATE, &[clock, rate, 1]),
+        ]
+    } else {
+        &[
+            (TAG_SET_CLOCK_RATE, &[clock, rate, 1]),
+            (TAG_SET_CLOCK_STATE, &[clock, 0]),
+        ]
+    };
+    let n = mbox::build(&mut msg, tags).ok()?;
+    let msg = &mut msg[..n];
+    mbox::property(msg).ok()?;
+    mbox::find(msg, TAG_SET_CLOCK_RATE).and_then(|v| v.get(1).copied())
+}
+
 fn get(tag: u32) -> Result<u32, MboxError> {
     get_clock(tag, CLOCK_ARM)
 }
