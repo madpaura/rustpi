@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+pub mod exfat;
 pub mod fat;
 pub mod name;
 pub mod time;
@@ -72,6 +73,11 @@ pub struct Entry {
     pub hidden: bool,
     /// First cluster (0: an empty file).
     pub cluster: u32,
+    /// exFAT: the clusters are contiguous and the FAT is not used for them (`NoFatChain`).
+    pub contig: bool,
+    /// exFAT: the bytes written so far (`ValidDataLength`); past them a file reads as zeros.
+    /// FAT: the size.
+    pub valid: u64,
     pub loc: Loc,
 }
 
@@ -86,9 +92,28 @@ pub struct Loc {
     pub extra: u32,
 }
 
-/// A directory to list or create in.
+/// A directory to list or create in: its first cluster (0: FAT12/16's fixed root) and, on
+/// exFAT, its size in bytes, whether it is contiguous without a FAT chain, and the entry that
+/// describes it (none for the root).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Dir(pub u32);
+pub struct Dir {
+    pub cluster: u32,
+    pub size: u64,
+    pub contig: bool,
+    pub owner: Option<Loc>,
+}
+
+impl Dir {
+    /// A directory reached through the FAT (all of FAT12/16/32's).
+    pub fn chain(cluster: u32) -> Dir {
+        Dir {
+            cluster,
+            size: 0,
+            contig: false,
+            owner: None,
+        }
+    }
+}
 
 /// Usage figures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +126,7 @@ pub struct Usage {
 /// A mounted FAT or exFAT volume.
 pub enum Volume<D: Disk> {
     Fat(fat::Fat<D>),
+    ExFat(exfat::ExFat<D>),
 }
 
 impl<D: Disk> Volume<D> {
@@ -108,6 +134,7 @@ impl<D: Disk> Volume<D> {
     pub fn open(disk: D) -> Result<Volume<D>, (Error, D)> {
         match fat::Fat::open(disk) {
             Ok(f) => Ok(Volume::Fat(f)),
+            Err((Error::NotFat, disk)) => exfat::ExFat::open(disk).map(Volume::ExFat),
             Err(e) => Err(e),
         }
     }
@@ -115,6 +142,7 @@ impl<D: Disk> Volume<D> {
     pub fn kind(&self) -> &'static str {
         match self {
             Volume::Fat(f) => f.kind_name(),
+            Volume::ExFat(f) => f.kind_name(),
         }
     }
 
@@ -122,12 +150,14 @@ impl<D: Disk> Volume<D> {
     pub fn label(&self) -> Option<&str> {
         match self {
             Volume::Fat(f) => f.label(),
+            Volume::ExFat(f) => f.label(),
         }
     }
 
     pub fn root(&self) -> Dir {
         match self {
             Volume::Fat(f) => f.root(),
+            Volume::ExFat(f) => f.root(),
         }
     }
 
@@ -135,12 +165,14 @@ impl<D: Disk> Volume<D> {
     pub fn dir_of(&self, e: &Entry) -> Result<Dir, Error> {
         match self {
             Volume::Fat(f) => f.dir_of(e),
+            Volume::ExFat(f) => f.dir_of(e),
         }
     }
 
     pub fn list(&mut self, dir: Dir) -> Result<Vec<Entry>, Error> {
         match self {
             Volume::Fat(f) => f.list(dir),
+            Volume::ExFat(f) => f.list(dir),
         }
     }
 
@@ -148,12 +180,14 @@ impl<D: Disk> Volume<D> {
     pub fn lookup(&mut self, dir: Dir, name: &str) -> Result<Entry, Error> {
         match self {
             Volume::Fat(f) => f.lookup(dir, name),
+            Volume::ExFat(f) => f.lookup(dir, name),
         }
     }
 
     pub fn read(&mut self, e: &Entry, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
         match self {
             Volume::Fat(f) => f.read(e, offset, buf),
+            Volume::ExFat(f) => f.read(e, offset, buf),
         }
     }
 
@@ -167,12 +201,14 @@ impl<D: Disk> Volume<D> {
     ) -> Result<usize, Error> {
         match self {
             Volume::Fat(f) => f.write(e, offset, data, now),
+            Volume::ExFat(f) => f.write(e, offset, data, now),
         }
     }
 
     pub fn truncate(&mut self, e: &mut Entry, size: u64, now: u64) -> Result<(), Error> {
         match self {
             Volume::Fat(f) => f.truncate(e, size, now),
+            Volume::ExFat(f) => f.truncate(e, size, now),
         }
     }
 
@@ -184,12 +220,14 @@ impl<D: Disk> Volume<D> {
     ) -> Result<(), Error> {
         match self {
             Volume::Fat(f) => f.set_times(e, ctime, mtime),
+            Volume::ExFat(f) => f.set_times(e, ctime, mtime),
         }
     }
 
     pub fn create(&mut self, dir: Dir, name: &str, is_dir: bool, now: u64) -> Result<Entry, Error> {
         match self {
             Volume::Fat(f) => f.create(dir, name, is_dir, now),
+            Volume::ExFat(f) => f.create(dir, name, is_dir, now),
         }
     }
 
@@ -197,6 +235,7 @@ impl<D: Disk> Volume<D> {
     pub fn remove(&mut self, e: &Entry) -> Result<(), Error> {
         match self {
             Volume::Fat(f) => f.remove(e),
+            Volume::ExFat(f) => f.remove(e),
         }
     }
 
@@ -205,12 +244,14 @@ impl<D: Disk> Volume<D> {
     pub fn rename(&mut self, e: &Entry, to: Dir, name: &str, now: u64) -> Result<Entry, Error> {
         match self {
             Volume::Fat(f) => f.rename(e, to, name, now),
+            Volume::ExFat(f) => f.rename(e, to, name, now),
         }
     }
 
     pub fn usage(&mut self) -> Result<Usage, Error> {
         match self {
             Volume::Fat(f) => f.usage(),
+            Volume::ExFat(f) => f.usage(),
         }
     }
 
@@ -218,12 +259,14 @@ impl<D: Disk> Volume<D> {
     pub fn flush(&mut self) -> Result<(), Error> {
         match self {
             Volume::Fat(f) => f.flush(),
+            Volume::ExFat(f) => f.flush(),
         }
     }
 
     pub fn into_disk(self) -> D {
         match self {
             Volume::Fat(f) => f.into_disk(),
+            Volume::ExFat(f) => f.into_disk(),
         }
     }
 }
