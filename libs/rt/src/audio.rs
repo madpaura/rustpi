@@ -86,6 +86,8 @@ pub const SILENT_CENTI_DB: i32 = -10240;
 
 /// An open sound output: 16-bit signed samples, interleaved.
 pub struct Output {
+    /// The screen's HDMI port on a board with two (see [`Output::wire`]).
+    hdmi_port: Option<u32>,
     svc: Service,
     channels: u32,
     rate: u32,
@@ -115,7 +117,28 @@ fn word(m: &[u8], i: usize) -> u32 {
         .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+/// The HDMI port the screen is on, when the board has two (the Pi 4; the kernel's hardware
+/// report, `display.hdmi_port`).
+fn hdmi_port() -> Option<u32> {
+    crate::sysinfo::hardware()
+        .ok()?
+        .iter()
+        .find(|(k, _)| k == "display.hdmi_port")
+        .and_then(|(_, v)| v.parse().ok())
+}
+
 impl Output {
+    /// The firmware's destination number for `dest`. On a board with two HDMI ports it numbers
+    /// them 2 (HDMI0) and 3 (HDMI1), as Raspberry Pi's Linux driver does: HDMI is the screen's
+    /// port, and so is automatic (the firmware's own choice does not follow a monitor on
+    /// HDMI1: silence).
+    fn wire(&self, dest: Dest) -> u32 {
+        match (dest, self.hdmi_port) {
+            (Dest::Hdmi | Dest::Auto, Some(port)) => 2 + port.min(1),
+            (d, _) => d as u32,
+        }
+    }
+
     /// Opens the output with `resource` (it needs `rights::MEDIA`) for `channels` channels
     /// (1 or 2) at `rate` Hz.
     pub fn open(resource: &Handle, rate: u32, channels: u32, dest: Dest) -> Result<Output> {
@@ -124,6 +147,7 @@ impl Output {
         }
         let svc = Service::open(resource, fourcc(*b"AUDS"), 2, 2)?;
         let mut o = Output {
+            hdmi_port: hdmi_port(),
             svc,
             channels,
             rate,
@@ -134,7 +158,7 @@ impl Output {
             running: true,
         };
         o.svc.send(&msg(MSG_OPEN, &[]))?;
-        o.call(&msg(MSG_CONTROL, &[0, dest as u32]))?;
+        o.call(&msg(MSG_CONTROL, &[0, o.wire(dest)]))?;
         o.call(&msg(MSG_CONFIG, &[channels, rate, 16]))?;
         o.svc.send(&msg(MSG_START, &[]))?;
         Ok(o)
@@ -274,7 +298,7 @@ impl Output {
     /// silent), and the destination.
     pub fn set_volume(&mut self, centi_db: i32, dest: Dest) -> Result<()> {
         let att = ((-centi_db.min(0)) as u32).saturating_mul(256) / 100;
-        self.call(&msg(MSG_CONTROL, &[att.min(MUTE), dest as u32]))
+        self.call(&msg(MSG_CONTROL, &[att.min(MUTE), self.wire(dest)]))
     }
 
     /// Stops at once: what was queued and not played is dropped (`played_frames` says where
