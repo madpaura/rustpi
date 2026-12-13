@@ -269,7 +269,10 @@ partition behind it, grown to the card's end at first boot) with the Pi 4's firm
 `config.txt` and the Pi 3's command line (`data=mmc0p2,sda2 bt=on`). Write it with
 `cargo xtask rpi3-flash /dev/sdX --image target/vibeos/release/rustpi-rpi4b.img`. Checked in
 QEMU `raspi4b` (the image enlarged to 512 MiB on EMMC2: partition grown, `/data` formatted and
-mounted); not yet booted on the board from a card.
+mounted), and on the bench board (2026-12-13, the 0.10.0 image on a 64 GB card): boots to the
+desktop. That board's EEPROM tries the network first (`BOOT_ORDER=0xf12`, for network boot): with
+no TFTP server it shows the bootloader's screen until the SD card is chosen, then boots it. With
+the default order (SD first) the card boots straight away.
 
 ## Network boot (the development loop)
 

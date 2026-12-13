@@ -110,8 +110,10 @@ Every driver below was written for this port, in Rust:
 ## On the Raspberry Pi 4
 
 New in 0.10.0. Everything below was seen on a bench **Raspberry Pi 4 Model B** (4 GB, revision
-1.5) booted over the network, with `/data` on a USB stick; the card image boots the same kernel
-and system image (checked in QEMU `raspi4b`). The port's notes, with what the board showed:
+1.5), booted over the network with `/data` on a USB stick, and from the release card image. A
+Pi 4 boots the card with its boot EEPROM's default order (SD card first); one set to try the
+network first (`BOOT_ORDER=0xf12`, for network boot) waits for the network before it falls
+back to the card. The port's notes, with what the board showed:
 [docs/rpi4-port.md](docs/rpi4-port.md); the network-boot loop: [docs/rpi4-netboot.md](docs/rpi4-netboot.md).
 
 ### Boot
