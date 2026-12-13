@@ -200,6 +200,33 @@ on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware
   channel and the PixelValve): 1920x1080 -> 1280x720 in 0.2 s and back in 0.3 s on the bench
   board, both checked on the monitor.
 
+## HEVC (H.265) decoding
+
+The Pi 4's firmware has no H.265 decoder for us: H.265 runs on a separate block
+(`brcm,bcm2711-hevc-dec`, `codec@7eb10000`, registers and an interrupt controller) driven
+from the ARM side. Linux's driver (`drivers/media/platform/raspberrypi/hevc_dec`, GPL-2.0, Raspberry
+Pi Ltd, from the Cedrus driver's structure) is the only description of it; it is read for reference,
+not copied into MIT code. There is no H.265 encoder on the Pi 4 (the firmware's H.264
+encoder stays the only one). Plan:
+
+1. **`vibe-hevc`** (done, MIT, from the H.265 specification): everything the block wants from
+   the bitstream, which it does not parse itself: parameter sets, slice headers (with the
+   slice data's offset counted in escaped bytes: the block reads the bitstream with its
+   emulation prevention bytes), reference picture sets, POC, reference lists, output order.
+   Checked element by element against ffmpeg's `trace_headers` on x265 streams; what x265
+   never writes (tiles, long-term references, predicted RPS sets, list modification) on
+   streams written bit by bit in `tests/synthetic.rs`; damaged headers on 30 000 mutations.
+2. **The block's command lists**: phase 1 (CABAC: the block decodes the coefficients and
+   modes into an intermediate buffer, fed by a FIFO of register writes per slice) and phase 2
+   (reconstruction into the reference pictures). This part follows Linux's driver closely, so it
+   will be a **separate GPL-2.0-or-later crate** (decision of 2026-12-13); a kernel image that
+   links it is then GPL as a whole, which a build must say. The kernel object takes buffers as
+   VMOs and resolves their physical addresses itself (userspace never names a physical
+   address).
+3. **Output**: the block writes SAND (column-tiled) NV12/P010; the HVS5 scans SAND out
+   directly (a plane format), else the compositor converts. Then the Video app plays H.265
+   MP4 (`vibe_mp4::hevc` reads `hvcC`; until then it says "H.265 video cannot be played yet").
+
 ## Card image
 
 `cargo xtask rpi4-image` writes `target/vibeos/<profile>/rustpi-rpi4b.img` and `.img.gz`: the

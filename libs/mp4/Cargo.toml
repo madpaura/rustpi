@@ -8,3 +8,6 @@ bench = false
 doctest = false
 
 [dependencies]
+
+[dev-dependencies]
+vibe-hevc.workspace = true

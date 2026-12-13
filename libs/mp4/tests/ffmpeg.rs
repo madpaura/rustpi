@@ -111,6 +111,81 @@ fn check(file: &Path) {
     assert!((2_900_000..=3_100_000).contains(&m.duration_us()));
 }
 
+/// An x265 file: its `hvcC`, samples as ffprobe sees them, and every sample's NAL units read
+/// by vibe-hevc (parameter sets from the `hvcC`, or in the samples too for `hev1`).
+fn check_hevc(file: &Path, in_band: bool) {
+    use vibe_hevc::{nal, pps::Pps, slice::SliceHeader, sps::Sps};
+    let bytes = std::fs::read(file).unwrap();
+    let m = open(&mut &bytes[..], &Limits::default()).unwrap();
+    let v = m.video().expect("video track");
+    let Codec::Hevc(c) = &v.codec else {
+        panic!("{:?}", v.codec)
+    };
+    assert_eq!((c.width, c.height, c.nal_length_size), (320, 240, 4));
+    assert_eq!(
+        (
+            c.profile,
+            c.chroma_format,
+            c.bit_depth_luma,
+            c.bit_depth_chroma
+        ),
+        (1, 1, 8, 8)
+    );
+    assert_eq!(c.in_band, in_band);
+    assert_eq!((c.vps.len(), c.sps.len(), c.pps.len()), (1, 1, 1));
+    let want = probe(file, "v:0");
+    assert_eq!(v.samples.len(), want.len());
+    for (s, w) in v.samples.iter().zip(&want) {
+        assert_eq!((s.pts, s.size, s.offset, s.sync), *w, "video sample");
+    }
+    let mut stream = Vec::new();
+    c.annexb_header(&mut stream);
+    for s in &v.samples {
+        let data = &bytes[s.offset as usize..s.offset as usize + s.size as usize];
+        c.to_annexb(data, &mut stream).unwrap();
+    }
+    let (mut spss, mut ppss) = (vec![None; 16], vec![None; 64]);
+    let mut slices = 0;
+    for unit in nal::annex_b(&stream) {
+        match unit[0] >> 1 & 0x3f {
+            33 => {
+                let s = Sps::parse(unit, None).unwrap();
+                assert_eq!((s.width, s.height), (320, 240));
+                let id = s.id as usize;
+                spss[id] = Some(s);
+            }
+            34 => {
+                let p = Pps::parse(unit, &spss, None).unwrap();
+                let id = p.id as usize;
+                ppss[id] = Some(p);
+            }
+            k if k < 32 => {
+                SliceHeader::parse(unit, &spss, &ppss, None, None).unwrap();
+                slices += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(slices, v.samples.len(), "one slice per picture");
+}
+
+#[test]
+#[ignore = "needs ffmpeg (with libx265) and ffprobe"]
+fn x265_files_match_ffprobe() {
+    let x265 = [
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        "log-level=error:bframes=3",
+    ];
+    let mut hvc1 = x265.to_vec();
+    hvc1.extend_from_slice(&["-tag:v", "hvc1"]);
+    check_hevc(&make("x265-hvc1.mp4", &hvc1), false);
+    let mut hev1 = x265.to_vec();
+    hev1.extend_from_slice(&["-tag:v", "hev1"]);
+    check_hevc(&make("x265-hev1.mp4", &hev1), true);
+}
+
 #[test]
 #[ignore = "needs ffmpeg and ffprobe"]
 fn ffmpeg_files_match_ffprobe() {

@@ -199,7 +199,7 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
         return shared.fail(String::from("no H.264 video in this file"));
     };
     let Codec::Avc(avc) = &track.codec else {
-        return;
+        return shared.fail(String::from("H.265 video cannot be played yet"));
     };
     let fps = (track.samples.len() as u64 * track.timescale as u64)
         .checked_div(track.duration)

@@ -1,7 +1,7 @@
 //! # vibe-mp4 — reading MP4 files (ISO base media file format)
 //!
 //! A pure library (`no_std` + `alloc`, no syscalls, no globals), original code following
-//! ISO/IEC 14496-12 (the box structure), 14496-14 (MP4, `esds`) and 14496-15 (`avcC`):
+//! ISO/IEC 14496-12 (the box structure), 14496-14 (MP4, `esds`) and 14496-15 (`avcC`, `hvcC`):
 //!
 //! * [`open`] finds the movie box (`moov`, at the start or the end of the file) through a
 //!   [`Source`] and reads it into a [`Movie`]: its tracks, each with its codec setup and its
@@ -11,6 +11,8 @@
 //! * [`avc`]: H.264 setup (`avcC`: profile, level, NAL length size, SPS and PPS) and the
 //!   conversion of a sample's length-prefixed NAL units to an Annex B byte stream (start codes),
 //!   what hardware decoders take.
+//! * [`hevc`]: H.265 setup (`hvcC` of `hvc1`/`hev1`: profile, level, chroma format, bit
+//!   depths, NAL length size, VPS, SPS and PPS); samples convert like H.264's.
 //! * [`aac`]: AAC setup (`esds` → AudioSpecificConfig: object type, sample rate, channels).
 //!
 //! Not read: fragmented files (`moof`: [`Error::Fragmented`]), encrypted tracks, more than
@@ -24,6 +26,7 @@ extern crate alloc;
 pub mod aac;
 pub mod avc;
 mod boxes;
+pub mod hevc;
 mod tables;
 
 #[cfg(test)]
@@ -110,8 +113,9 @@ pub struct Movie {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Codec {
     Avc(avc::AvcConfig),
+    Hevc(hevc::HevcConfig),
     Aac(aac::AacConfig),
-    /// Something else (the sample entry's type, e.g. `hvc1`, `Opus`, `encv`), or a track
+    /// Something else (the sample entry's type, e.g. `av01`, `Opus`, `encv`), or a track
     /// that is neither video nor sound (`text`, `tmcd`...).
     Other(FourCc),
 }
@@ -180,7 +184,7 @@ impl Movie {
     pub fn video(&self) -> Option<&Track> {
         self.tracks
             .iter()
-            .find(|t| matches!(t.codec, Codec::Avc(_)))
+            .find(|t| matches!(t.codec, Codec::Avc(_) | Codec::Hevc(_)))
     }
 
     pub fn audio(&self) -> Option<&Track> {
