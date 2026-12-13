@@ -1,6 +1,7 @@
-//! Background write-back: one kernel thread (`fs-sync`) commits each mounted disk volume
-//! [`super::disk::SYNC_DELAY_NS`] after its first unsynced change, and processes the deferred
-//! closes of dropped files.
+//! Background write-back: one kernel thread (`fs-sync`) commits each mounted disk volume a
+//! while after its first unsynced change (vibe-fs: [`super::disk::SYNC_DELAY_NS`]; FAT on
+//! removable media: [`super::fat::SYNC_DELAY_NS`]), and processes the deferred closes of
+//! dropped files.
 //!
 //! Event driven: while every volume is clean the thread is blocked on a wait queue with no
 //! timer armed (an idle system takes no wakeups). A volume arms its deadline on the first
@@ -11,19 +12,31 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::disk::DiskFs;
 use crate::sync::{Once, SpinLock, WaitQueue};
 use crate::time::{self, Instant};
 use crate::{sched, warn};
 
-static VOLUMES: SpinLock<Vec<Weak<DiskFs>>> = SpinLock::new(Vec::new());
+/// A volume the thread commits.
+pub trait Committer: Send + Sync {
+    /// Absolute time (ns) of the next commit, 0 when clean.
+    fn due(&self) -> u64;
+    fn has_pending_closes(&self) -> bool {
+        false
+    }
+    /// Processes deferred closes (thread context, may block).
+    fn drain(&self) {}
+    fn commit(&self, background: bool) -> crate::object::KResult<()>;
+}
+
+static VOLUMES: SpinLock<Vec<Weak<dyn Committer>>> = SpinLock::new(Vec::new());
 static KICK: AtomicBool = AtomicBool::new(false);
 static WAKE: WaitQueue = WaitQueue::new();
 static STARTED: Once<()> = Once::new();
 
 /// Adds a volume to the background commit set (starts the thread on first use).
-pub fn register(fs: &Arc<DiskFs>) {
-    VOLUMES.lock().push(Arc::downgrade(fs));
+pub fn register<T: Committer + 'static>(fs: &Arc<T>) {
+    let fs: Arc<dyn Committer> = fs.clone();
+    VOLUMES.lock().push(Arc::downgrade(&fs));
     if STARTED.get().is_none() && STARTED.set(()).is_ok() {
         match sched::spawn("fs-sync", worker) {
             Ok(_) => {}
@@ -38,7 +51,7 @@ pub fn kick() {
     WAKE.wake_all();
 }
 
-fn volumes() -> Vec<Arc<DiskFs>> {
+fn volumes() -> Vec<Arc<dyn Committer>> {
     let mut v = VOLUMES.lock();
     v.retain(|w| w.strong_count() > 0);
     v.iter().filter_map(|w| w.upgrade()).collect()

@@ -37,6 +37,9 @@ libs/proto/    vibe-proto    client <-> compositor wire protocol (no deps)
 libs/wm/       vibe-wm       compositor engine + desktop shell as a pure library (host-testable)
 libs/term/     vibe-term     terminal emulator core: VT parser, screen model, renderer (host-testable)
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
+libs/fat/      vibe-fat      FAT12/16/32 (VFAT long names) and exFAT, read and write (pure library, no_std + alloc):
+                             the filesystems of other computers' USB disks, mounted under /media by the kernel's
+                             `fs/fat.rs` + `fs/media.rs`; tested against mkfs.vfat/mkfs.exfat images and fsck
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/usb/      vibe-usb      USB protocol (pure library): setup packets, standard/hub descriptors, port status, HID
                              report descriptors and report decoding to evdev events, HID usage -> Linux key codes,
@@ -158,7 +161,7 @@ firmware/rpi/                the Raspberry Pis' firmware files (see rule 1): boo
                              the Bluetooth patch by board; `hwinfo` `board.support`)
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `fat`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`, `hevc-rpi`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -342,7 +345,14 @@ userspace).
 - **Filesystem**: read-only system image at `/` (loaded by QEMU `-initrd`, files mapped zero-copy) and the
   persistent `vibe-fs` volume on virtio-blk at `/data` (`kernel/src/fs/disk.rs`; copy-on-write, committed in
   the background, on sync and at power off). A small VFS with a mount table in the kernel. Userspace uses
-  the std-like API in `libs/rt/src/fs.rs`.
+  the std-like API in `libs/rt/src/fs.rs`. **Removable media** (`kernel/src/fs/media.rs`): a USB disk that
+  is not the data volume has its FAT/exFAT volumes (the whole disk, or MBR/GPT partitions of FAT types)
+  mounted at `/media/<label>` (else `/media/sda1`) when plugged in, and unmounted when pulled out (open
+  files then fail; unwritten changes are lost). Nothing else on such a disk is touched or formatted.
+  `FS_EJECT` (87, `vibe_rt::fs::eject`, the shell's `eject`) writes out and unmounts every volume of
+  the disk; `BUSY` while a file on it is open. FAT volumes (`fs/fat.rs` on `vibe-fat`) commit the FAT
+  1 s after the first change (the write-back thread's `Committer`); names compare without case, an
+  unlinked file is gone for its open handles too.
 - **Secret store** (`kernel/src/fs/secrets.rs`, `vibe_rt::secret`): records in `/data/.secrets`
   (`vibe_abi::fs::SECRETS_DIR` at the root of the data volume). No path-taking call reaches it: every path from
   userspace becomes a `fs::UserPath` (normalised lexically: `.`, `..`, repeated slashes; then the mount that serves
@@ -627,7 +637,7 @@ userspace).
   a function removes the function), `local`, `shift`, `exit`, `return` (statuses modulo 256; not a number: 255 and a message), `break`,
   `continue`, `.`/`source` (`. /dev/null` is empty), `wait [pid]`, `command -v`, `type`, `which`, `sleep N[smh]`, `seq`, `basename`,
   `dirname`, `mktemp [-d]` (in `$TMPDIR`), `tee [-a]`, `date [-u] [+FORMAT]`, the file
-  commands (`ls cat cd pwd mkdir rm rmdir mv cp touch write df stat sync`), `jobs kill ps threads mem uptime
+  commands (`ls cat cd pwd mkdir rm rmdir mv cp touch write df stat sync eject`), `jobs kill ps threads mem uptime
   uname history clear help poweroff reboot`. `declare`, `typeset`, `readonly`, `trap`, `eval`, `alias`,
   `shopt`, `let`, `exec`, `getopts`, `mapfile`, `pushd`/`popd`... are refused with what to use instead
   (status 2), as are arrays, `${!N}`, `=~`, subshells `( ... )` (use `{ ...; }` or `sh -c`), process

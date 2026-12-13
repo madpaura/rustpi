@@ -14,8 +14,9 @@
 //! LUN 0 only; media up to 2 TiB.
 //!
 //! The device registers as a writable block device; `fs::disk` mounts it at `/data` if it holds
-//! a vibe-fs volume or is blank (first 8 KiB zero), else leaves it untouched — a stick with files
-//! on it is never formatted. Unplugged, its I/O fails (the volume goes read-only, by design).
+//! a vibe-fs volume or is blank (first 8 KiB zero), else `fs::media` mounts its FAT and exFAT
+//! volumes under `/media` — a stick with files on it is never formatted. Unplugged, its I/O
+//! fails (`/data` goes read-only, by design; `/media` volumes are unmounted).
 
 use alloc::format;
 use alloc::string::String;
@@ -361,13 +362,17 @@ pub fn attach(usb: &UsbDevice, iface: &Interface) -> Option<Handle> {
     for p in crate::drivers::partition::scan_mbr(&disk) {
         crate::fs::disk::device_added(p);
     }
-    crate::fs::disk::device_added(s.clone());
+    // Not the data volume itself: its FAT/exFAT volumes go under /media.
+    if !crate::fs::disk::device_added(s.clone()) {
+        crate::fs::media::disk_added(disk);
+    }
     Some(Handle(s))
 }
 
 /// The device went away: its I/O fails from now on.
 pub fn detach(h: Handle) {
     h.0.gone.store(true, Ordering::Release);
+    crate::fs::media::disk_removed(&h.0.name);
     crate::hwinfo::remove_prefix(&format!("storage.usb_{}", h.0.name));
     info!("usb: {} removed", h.0.name);
 }
