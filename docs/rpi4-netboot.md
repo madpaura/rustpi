@@ -15,7 +15,8 @@ by itself on a reset: about a minute per cycle over WiFi, no hands needed.
 PC (192.168.68.100, WiFi)                         Pi 4 (192.168.68.111, Ethernet)
                                                   1. reset (cargo xtask rpi4-jtag reset)
                                                   2. bootloader in the EEPROM reads its config:
-                                                     BOOT_ORDER=0xf12 -> network first
+                                                     BOOT_ORDER=0xf21 -> the SD card, then
+                                                     the network (take the card out)
                                                   3. Ethernet link up; fixed address .111,
                                                      no DHCP (CLIENT_IP, SUBNET, GATEWAY)
 dnsmasq (TFTP, port 69)  <---  TFTP read  ----    4. asks TFTP_IP (.100) for
@@ -49,7 +50,7 @@ BOOT_UART=0
 WAKE_ON_GPIO=1
 POWER_OFF_ON_HALT=0
 NET_INSTALL_AT_POWER_ON=1
-BOOT_ORDER=0xf12            # network (2), then the SD card (1), then start again (f)
+BOOT_ORDER=0xf21            # the SD card (1), then network (2), then start again (f)
 DHCP_TIMEOUT=5000           # give up on the network after 5 s when nothing answers
 TFTP_IP=192.168.68.100      # the PC
 CLIENT_IP=192.168.68.111    # the Pi's own address, fixed: no DHCP in the bootloader
@@ -57,8 +58,18 @@ SUBNET=255.255.255.0
 GATEWAY=192.168.68.1
 ```
 
-The first four lines were there before; the original is saved on the card as
-`vibeos-eeprom-boot.conf.orig`. `BOOT_ORDER` digits are read right to left.
+The first four lines were there before; the original is saved as `vibeos-eeprom-boot.conf.orig`
+(in `~/personal/rustpi-backup/rpi4-bench-bootfs-2026-12-13`, a copy of the old Raspberry Pi OS
+card's boot partition). `BOOT_ORDER` digits are read right to left.
+
+Until 2026-12-13 the order was `0xf12` (network first), which made a RustPi card wait for the
+network (the bootloader's screen) whenever no TFTP server answered. Now the card boots by itself
+and **network boot needs the card out**. The change was made without Raspberry Pi OS, by the
+bootloader's self-update: `pieeprom.upd` (the board's EEPROM image with its configuration) and
+`pieeprom.sig` (its SHA-256, `ts:` a timestamp newer than the installed one, `target-soc: 2711`)
+in the boot partition of the card it boots; it writes the EEPROM, then restarts. The files
+used: `~/personal/rustpi-backup/rpi4-eeprom-sd-first-2026-12-13` (the previous update with
+`0xf12` changed to `0xf21`, nothing else).
 
 ### Why a fixed address instead of the usual proxy DHCP
 
@@ -95,8 +106,8 @@ fraction of that.
 
 ## When it does not boot from the network
 
-The board then boots the SD card about 5 s later. The card's `config.txt` is the JTAG stub, so
-`rpi4-jtag boot` still works as a fallback.
+First: is a card in the slot? The board boots it before trying the network. With no card, the
+bootloader keeps trying the network.
 
 | What you see | Cause | Fix |
 |---|---|---|
@@ -106,7 +117,7 @@ The board then boots the SD card about 5 s later. The card's `config.txt` is the
 
 ## Going back
 
-- **Raspberry Pi OS:** card in the PC, `vibeos-card.sh /media/$USER/bootfs rpios`, card back.
-  With no TFTP server running the bootloader falls through to it after about 5 s.
+- **Raspberry Pi OS:** write it to a card with Raspberry Pi Imager (the bench card now holds
+  RustPi) and boot it: it comes first.
 - **The original EEPROM settings:** from Raspberry Pi OS,
-  `sudo rpi-eeprom-config --apply /boot/firmware/vibeos-eeprom-boot.conf.orig`, then reboot.
+  `sudo rpi-eeprom-config --apply vibeos-eeprom-boot.conf.orig` (from the backup), then reboot.

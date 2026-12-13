@@ -144,6 +144,7 @@ initramfs system.img followkernel
 enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=256
+disable_splash=1
 ";
 
 /// The Pi 4 card's command line: the Pi 3's (`/data` on the card or a stick, Bluetooth on).
@@ -206,6 +207,7 @@ initramfs system.img followkernel
 enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=256
+disable_splash=1
 ";
 
 /// The Pi 4's firmware files a network boot fetches (from `firmware/rpi/boot`).

@@ -222,6 +222,7 @@ initramfs system.img followkernel
 enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=128
+disable_splash=1
 ";
 
 /// `config.txt` for a card shared with Raspberry Pi OS (`rpi3-sd --alongside`): vibeOS's files

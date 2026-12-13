@@ -193,10 +193,19 @@ impl Genet {
         spin(Duration::from_micros(10));
         self.w(SYS_RBUF_FLUSH_CTRL, 0);
         spin(Duration::from_micros(10));
+        // Until SYS_RBUF_FLUSH_CTRL's MAC reset bit (1) is clear, the MAC's registers do not
+        // answer: an access is a bus error (an SError, taken by the next program to run). After
+        // a cold boot from the SD card the bit is set (Linux: "bad default"); a network boot
+        // leaves it clear, the bootloader having used the controller. So nothing of the MAC is
+        // touched before this.
         self.w(UMAC_CMD, 0);
         self.w(UMAC_CMD, CMD_SW_RESET | CMD_LCL_LOOP_EN);
         spin(Duration::from_micros(2));
         self.w(UMAC_CMD, 0);
+        // The transmit FIFO flushed, now that the MAC answers (see above).
+        self.w(UMAC_TX_FLUSH, 1);
+        spin(Duration::from_micros(10));
+        self.w(UMAC_TX_FLUSH, 0);
         self.w(UMAC_MIB_CTRL, MIB_RESET_ALL);
         self.w(UMAC_MIB_CTRL, 0);
         self.w(UMAC_MAX_FRAME_LEN, MAX_FRAME);
@@ -204,7 +213,8 @@ impl Genet {
         self.w(RBUF_TBUF_SIZE_CTRL, 1);
     }
 
-    /// Both DMA engines stopped, the transmit FIFO flushed.
+    /// Both DMA engines stopped (the transmit FIFO is flushed by `umac_reset`, once the MAC
+    /// answers).
     fn stop_dma(&self) {
         for base in [TX_DMA, RX_DMA] {
             self.w(base + DMA_CTRL, self.r(base + DMA_CTRL) & !DMA_EN);
@@ -215,9 +225,6 @@ impl Genet {
                 spin(Duration::from_micros(10));
             }
         }
-        self.w(UMAC_TX_FLUSH, 1);
-        spin(Duration::from_micros(10));
-        self.w(UMAC_TX_FLUSH, 0);
     }
 
     /// Ring 16 of each direction over our descriptors and buffers, the indices taken from the

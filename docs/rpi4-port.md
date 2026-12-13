@@ -88,6 +88,16 @@ Pi 3's); 4 GB boards first.
   GTXCLK (shadow 0x03); the MAC's own transmit delay stays on (`ID_MODE_DIS` clear).
 - On the bench board: gigabit link, DHCP, a 1920x1080 `capture` in 0.6 s, `bench net` 147 Mbit/s
   down / 185 up with the PC on WiFi (the PC's link is the limit there).
+- **The MAC is in reset after a cold boot from the SD card** (2026-12-13): `SYS_RBUF_FLUSH_CTRL`
+  bit 1 (Linux: `umac_sw_rst`, a "bad default") holds it, and its registers then answer with a
+  bus error. The driver used to flush the transmit FIFO (`UMAC_TX_FLUSH`) before resetting the
+  MAC: harmless after a network boot (the bootloader had used the controller), but from the card
+  the write raised an SError. The kernel runs with SErrors masked, so it was taken by the next
+  program to enter userspace: init (or the compositor) was killed, the screen stayed on the
+  firmware's splash, at random-looking moments (1 boot in 3 after a power-on, every boot after a
+  watchdog reset). Found by checking `ISR_EL1.A` (an SError pending) at every log line and
+  between the driver's steps; now nothing of the MAC is touched before the reset bit is clear
+  (15 of 15 card boots fine, 0 before).
 
 ## WiFi (CYW43455)
 
