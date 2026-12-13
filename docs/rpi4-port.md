@@ -152,8 +152,11 @@ on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware
   plane where the pointer is; the picture and pointer checked on the monitor.
 - **Not yet**: video planes (scaled YUV, the animations' ARGB planes): their HVS5 words
   (scaler, colour matrix, line memory) are not in the firmware's list. `has_video_plane` is
-  false: the Video app converts pictures itself, the compositor draws animations. Mode
-  switches use the Pi 3's path (the firmware sets the timing), not yet tried here.
+  false: the Video app converts pictures itself (a 1080p24 H.264 trailer plays from the
+  hardware decoder with a few late frames in hundreds), the compositor draws animations.
+- Mode switches take the Pi 3's path (the firmware sets the timing, the driver checks the
+  channel and the PixelValve): 1920x1080 -> 1280x720 in 0.2 s and back in 0.3 s on the bench
+  board, both checked on the monitor.
 
 ## Card image
 
