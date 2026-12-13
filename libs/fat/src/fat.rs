@@ -188,7 +188,7 @@ impl<D: Disk> Fat<D> {
     }
 
     pub fn root(&self) -> Dir {
-        Dir(self.root_cluster)
+        Dir::chain(self.root_cluster)
     }
 
     pub fn dir_of(&self, e: &Entry) -> Result<Dir, Error> {
@@ -198,7 +198,7 @@ impl<D: Disk> Fat<D> {
         Ok(if e.cluster == 0 {
             self.root()
         } else {
-            Dir(e.cluster)
+            Dir::chain(e.cluster)
         })
     }
 
@@ -516,7 +516,7 @@ impl<D: Disk> Fat<D> {
     }
 
     fn load_label(&mut self) -> Result<(), Error> {
-        let root = self.root().0;
+        let root = self.root().cluster;
         for r in self.records(root)? {
             if r[0] == 0 {
                 break;
@@ -556,12 +556,14 @@ impl<D: Disk> Fat<D> {
             read_only: r[11] & ATTR_RO != 0,
             hidden: r[11] & ATTR_HIDDEN != 0,
             cluster,
+            contig: false,
+            valid: if is_dir { 0 } else { le32(r, 28) as u64 },
             loc: Loc { dir, index, extra },
         }
     }
 
     pub fn list(&mut self, dir: Dir) -> Result<Vec<Entry>, Error> {
-        let recs = self.records(dir.0)?;
+        let recs = self.records(dir.cluster)?;
         let mut out = Vec::new();
         // The long name being gathered: its parts, checksum, first record.
         let mut lfn: Option<LongName> = None;
@@ -613,7 +615,7 @@ impl<D: Disk> Fat<D> {
                 let s = String::from_utf16_lossy(&u[..end]);
                 Some((s, (i - start) as u32))
             });
-            out.push(self.entry_from(dir.0, i as u32, r, long));
+            out.push(self.entry_from(dir.cluster, i as u32, r, long));
         }
         Ok(out)
     }
@@ -737,6 +739,7 @@ impl<D: Disk> Fat<D> {
         }
         self.write_data(e, offset, data)?;
         e.size = e.size.max(end);
+        e.valid = e.size;
         e.mtime = now;
         self.update_record(e)?;
         Ok(data.len())
@@ -845,6 +848,7 @@ impl<D: Disk> Fat<D> {
             }
         }
         e.size = size;
+        e.valid = e.size;
         e.mtime = now;
         self.cursor = None;
         self.update_record(e)
@@ -1023,13 +1027,17 @@ impl<D: Disk> Fat<D> {
             self.zero_cluster(cluster)?;
             let fat32 = self.kind == Kind::Fat32;
             let dot = Self::short_record(b".          ", ATTR_DIR, cluster, 0, now, now, fat32);
-            let parent = if dir == self.root() { 0 } else { dir.0 };
+            let parent = if dir.cluster == self.root().cluster {
+                0
+            } else {
+                dir.cluster
+            };
             let dotdot = Self::short_record(b"..         ", ATTR_DIR, parent, 0, now, now, fat32);
             self.write_record(cluster, 0, &dot)?;
             self.write_record(cluster, 1, &dotdot)?;
         }
         let attr = if is_dir { ATTR_DIR } else { ATTR_ARCHIVE };
-        let loc = match self.add_entry(dir.0, n, attr, cluster, 0, now, now) {
+        let loc = match self.add_entry(dir.cluster, n, attr, cluster, 0, now, now) {
             Ok(l) => l,
             Err(e) => {
                 if cluster != 0 {
@@ -1039,7 +1047,7 @@ impl<D: Disk> Fat<D> {
             }
         };
         let r = self.read_record(loc.dir, loc.index)?;
-        let mut e = self.entry_from(dir.0, loc.index, &r, None);
+        let mut e = self.entry_from(dir.cluster, loc.index, &r, None);
         e.name = String::from(n);
         e.loc = loc;
         Ok(e)
@@ -1057,10 +1065,10 @@ impl<D: Disk> Fat<D> {
 
     pub fn remove(&mut self, e: &Entry) -> Result<(), Error> {
         if e.dir {
-            if e.cluster == 0 || Dir(e.cluster) == self.root() {
+            if e.cluster == 0 || e.cluster == self.root().cluster {
                 return Err(Error::Corrupt("removing the root"));
             }
-            if !self.list(Dir(e.cluster))?.is_empty() {
+            if !self.list(Dir::chain(e.cluster))?.is_empty() {
                 return Err(Error::NotEmpty);
             }
         }
@@ -1073,7 +1081,7 @@ impl<D: Disk> Fat<D> {
 
     /// The parent of directory `d` (`None` for the root).
     fn parent(&mut self, d: u32) -> Result<Option<u32>, Error> {
-        if Dir(d) == self.root() {
+        if d == self.root().cluster {
             return Ok(None);
         }
         let r = self.read_record(d, 1)?;
@@ -1086,14 +1094,14 @@ impl<D: Disk> Fat<D> {
             0
         };
         let p = hi << 16 | le16(&r, 26) as u32;
-        Ok(Some(if p == 0 { self.root().0 } else { p }))
+        Ok(Some(if p == 0 { self.root().cluster } else { p }))
     }
 
     pub fn rename(&mut self, e: &Entry, to: Dir, n: &str, now: u64) -> Result<Entry, Error> {
         name::check(n)?;
         if e.dir {
             // Not into itself or below it.
-            let mut d = Some(to.0);
+            let mut d = Some(to.cluster);
             let mut steps = 0;
             while let Some(x) = d {
                 if x == e.cluster {
@@ -1119,11 +1127,15 @@ impl<D: Disk> Fat<D> {
         let size = if e.dir { 0 } else { e.size as u32 };
         // The new records first, then the old ones go: never no entry at all (a case change
         // of the same name gets a short alias of its own while the old one still exists).
-        let loc = self.add_entry(to.0, n, attr, e.cluster, size, e.ctime, now)?;
+        let loc = self.add_entry(to.cluster, n, attr, e.cluster, size, e.ctime, now)?;
         self.drop_records(e.loc)?;
-        if e.dir && e.loc.dir != to.0 {
+        if e.dir && e.loc.dir != to.cluster {
             let mut r = self.read_record(e.cluster, 1)?;
-            let parent = if to == self.root() { 0 } else { to.0 };
+            let parent = if to.cluster == self.root().cluster {
+                0
+            } else {
+                to.cluster
+            };
             put16(
                 &mut r,
                 20,

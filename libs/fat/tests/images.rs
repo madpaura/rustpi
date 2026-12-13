@@ -36,22 +36,40 @@ fn tool(name: &str) -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// exFAT images are named `exfat*` (mkfs.exfat formats a file of the given size).
+fn is_exfat(p: &Path) -> bool {
+    p.file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("exfat")
+}
+
 fn mkfs(name: &str, kib: u64, args: &[&str]) -> Option<(PathBuf, Vec<u8>)> {
-    let mkfs = tool("mkfs.vfat")?;
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fat-images");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.img"));
     let _ = std::fs::remove_file(&p);
-    let st = Command::new(mkfs)
-        .arg("-C")
-        .args(args)
-        .arg(&p)
-        .arg(kib.to_string())
-        .output()
-        .unwrap();
+    let st = if is_exfat(&p) {
+        let mkfs = tool("mkfs.exfat")?;
+        std::fs::File::create(&p)
+            .unwrap()
+            .set_len(kib << 10)
+            .unwrap();
+        Command::new(mkfs).args(args).arg(&p).output().unwrap()
+    } else {
+        let mkfs = tool("mkfs.vfat")?;
+        Command::new(mkfs)
+            .arg("-C")
+            .args(args)
+            .arg(&p)
+            .arg(kib.to_string())
+            .output()
+            .unwrap()
+    };
     assert!(
         st.status.success(),
-        "mkfs.vfat {args:?}: {}",
+        "mkfs {args:?}: {}",
         String::from_utf8_lossy(&st.stderr)
     );
     let b = std::fs::read(&p).unwrap();
@@ -60,13 +78,21 @@ fn mkfs(name: &str, kib: u64, args: &[&str]) -> Option<(PathBuf, Vec<u8>)> {
 
 fn fsck(p: &Path, bytes: &[u8]) -> String {
     std::fs::write(p, bytes).unwrap();
-    let o = Command::new(tool("fsck.vfat").unwrap())
-        .args(["-n", "-l", "-v"])
-        .arg(p)
-        .output()
-        .unwrap();
+    let o = if is_exfat(p) {
+        Command::new(tool("fsck.exfat").unwrap())
+            .args(["-n", "-v"])
+            .arg(p)
+            .output()
+            .unwrap()
+    } else {
+        Command::new(tool("fsck.vfat").unwrap())
+            .args(["-n", "-l", "-v"])
+            .arg(p)
+            .output()
+            .unwrap()
+    };
     let out = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
-    assert!(o.status.success(), "fsck.vfat found problems:\n{out}");
+    assert!(o.status.success(), "fsck found problems:\n{out}");
     out
 }
 
@@ -145,10 +171,12 @@ fn exercise(name: &str, kib: u64, args: &[&str], kind: &str) {
         files.push((dir, fname, data));
     }
     let short = v.create(root, "README.TXT", false, NOW).unwrap();
-    assert_eq!(
-        short.loc.extra, 0,
-        "an exact 8.3 name needs no long-name records"
-    );
+    if kind != "exFAT" {
+        assert_eq!(
+            short.loc.extra, 0,
+            "an exact 8.3 name needs no long-name records"
+        );
+    }
 
     // Overwrite in the middle, extend past a gap, truncate down and up.
     let (dir, fname, mut data) = files[8].clone();
@@ -240,11 +268,14 @@ fn exercise(name: &str, kib: u64, args: &[&str], kind: &str) {
     assert_eq!(v.usage().unwrap().free, free_before);
     let Mem(bytes) = v.into_disk();
     let out = fsck(&path, &bytes);
-    assert!(
-        out.contains("Projekte") || out.contains("Top level now"),
-        "{name}: names fsck saw:\n{out}"
-    );
-    assert!(out.contains("moved here.bin"), "{name}: {out}");
+    if kind != "exFAT" {
+        // fsck.vfat -l lists the names it read.
+        assert!(
+            out.contains("Projekte") || out.contains("Top level now"),
+            "{name}: names fsck saw:\n{out}"
+        );
+        assert!(out.contains("moved here.bin"), "{name}: {out}");
+    }
     println!("{name}: {kind}, {} files, fsck clean", files.len());
 }
 
@@ -270,6 +301,31 @@ fn fat32_4k_sectors() {
         600 << 10,
         &["-F", "32", "-S", "4096", "-n", "RUSTPI"],
         "FAT32",
+    );
+}
+
+#[test]
+fn exfat() {
+    exercise("exfat", 64 << 10, &["-L", "RUSTPI"], "exFAT");
+}
+
+#[test]
+fn exfat_small_clusters() {
+    exercise(
+        "exfat_512",
+        32 << 10,
+        &["-L", "RUSTPI", "-c", "512"],
+        "exFAT",
+    );
+}
+
+#[test]
+fn exfat_4k_sectors() {
+    exercise(
+        "exfat_4k",
+        64 << 10,
+        &["-L", "RUSTPI", "-s", "4096"],
+        "exFAT",
     );
 }
 
@@ -321,6 +377,7 @@ fn damaged_volumes_never_panic() {
             40 << 10,
             &["-F", "32", "-n", "RUSTPI", "-s", "1"][..],
         ),
+        ("exfat_mut", 16 << 10, &["-L", "RUSTPI", "-c", "512"][..]),
     ] {
         let Some((_, img)) = mkfs(name, kib, args) else {
             return;
@@ -345,9 +402,12 @@ fn damaged_volumes_never_panic() {
         v.flush().unwrap();
         let Mem(good) = v.into_disk();
         // The metadata area: everything before the first file data, roughly.
-        let meta = good
-            .len()
-            .min(if name == "mut12" { 64 << 10 } else { 1 << 20 });
+        let meta = good.len().min(match name {
+            "mut12" => 64 << 10,
+            "mut32" => 1 << 20,
+            // The FAT and the cluster heap's start (bitmap, up-case table, root).
+            _ => 4 << 20,
+        });
         let mut seed = 0x9e37_79b9u64;
         let mut rnd = |n: usize| {
             seed ^= seed << 13;
