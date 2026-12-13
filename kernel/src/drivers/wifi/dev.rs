@@ -351,7 +351,19 @@ impl Wlan {
                     // NO_NETWORKS
                     3 => self.fail(&mut s, w::REASON_NOT_FOUND),
                     2 => self.fail(&mut s, w::REASON_TIMEOUT),
-                    _ => self.fail(&mut s, w::REASON_AUTH),
+                    _ => {
+                        warn!(
+                            "wifi: join failed (status {}, reason {}{})",
+                            ev.status,
+                            ev.reason,
+                            if s.auth_trouble {
+                                ", after a key exchange problem"
+                            } else {
+                                ""
+                            }
+                        );
+                        self.fail(&mut s, w::REASON_AUTH)
+                    }
                 }
             }
             sdpcm::E_LINK => {
@@ -378,7 +390,13 @@ impl Wlan {
             }
             sdpcm::E_DEAUTH | sdpcm::E_DEAUTH_IND | sdpcm::E_DISASSOC | sdpcm::E_DISASSOC_IND => {
                 match s.phase {
-                    Phase::Joining => s.auth_trouble = true,
+                    Phase::Joining => {
+                        info!(
+                            "wifi: sent away while joining (event {}, reason {})",
+                            ev.kind, ev.reason
+                        );
+                        s.auth_trouble = true
+                    }
                     Phase::Connected => {
                         warn!(
                             "wifi: disconnected by the access point (reason {})",
@@ -463,7 +481,10 @@ impl Wlan {
         let mut ss = [0u8; 4 + w::SSID_MAX];
         ss[0..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
         ss[4..4 + ssid.len()].copy_from_slice(ssid);
-        step("WLC_SET_SSID", bus.ioctl(sdpcm::WLC_SET_SSID, true, &mut ss))?;
+        step(
+            "WLC_SET_SSID",
+            bus.ioctl(sdpcm::WLC_SET_SSID, true, &mut ss),
+        )?;
         Ok(())
     }
 
@@ -634,8 +655,18 @@ impl Wlan {
             info!("wifi: joining the saved network {}", Ssid(ssid));
             match self.join(ssid, psk) {
                 Ok(()) => return,
+                // A network that took its password before can refuse one join (the key exchange
+                // timing out, an access point throttling quick rejoins): tried again like any
+                // other failure; a wrong password costs three tries.
+                Err(Error::ACCESS) if attempt < 2 => {
+                    warn!(
+                        "wifi: the saved network refused the join (attempt {}): trying again in 10 s",
+                        attempt + 1
+                    );
+                    sched::sleep(Duration::from_secs(10));
+                }
                 Err(Error::ACCESS) => {
-                    warn!("wifi: the saved network refused its password");
+                    warn!("wifi: the saved network refused its password three times");
                     return;
                 }
                 Err(e) if attempt < 2 => {
