@@ -216,13 +216,27 @@ encoder stays the only one). Plan:
    Checked element by element against ffmpeg's `trace_headers` on x265 streams; what x265
    never writes (tiles, long-term references, predicted RPS sets, list modification) on
    streams written bit by bit in `tests/synthetic.rs`; damaged headers on 30 000 mutations.
-2. **The block's command lists**: phase 1 (CABAC: the block decodes the coefficients and
-   modes into an intermediate buffer, fed by a FIFO of register writes per slice) and phase 2
-   (reconstruction into the reference pictures). This part follows Linux's driver closely, so it
-   will be a **separate GPL-2.0-or-later crate** (decision of 2026-12-13); a kernel image that
-   links it is then GPL as a whole, which a build must say. The kernel object takes buffers as
-   VMOs and resolves their physical addresses itself (userspace never names a physical
-   address).
+2. **The block** (done, 2026-12-13): bit-exact on the board. The kernel side is MIT
+   (`kernel/src/drivers/hevc_dec.rs`, syscalls `HEVC_OPEN`/`HEVC_DECODE`): it owns the block
+   (firmware clock 11 at its maximum while a program holds it), the intermediate buffers
+   (prediction units, coefficients: grown and phase 1 run again when the block says they ran
+   out) and every physical address. Userspace sends a phase-1 command list that the kernel checks
+   against `vibe_abi::hevc::check` (a register whitelist; the bitstream named by an offset into a
+   `VC_BUFFER`, bounded) and picture buffers that are `VC_BUFFER` VMOs whose size it checks
+   against the picture. The lists are built by **`vibe-hevc-rpi`**, which follows Linux's driver
+   closely and is therefore a **separate GPL-2.0-or-later crate** (decision of 2026-12-13;
+   `libs/hevc-rpi/COPYING.md`): only programs that link it (`/bin/hevcdec`, later the Video app)
+   are GPL; the kernel is not. Its `session` module is the whole decoding loop (parameter sets,
+   POC, DPB slots, output order) as a pure library: x265 streams run through it on the host and
+   every job passes the kernel's check.
+
+   Checked on the bench board with `/bin/hevcdec test` (launcher "H.265 check"; it decodes every
+   file in `/data/hevc` and writes one SHA-256 per output frame): every frame of eight x265
+   streams identical to ffmpeg's decode (all-intra, P, B, wavefronts, 1920x1080, weighted
+   prediction, signalled scaling lists, Main 10; 285 frames). Speed of the block alone:
+   247 pictures/s at 1080p, 2000 to 5000 at 320x240 (the test pattern; real video is harder).
+   Not covered by those streams: tiles, long-term references, several slices without wavefronts
+   (x265 writes none of them; the parser's synthetic tests cover the headers).
 3. **Output**: the block writes SAND (column-tiled) NV12/P010; the HVS5 scans SAND out
    directly (a plane format), else the compositor converts. Then the Video app plays H.265
    MP4 (`vibe_mp4::hevc` reads `hvcC`; until then it says "H.265 video cannot be played yet").

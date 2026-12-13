@@ -99,8 +99,11 @@ libs/hevc/     vibe-hevc     H.265 bitstream reading (pure library, MIT, from th
                              HRD), PPS (tiles), scaling lists, short-term RPS (predicted sets too), slice segment
                              headers (long-term references, list modification, weights, entry points, the data's
                              escaped byte offset), POC, the decoded picture buffer (marking, lists, output order);
-                             Main and Main 10, 4:2:0 only. What the Pi 4's HEVC block is given is built from it (the
-                             block's command generator will be a separate GPL-2.0-or-later crate)
+                             Main and Main 10, 4:2:0 only; `sand`: the block's SAND pictures as planar YUV
+libs/hevc-rpi/ vibe-hevc-rpi the Pi 4 HEVC block's phase-1 command lists and the decoding loop (`session`: NAL units
+                             in, picture jobs out: DPB slots, references, output order); pure library, **GPL-2.0-or-
+                             later** (it follows Linux's hevc_dec driver: `libs/hevc-rpi/COPYING.md`), so every
+                             program linking it is GPL; the kernel never links it
 libs/mmal/     vibe-mmal     the Raspberry Pi firmware's MMAL message protocol (components, ports, formats, buffers,
                              events) over its `mmal` VCHIQ service (pure library)
 libs/aac/      vibe-aac      AAC-LC decoder (ISO/IEC 14496-3; pure library, f32): raw frames from MP4 to 16-bit PCM,
@@ -130,7 +133,9 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              clock chip, set at boot), vcenc (the VideoCore's H.264 and JPEG encoders and JPEG
                              decoder through `vibe_rt::vcodec`, the Video app's decoder plumbing with other
                              setups; launcher "Hardware encoder", capability `media`, which `/bin/terminal` hands
-                             to the one program it runs),
+                             to the one program it runs), hevcdec (H.265 on the Pi 4's HEVC block, a SHA-256 per
+                             output frame to compare with ffmpeg's; launcher "H.265 check" runs `hevcdec test` on
+                             `/data/hevc`, capability `media`; GPL: links vibe-hevc-rpi),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
                              agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
@@ -151,7 +156,7 @@ firmware/rpi/                the Raspberry Pis' firmware files (see rule 1): boo
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
-`tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`) never make syscalls: OS glue feeds them events and time.
+`tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`, `hevc-rpi`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -168,8 +173,8 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              that one right); `services` asks init to apply service settings now —
                              Settings -> Remote Login (a write-only duplicate of init's
                              service-control channel, `vibe_rt::initctl`); `media` opens the VideoCore's media
-                             services (hardware video decode, audio, JPEG) — the Video, Hardware encoder and
-                             Settings entries (a resource handle with `MEDIA`); `secrets` uses the
+                             services (hardware video decode, audio, JPEG) and the Pi 4's H.265 block — the
+                             Video, Hardware encoder, H.265 check and Settings entries (a resource handle with `MEDIA`); `secrets` uses the
                              protected secret store — the Agent entry only (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
                              program it starts, `vibe_rt::secret::take_for_launch`))
@@ -280,6 +285,11 @@ userspace).
   plus the firmware's handle, for MMAL zero-copy buffers; freed only once the firmware let go of it.
   `DISPLAY_VIDEO` (109) shows such buffers as scaled YUV pictures on the display's video planes (the Pi's
   HVS, up to 4, under the framebuffer, which then blends with per-pixel alpha); `display::FLAG_VIDEO_PLANE`.
+  `HevcDecoder` (`HEVC_OPEN`/`HEVC_DECODE`, 187..=188, `kernel/src/drivers/hevc_dec.rs`; needs `MEDIA`, one
+  program at a time; `hevc=off`): the Pi 4's H.265 block. A job is a phase-1 command list (register writes
+  checked by `vibe_abi::hevc::check`: a whitelist, the bitstream named by an offset into a `VC_BUFFER`,
+  bounded) and `VC_BUFFER` pictures (SAND columns + motion vectors, sizes checked against the picture);
+  the kernel supplies every physical address and owns the intermediate buffers; blocks until phase 2 ends.
   `GpioPin` (`GPIO_OPEN`, syscalls 166..=172, `kernel/src/object/gpio.rs` on `drivers/bcm2835_gpio.rs`): one
   of the Pi's header pins (BCM 2..=27), no right needed (open access, chosen deliberately), one owner per pin;
   pins a driver routed with `set_function` or the firmware set to an alternate function (a JTAG card's
@@ -783,6 +793,8 @@ cargo test -p vibe-png --release -- --ignored        # + PIL's files in every mo
 cargo test -p vibe-archive --release -- --ignored    # + 1M mutations, host bsdtar/GNU tar both ways, zip, python3 zip64
 cargo test -p vibe-hevc --release -- --ignored       # + x265 streams (B frames, WPP, slices, weights, scaling lists,
                              # Main 10, open GOP) read element by element as ffmpeg's trace_headers reads them
+cargo test -p vibe-hevc-rpi --release -- --ignored   # + x265 streams through a whole session: every command list
+                             # passes the kernel's check, references are earlier pictures, each picture output once
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
 cargo test -p vibe-tls --release -- --ignored --test-threads 1   # + openssl s_server on 127.0.0.1 (each suite and

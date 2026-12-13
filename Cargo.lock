@@ -197,6 +197,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hevcdec"
+version = "0.9.1"
+dependencies = [
+ "vibe-crypto",
+ "vibe-hevc",
+ "vibe-hevc-rpi",
+ "vibe-mp4",
+ "vibe-rt",
+]
+
+[[package]]
 name = "host"
 version = "0.9.1"
 dependencies = [
@@ -548,6 +559,14 @@ version = "0.9.1"
 [[package]]
 name = "vibe-hevc"
 version = "0.9.1"
+
+[[package]]
+name = "vibe-hevc-rpi"
+version = "0.9.1"
+dependencies = [
+ "vibe-abi",
+ "vibe-hevc",
+]
 
 [[package]]
 name = "vibe-html"

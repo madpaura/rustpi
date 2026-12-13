@@ -13,6 +13,7 @@ pub static TESTS: &[Test] = &[
     Test { name: "gpio::pins", f: pins },
     Test { name: "gpio::buses", f: buses },
     Test { name: "gpio::usb_serial", f: usb_serial },
+    Test { name: "hevc::refusals", f: hevc_refusals },
 ];
 
 /// USB serial adapters (`UART_OPEN` port 1 and up): none on `virt`; on QEMU `raspi3b` xtask
@@ -147,4 +148,31 @@ fn pins() {
     // Given back: free again, and another open works.
     check!(gpio::info(n).is_ok_and(|i| !i.owned));
     check!(Pin::open(n).is_ok());
+}
+
+/// The H.265 decoder (`HEVC_OPEN`): only the Raspberry Pi 4 has the block. Elsewhere it is
+/// `UNSUPPORTED` with the media right, `ACCESS` without; `HEVC_DECODE` on another kind of
+/// handle is `WRONG_TYPE`.
+fn hevc_refusals() {
+    use vibe_rt::abi::{hevc, rights};
+    use vibe_rt::handle::AsHandle;
+    let Some(res) = crate::t_polish::resource() else {
+        check!(false, "no resource handle");
+        return;
+    };
+    let Ok(plain) = res.duplicate(rights::BASIC) else {
+        check!(false, "duplicate the resource");
+        return;
+    };
+    check!(matches!(vibe_rt::hevc::Decoder::open(&plain), Err(Error::ACCESS)));
+    let media = res.info().is_ok_and(|i| i.rights & rights::MEDIA != 0);
+    match vibe_rt::hevc::Decoder::open(res) {
+        Err(Error::UNSUPPORTED) if media => {}
+        Err(Error::ACCESS) if !media => {}
+        Ok(_) if media => vibe_rt::println!("utest hevc: a decoder block is here (a Raspberry Pi 4)"),
+        r => check!(false, "hevc_open (media right: {}): {:?}", media, r.err()),
+    }
+    let job = hevc::Job::default();
+    let r = vibe_rt::sys::hevc_decode(res.as_handle().raw(), &job);
+    check!(matches!(r, Err(Error::WRONG_TYPE)), "{:?}", r);
 }
