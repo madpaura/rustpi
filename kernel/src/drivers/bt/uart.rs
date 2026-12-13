@@ -179,12 +179,18 @@ impl Uart {
 
     /// Waits until bytes are waiting or `deadline`; whether some are.
     pub fn wait_rx(&self, deadline: Instant) -> bool {
-        self.rx_ready.reset();
         if !self.st.lock().rx.is_empty() {
             return true;
         }
+        // Cleared after the wait, not before it: a kick (a request queued for the host thread)
+        // that came after the thread looked at its requests must still end this wait. Cleared
+        // before, it was lost and the thread slept until its next deadline, up to an hour
+        // ("Connecting..." for good in Settings after Pair). At worst a stale signal costs one
+        // extra turn of the caller's loop; data is never lost (the queue is looked at first).
         let now = Instant::now();
-        now < deadline && self.rx_ready.wait_timeout(deadline - now)
+        let woken = now < deadline && self.rx_ready.wait_timeout(deadline - now);
+        self.rx_ready.reset();
+        woken
     }
 
     /// Wakes a waiter in [`Uart::wait_rx`] without data (a request for the host thread).
