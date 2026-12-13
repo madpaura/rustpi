@@ -19,7 +19,7 @@
 //! description of the block; this code is written for this kernel, not taken from it.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use vibe_abi::hevc as abi;
@@ -89,8 +89,9 @@ pub struct HevcBlock {
     intc: MmioRegion,
     phase1: Event,
     phase2: Event,
-    /// One program at a time.
-    open: AtomicBool,
+    /// Open decoder handles: the clock runs while there is one. Their pictures take turns on
+    /// the block (`work`'s lock is held for a whole picture).
+    users: Mutex<u32>,
     work: Mutex<Work>,
     pictures: AtomicU64,
 }
@@ -148,7 +149,7 @@ pub fn init() {
         intc,
         phase1: Event::new(),
         phase2: Event::new(),
-        open: AtomicBool::new(false),
+        users: Mutex::new(0),
         work: Mutex::new(Work::default()),
         pictures: AtomicU64::new(0),
     });
@@ -184,7 +185,6 @@ fn on_irq(_intid: u32, _ctx: usize) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    Busy,
     /// A command or parameter outside the contract.
     Invalid,
     /// A buffer smaller than what it must hold.
@@ -225,22 +225,29 @@ fn len64(x: u64) -> u32 {
 
 impl HevcBlock {
     /// Takes the block for one program; its clock runs until [`HevcBlock::release`].
+    /// A program opens the block: the first starts its clock. Any number may: the block does
+    /// a 1080p picture in about 3.5 ms, so several videos share it (a picture at a time).
     pub fn claim(&self) -> Result<(), Error> {
-        if self.open.swap(true, Ordering::AcqRel) {
-            return Err(Error::Busy);
+        let mut users = self.users.lock();
+        if *users == 0 {
+            match bcm2835_clk::set_max(CLOCK_HEVC) {
+                Some(hz) => info!("hevc: clock at {} MHz", hz / 1_000_000),
+                None => warn!("hevc: the firmware did not start the clock"),
+            }
         }
-        match bcm2835_clk::set_max(CLOCK_HEVC) {
-            Some(hz) => info!("hevc: clock at {} MHz", hz / 1_000_000),
-            None => warn!("hevc: the firmware did not start the clock"),
-        }
+        *users += 1;
         Ok(())
     }
 
+    /// A program closes the block: the last stops its clock and gives back the intermediate
+    /// buffers (tens of MiB for 4K).
     pub fn release(&self) {
-        bcm2835_clk::set_min(CLOCK_HEVC);
-        // The intermediate buffers go back (tens of MiB for 4K).
-        *self.work.lock() = Work::default();
-        self.open.store(false, Ordering::Release);
+        let mut users = self.users.lock();
+        *users = users.saturating_sub(1);
+        if *users == 0 {
+            *self.work.lock() = Work::default();
+            bcm2835_clk::set_min(CLOCK_HEVC);
+        }
     }
 
     /// Decodes one picture (the caller holds the block).
@@ -363,11 +370,16 @@ impl HevcBlock {
     /// Runs phase 1: 0 done, the exhausted bits if a buffer was too small, negative on a
     /// decoding error.
     fn phase1(&self, work: &mut Work, n: usize, wxh: usize, rows: u32) -> Result<i32, Error> {
-        if work.pu.is_none() {
-            work.pu = Some(intermediate(round_up_size(wxh / 4)).ok_or(Error::NoMemory)?);
-        }
-        if work.coeff.is_none() {
-            work.coeff = Some(intermediate(round_up_size(wxh)).ok_or(Error::NoMemory)?);
+        // At least the usual size for this picture (programs sharing the block may decode
+        // different sizes); grown further when the block says it ran out.
+        for (b, want) in [
+            (&mut work.pu, round_up_size(wxh / 4)),
+            (&mut work.coeff, round_up_size(wxh)),
+        ] {
+            if b.as_ref().is_none_or(|p| p.len() < want) {
+                *b = None;
+                *b = Some(intermediate(want).ok_or(Error::NoMemory)?);
+            }
         }
         let (Some(pu), Some(coeff), Some(fifo)) = (&work.pu, &work.coeff, &work.cmds) else {
             return Err(Error::NoMemory);

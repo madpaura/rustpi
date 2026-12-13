@@ -19,7 +19,6 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
 
 fn map_err(e: hevc_dec::Error) -> Error {
     match e {
-        hevc_dec::Error::Busy => Error::BUSY,
         hevc_dec::Error::Invalid => Error::INVALID,
         hevc_dec::Error::TooSmall => Error::BUFFER_TOO_SMALL,
         hevc_dec::Error::NoMemory => Error::NO_MEMORY,

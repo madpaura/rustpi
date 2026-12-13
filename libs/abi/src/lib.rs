@@ -637,10 +637,10 @@ pub mod sys {
     pub const LED: u64 = 186;
 
     // ---- H.265 decoding (`obj::HEVC_DECODER`; the Raspberry Pi 4's HEVC block) ---------------
-    /// `hevc_open(resource_h) -> handle`. The Pi 4's H.265 decoder, for one program at a time
-    /// (its clock runs while a handle is open). Needs a resource with `rights::MEDIA`. The
-    /// handle has `BASIC | WRITE`. Errors: `ACCESS`, `UNSUPPORTED` (no such block: not a Pi 4),
-    /// `BUSY` (another program has it), `NO_MEMORY`.
+    /// `hevc_open(resource_h) -> handle`. The Pi 4's H.265 decoder (its clock runs while a
+    /// handle is open). Any number of handles: their pictures take turns on the block. Needs a
+    /// resource with `rights::MEDIA`. The handle has `BASIC | WRITE`. Errors: `ACCESS`,
+    /// `UNSUPPORTED` (no such block: not a Pi 4), `NO_MEMORY`.
     pub const HEVC_OPEN: u64 = 187;
     /// `hevc_decode(h, job: *const hevc::Job) -> 0`. Decodes one picture: runs the job's
     /// command list (phase 1), then reconstructs into its output buffer (phase 2); blocks until

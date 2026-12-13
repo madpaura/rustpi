@@ -288,8 +288,8 @@ userspace).
   plus the firmware's handle, for MMAL zero-copy buffers; freed only once the firmware let go of it.
   `DISPLAY_VIDEO` (109) shows such buffers as scaled YUV pictures on the display's video planes (the Pi's
   HVS, up to 4, under the framebuffer, which then blends with per-pixel alpha); `display::FLAG_VIDEO_PLANE`.
-  `HevcDecoder` (`HEVC_OPEN`/`HEVC_DECODE`, 187..=188, `kernel/src/drivers/hevc_dec.rs`; needs `MEDIA`, one
-  program at a time; `hevc=off`): the Pi 4's H.265 block. A job is a phase-1 command list (register writes
+  `HevcDecoder` (`HEVC_OPEN`/`HEVC_DECODE`, 187..=188, `kernel/src/drivers/hevc_dec.rs`; needs `MEDIA`; shared:
+  any number of handles, a picture at a time on the block; `hevc=off`): the Pi 4's H.265 block. A job is a phase-1 command list (register writes
   checked by `vibe_abi::hevc::check`: a whitelist, the bitstream named by an offset into a `VC_BUFFER`,
   bounded) and `VC_BUFFER` pictures (SAND columns + motion vectors, sizes checked against the picture);
   the kernel supplies every physical address and owns the intermediate buffers; blocks until phase 2 ends.

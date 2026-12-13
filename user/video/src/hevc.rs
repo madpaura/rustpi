@@ -317,11 +317,6 @@ pub fn run(
                 "H.265 video needs a Raspberry Pi 4 (its hardware decoder)",
             ));
         }
-        Err(vibe_rt::Error::BUSY) => {
-            return shared.fail(String::from(
-                "Another video is using the H.265 decoder: close it first",
-            ));
-        }
         Err(e) => return shared.fail(alloc::format!("cannot open the H.265 decoder: {e:?}")),
     };
     let zero_copy = {
