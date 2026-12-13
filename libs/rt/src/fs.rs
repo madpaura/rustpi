@@ -86,6 +86,11 @@ pub mod raw {
         let (a, l) = p(&path);
         call(nr::FS_RMDIR, [a, l, 0, 0, 0, 0]).map(drop)
     }
+    pub fn eject(path: &str) -> Result<()> {
+        let path = abs(path);
+        let (a, l) = p(&path);
+        call(nr::FS_EJECT, [a, l, 0, 0, 0, 0]).map(drop)
+    }
     pub fn rename(from: &str, to: &str) -> Result<()> {
         let (from, to) = (abs(from), abs(to));
         let ((a, l), (b, m)) = (p(&from), p(&to));
@@ -674,6 +679,16 @@ pub fn statfs(path: &str) -> Result<FsStats> {
 /// Commits every filesystem (blocks until durable).
 pub fn sync() -> Result<()> {
     raw::sync()
+}
+
+/// Where removable volumes are mounted (one directory each).
+pub const MEDIA: &str = "/media";
+
+/// Writes out and unmounts every volume of the removable disk mounted at `path`
+/// (`/media/NAME`), so it can be pulled out. `BUSY` while a file on it is open, `NOT_FOUND`
+/// if `path` is not a removable volume.
+pub fn eject(path: &str) -> Result<()> {
+    raw::eject(path)
 }
 
 /// Maps a whole file read-only for the rest of the process and returns its bytes: zero-copy

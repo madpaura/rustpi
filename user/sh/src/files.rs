@@ -129,6 +129,23 @@ impl Shell {
                     err!(self, "sync: {}\n", msg(e));
                 }
             }
+            "eject" => {
+                if args.is_empty() {
+                    err!(self, "usage: eject /media/NAME\n");
+                }
+                for a in args {
+                    match fs::eject(&self.abs(a)) {
+                        Ok(()) => out!(self, "{}: safe to remove\n", a),
+                        Err(Error::BUSY) => {
+                            err!(self, "eject: {}: a file on it is open\n", a)
+                        }
+                        Err(Error::NOT_FOUND) => {
+                            err!(self, "eject: {}: not a removable disk\n", a)
+                        }
+                        Err(e) => err!(self, "eject: {}: {}\n", a, msg(e)),
+                    }
+                }
+            }
             _ => return false,
         }
         true
@@ -440,6 +457,15 @@ impl Shell {
             paths.push(String::from("/"));
             if fs::exists("/data") {
                 paths.push(String::from("/data"));
+            }
+            // Removable disks, one mount each.
+            if let Ok(rd) = fs::read_dir(fs::MEDIA) {
+                let mut m: Vec<String> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| format!("{}/{}", fs::MEDIA, e.name))
+                    .collect();
+                m.sort();
+                paths.extend(m);
             }
         }
         out!(

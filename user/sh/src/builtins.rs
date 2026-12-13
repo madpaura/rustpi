@@ -12,7 +12,7 @@ use crate::Shell;
 
 /// Every builtin (for Tab completion; `run` is a prefix, not a command).
 pub const NAMES: &[&str] = &[
-    "cat", "cd", "clear", "cp", "date", "df", "echo", "exit", "export", "help", "history", "jobs",
+    "cat", "cd", "clear", "cp", "date", "df", "echo", "eject", "exit", "export", "help", "history", "jobs",
     "kill", "ls", "mem", "mkdir", "mv", "poweroff", "ps", "pwd", "reboot", "rm", "rmdir", "run",
     "shift", "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write", ":", ".",
     "[", "break", "continue", "false", "local", "printf", "read", "return", "set", "source",
@@ -60,6 +60,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "filesystem usage; file details",
     ),
     ("", "sync", "commit /data to disk now"),
+    (
+        "",
+        "eject <dir>",
+        "write out and unmount a USB disk (/media/NAME)",
+    ),
     (
         "Programs",
         "<prog> [args] [&]",

@@ -594,6 +594,7 @@ dependencies = [
  "vibe-abi",
  "vibe-bt",
  "vibe-crypto",
+ "vibe-fat",
  "vibe-fdt",
  "vibe-fs",
  "vibe-gmac",

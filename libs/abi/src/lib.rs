@@ -271,6 +271,13 @@ pub mod sys {
     /// Errors: `NOT_FOUND`, `TIMED_OUT`.
     pub const FS_WAIT_DATA: u64 = 86;
 
+    /// `fs_eject(path, len) -> 0`. `path` is a removable volume's mount point (`/media/NAME`):
+    /// every volume of its disk is made durable and unmounted, so the disk can be pulled out.
+    /// **Blocks** while writing. No right needed. Errors: `NOT_FOUND` (not a removable volume),
+    /// `BUSY` (a file on one of its volumes is open; nothing changed), `IO` (a volume could not
+    /// be written; it stays mounted), `INVALID`.
+    pub const FS_EJECT: u64 = 87;
+
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
     pub const FS_LAST: u64 = 89;

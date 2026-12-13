@@ -31,6 +31,15 @@ pub struct Partition {
     blocks: u64,
 }
 
+impl Partition {
+    /// `blocks` blocks of `disk` from block `start` (checked against the disk's size), named
+    /// `name`; not registered.
+    pub fn new(disk: Arc<dyn BlockDevice>, name: String, start: u64, blocks: u64) -> Option<Partition> {
+        let end = start.checked_add(blocks)?;
+        (blocks > 0 && end <= disk.num_blocks()).then_some(Partition { disk, name, start, blocks })
+    }
+}
+
 impl BlockDevice for Partition {
     fn name(&self) -> &str {
         &self.name

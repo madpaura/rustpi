@@ -488,8 +488,13 @@ fn hostile() {
     check_eq!(raw(nr::FILE_SET_TIMES, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
     // Unused numbers of the range (the secret store's calls follow FILE_SET_TIMES).
     check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
-    for n in [nr::FS_WAIT_DATA + 1, nr::FS_LAST] {
+    check_eq!(nr::FS_EJECT, nr::FS_WAIT_DATA + 1);
+    for n in [nr::FS_EJECT + 1, nr::FS_LAST] {
         check_eq!(raw(n, [0; 6]), err(E::NOSYS));
+    }
+    // Only removable volumes eject: not the data volume, not the system image, not /media.
+    for p in ["/data", "/", "/media", "/media/none"] {
+        check_eq!(vibe_rt::fs::eject(p), Err(vibe_rt::Error::NOT_FOUND));
     }
     // The data volume is mounted here: waiting for it returns at once.
     check_eq!(nr::FS_WAIT_DATA, nr::SECRET_REMOVE + 1);
