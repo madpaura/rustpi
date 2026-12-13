@@ -816,6 +816,11 @@ mod video {
     use crate::drivers::display::VideoPicture;
 
     const FORMAT_YUV420_3PLANE: u32 = 8;
+    /// SAND pictures: 8-bit (two planes, 128-byte columns: the "H264" format), 10-bit (P030).
+    const FORMAT_SAND8: u32 = 12;
+    const FORMAT_SAND10: u32 = 17;
+    /// Control 0's tiling field (bits 21:20): 128-byte columns.
+    const CTL0_TILING_128B: u32 = 2 << 20;
     /// RGBA expansion by rounding, pixel order X-Y-Cb-Cr.
     const CTL0_EXPAND_ROUND: u32 = 3 << 11;
     const SCL0_SHIFT: u32 = 5;
@@ -1058,7 +1063,14 @@ mod video {
     /// ARGB: 4) times the source lines per output line. Counted as if every plane shared the
     /// same lines (windows side by side do).
     pub fn line_bytes(p: &VideoPicture) -> u64 {
-        let bpp2 = if p.argb { 8 } else { 3 }; // bytes per pixel, doubled
+        // Bytes per pixel, doubled (10-bit SAND: 4 bytes per 3 samples).
+        let bpp2 = if p.argb {
+            8
+        } else if p.sand == 10 {
+            4
+        } else {
+            3
+        };
         p.src.w as u64 * bpp2 * p.src.h as u64 / (2 * p.dst.h.max(1) as u64)
     }
 
@@ -1094,6 +1106,9 @@ mod video {
         ] {
             let (w, h) = (w as u64, h as u64);
             bus += w * h * h.div_ceil(dst_h);
+        }
+        if p.sand == 10 {
+            bus = bus * 4 / 3;
         }
         let cycles = 3 * p.dst.w as u64 * p.dst.h as u64 / 2;
         (bus, cycles)
@@ -1139,10 +1154,16 @@ mod video {
         let unity = c[0].x == Scaling::None && c[0].y == Scaling::None;
         let mut w = heapless_words::Words::new();
         let scl = (scl_field(c[1].x, c[1].y), scl_field(c[0].x, c[0].y));
+        let planes = if p.sand != 0 { 2 } else { 3 };
         if hvs5 {
             // Opaque: the fixed alpha mode with the plane's alpha at its maximum.
             let ctl2 = super::gen5::CTL2_ALPHA_FIXED | super::gen5::CTL2_ALPHA_OPAQUE;
-            head5(&mut w, p, FORMAT_YUV420_3PLANE, ORDER5_XYCBCR, unity, scl, ctl2);
+            let format = match p.sand {
+                8 => FORMAT_SAND8 | CTL0_TILING_128B,
+                10 => FORMAT_SAND10 | CTL0_TILING_128B,
+                _ => FORMAT_YUV420_3PLANE,
+            };
+            head5(&mut w, p, format, ORDER5_XYCBCR, unity, scl, ctl2);
         } else {
             w.push(
                 CTL0_VALID
@@ -1160,18 +1181,34 @@ mod video {
             w.push(CONTEXT);
         }
         let bus = p.buffer.bus;
-        for i in 0..3 {
-            let (x, y) = if i == 0 {
-                (p.src.x, p.src.y)
+        if p.sand != 0 {
+            // The first pixel shown (Linux's vc4): its column, its row, its place in the row
+            // (10-bit: the 128-bit word holding it, then which of its 12 samples).
+            let (sx, sy) = (p.src.x, p.src.y);
+            let (per_col, x_off) = if p.sand == 10 {
+                (96, (sx % 96) / 12 * 16 + (sx % 96) % 12)
             } else {
-                (p.src.x / 2, p.src.y / 2)
+                (128, sx % 128)
             };
-            w.push(bus.wrapping_add(p.offsets[i] + y * p.pitches[i] + x));
+            let col = (sx / per_col) * p.pitches[0] * 128;
+            w.push(bus.wrapping_add(p.offsets[0] + col + sy * 128 + x_off));
+            let c_x = if p.sand == 10 { x_off } else { x_off & !1 };
+            w.push(bus.wrapping_add(p.offsets[1] + col + sy / 2 * 128 + c_x));
+        } else {
+            for i in 0..3 {
+                let (x, y) = if i == 0 {
+                    (p.src.x, p.src.y)
+                } else {
+                    (p.src.x / 2, p.src.y / 2)
+                };
+                w.push(bus.wrapping_add(p.offsets[i] + y * p.pitches[i] + x));
+            }
         }
-        for _ in 0..3 {
+        for _ in 0..planes {
             w.push(CONTEXT);
         }
-        for pitch in p.pitches {
+        // SAND: both pitch words are the column height.
+        for pitch in &p.pitches[..planes] {
             w.push(pitch & 0xffff);
         }
         // Limited-range YCbCr to RGB (the matrices Linux's vc4 driver programs).
@@ -1552,6 +1589,10 @@ impl DisplayDevice for Hvs {
 
     fn set_video(&self, mut pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
         if pics.len() > vibe_abi::display::VIDEO_PLANES_MAX {
+            return Err(DisplayError::InvalidArgument);
+        }
+        // SAND pictures (the Pi 4's HEVC block) are set up for the HVS5 only.
+        if !self.hvs5 && pics.iter().any(|p| p.sand != 0) {
             return Err(DisplayError::InvalidArgument);
         }
         // Under the screen, then over it (each group in the caller's order): the top of the

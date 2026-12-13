@@ -88,6 +88,7 @@ pub fn draw(
         }
     };
     let mut last_sy = usize::MAX;
+    let mut seg = Vec::new();
     let mut above: Vec<vibe_gfx::Rect> = Vec::with_capacity(f.above.len());
     for y in dst.y..dst.bottom() {
         let sy = c.y as usize + (y - f.dst.y) as usize * c.h as usize / f.dst.h.max(1) as usize;
@@ -109,9 +110,27 @@ pub fn draw(
             continue;
         }
         if sy != last_sy {
-            src(0, sy, cx, ry);
-            src(1, sy / 2, cx / 2, ru);
-            src(2, sy / 2, cx / 2, rv_row);
+            if b.format == vibe_proto::VIDEO_I420 {
+                src(0, sy, cx, ry);
+                src(1, sy / 2, cx / 2, ru);
+                src(2, sy / 2, cx / 2, rv_row);
+            } else {
+                let sand = Sand {
+                    base,
+                    len,
+                    col_bytes: b.pitches[0] as usize * 128,
+                    ten: b.format == vibe_proto::VIDEO_SAND10,
+                };
+                sand.row(b.offsets[0] as usize, sy, cx, ry, None, &mut seg);
+                sand.row(
+                    b.offsets[1] as usize,
+                    sy / 2,
+                    cx,
+                    ru,
+                    Some(rv_row),
+                    &mut seg,
+                );
+            }
             last_sy = sy;
         }
         for x in dst.x..dst.right() {
@@ -132,6 +151,73 @@ pub fn draw(
             let k = 255 - a;
             let ch = |s: u32, shift: u32| ((p >> shift) & 0xff) + s * k / 255;
             row[x as usize] = 0xff00_0000 | ch(r, 16) << 16 | ch(g, 8) << 8 | ch(bl, 0);
+        }
+    }
+}
+
+/// A SAND picture as the compositor sees it (uncached memory): 128-byte columns of
+/// `col_bytes` each, 8-bit samples or three 10-bit ones per word.
+struct Sand {
+    base: *const u8,
+    len: usize,
+    col_bytes: usize,
+    ten: bool,
+}
+
+impl Sand {
+    /// Row `row` of the rows starting at `off` (in each column), from pixel `x0`: luma samples
+    /// into `a`, or (with `b`) interleaved chroma samples, U into `a` and V into `b`, as 8-bit
+    /// values. The columns the row crosses are copied into `seg` first (one bulk read each).
+    fn row(
+        &self,
+        off: usize,
+        row: usize,
+        x0: usize,
+        a: &mut [u8],
+        b: Option<&mut [u8]>,
+        seg: &mut Vec<u8>,
+    ) {
+        let per_col = if self.ten { 96 } else { 128 };
+        // Samples along the row: luma one per pixel; chroma U V U V... (two per pair).
+        let (first, count) = match &b {
+            None => (x0, a.len()),
+            Some(_) => (x0 & !1, 2 * a.len()),
+        };
+        if count == 0 {
+            return;
+        }
+        let (c0, c1) = (first / per_col, (first + count - 1) / per_col);
+        seg.resize((c1 - c0 + 1) * 128, 0);
+        for (i, c) in (c0..=c1).enumerate() {
+            let at = c * self.col_bytes + off + row * 128;
+            if at + 128 <= self.len {
+                // SAFETY: `at + 128` is inside the mapping (checked); see `draw` for who else
+                // writes the picture.
+                unsafe { copy_uncached(&mut seg[i * 128..(i + 1) * 128], self.base.add(at)) };
+            }
+        }
+        let sample = |i: usize| -> u8 {
+            let (c, k) = (i / per_col - c0, i % per_col);
+            if self.ten {
+                let w = &seg[c * 128 + (k / 3) * 4..][..4];
+                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                (((w >> (10 * (k % 3))) & 0x3ff) >> 2) as u8
+            } else {
+                seg[c * 128 + k]
+            }
+        };
+        match b {
+            None => {
+                for (j, o) in a.iter_mut().enumerate() {
+                    *o = sample(first + j);
+                }
+            }
+            Some(b) => {
+                for (j, (u, v)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+                    *u = sample(first + 2 * j);
+                    *v = sample(first + 2 * j + 1);
+                }
+            }
         }
     }
 }

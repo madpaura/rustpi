@@ -847,7 +847,11 @@ impl Compositor {
                 from.push(i);
                 Some(vibe_rt::abi::VideoPlane {
                     vmo: vibe_rt::handle::AsHandle::as_handle(&b.vmo).raw(),
-                    format: vibe_rt::abi::display::VIDEO_I420,
+                    format: match b.format {
+                        vibe_proto::VIDEO_SAND8 => vibe_rt::abi::display::VIDEO_SAND8,
+                        vibe_proto::VIDEO_SAND10 => vibe_rt::abi::display::VIDEO_SAND10,
+                        _ => vibe_rt::abi::display::VIDEO_I420,
+                    },
                     flags: if b.bt709 {
                         vibe_rt::abi::display::VIDEO_BT709
                     } else {
@@ -1205,6 +1209,7 @@ impl Compositor {
                     offsets,
                     pitches,
                     bt709,
+                    format,
                 }) => {
                     let vmo = vibe_rt::vmo::Vmo::from_handle(self.hs.remove(0));
                     let c = &mut self.clients[k];
@@ -1219,6 +1224,7 @@ impl Compositor {
                         offsets,
                         pitches,
                         bt709,
+                        format,
                         map: None,
                     });
                     let req = Request::VideoBuffer {
@@ -1230,6 +1236,7 @@ impl Compositor {
                         offsets,
                         pitches,
                         bt709,
+                        format,
                     };
                     let mem = Memory(&self.clients);
                     self.eng.client_request(now, id, req, &mem);

@@ -97,7 +97,8 @@
 //! 6 of `SetSetting`). A client subscribed with `GetFullSettings` gets `FullSettings` (never
 //! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
 //! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
-//! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle), `VideoShow` (22; with a
+//! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle; its last byte the picture
+//! format: I420 or the HEVC block's SAND), `VideoShow` (22; with a
 //! slot: several videos per window), `VideoStop` (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
@@ -1068,8 +1069,9 @@ pub enum Request {
     /// YUV pictures under the desktop): answered by [`Event::VideoSupport`].
     VideoQuery,
     /// Registers a picture buffer for a window's video (one handle: a `VC_BUFFER` VMO) as
-    /// number `index` (replacing a buffer of that number): an I420 picture of `width × height`
-    /// with its planes at `offsets` and rows `pitches` bytes apart.
+    /// number `index` (replacing a buffer of that number): a picture of `width × height` in
+    /// `format` ([`VIDEO_I420`]: planes at `offsets`, rows `pitches` bytes apart; [`VIDEO_SAND8`],
+    /// [`VIDEO_SAND10`]: the HEVC block's columns, as `vibe_abi::display::VIDEO_SAND8`).
     VideoBuffer {
         /// Window id.
         window: u32,
@@ -1087,6 +1089,8 @@ pub enum Request {
         pitches: [u32; 3],
         /// BT.709 colours (else BT.601).
         bt709: bool,
+        /// [`VIDEO_I420`], [`VIDEO_SAND8`] or [`VIDEO_SAND10`].
+        format: u8,
     },
     /// Shows buffer `index` scaled into `area` (content coordinates) as the window's video
     /// number `slot` (a window shows up to [`MAX_VIDEO_SLOTS`] at once, each on its own
@@ -1113,6 +1117,13 @@ pub enum Request {
         window: u32,
     },
 }
+
+/// [`Request::VideoBuffer`] format: I420 (three planes).
+pub const VIDEO_I420: u8 = 0;
+/// [`Request::VideoBuffer`] format: the HEVC block's 8-bit SAND columns.
+pub const VIDEO_SAND8: u8 = 1;
+/// [`Request::VideoBuffer`] format: the HEVC block's 10-bit SAND columns.
+pub const VIDEO_SAND10: u8 = 2;
 
 /// Buffers a window's videos may register ([`Request::VideoBuffer`]), all slots together.
 pub const MAX_VIDEO_BUFFERS: u8 = 96;
@@ -1716,7 +1727,7 @@ impl Request {
                 w.u32(*height);
             }
             Request::VideoQuery => w.u8(20),
-            Request::VideoBuffer { window, index, buffer, width, height, offsets, pitches, bt709 } => {
+            Request::VideoBuffer { window, index, buffer, width, height, offsets, pitches, bt709, format } => {
                 w.u8(21);
                 w.u32(*window);
                 w.u8(*index);
@@ -1726,6 +1737,7 @@ impl Request {
                     w.u32(*v);
                 }
                 w.bool(*bt709);
+                w.u8(*format);
                 handles.push(*buffer);
             }
             Request::VideoShow { window, slot, index, area, crop } => {
@@ -1847,7 +1859,12 @@ impl Request {
                 let (width, height) = (r.u32()?, r.u32()?);
                 let offsets = [r.u32()?, r.u32()?, r.u32()?];
                 let pitches = [r.u32()?, r.u32()?, r.u32()?];
-                Request::VideoBuffer { window, index, buffer: handles[0], width, height, offsets, pitches, bt709: r.bool()? }
+                let bt709 = r.bool()?;
+                let format = r.u8()?;
+                if format > VIDEO_SAND10 {
+                    return Err(DecodeError::BadValue);
+                }
+                Request::VideoBuffer { window, index, buffer: handles[0], width, height, offsets, pitches, bt709, format }
             }
             22 => {
                 let window = r.u32()?;

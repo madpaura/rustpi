@@ -30,6 +30,7 @@ extern crate alloc;
 
 mod decoder;
 mod gpumem;
+mod hevc;
 mod overlay;
 mod player;
 mod sound;

@@ -237,9 +237,18 @@ encoder stays the only one). Plan:
    247 pictures/s at 1080p, 2000 to 5000 at 320x240 (the test pattern; real video is harder).
    Not covered by those streams: tiles, long-term references, several slices without wavefronts
    (x265 writes none of them; the parser's synthetic tests cover the headers).
-3. **Output**: the block writes SAND (column-tiled) NV12/P010; the HVS5 scans SAND out
-   directly (a plane format), else the compositor converts. Then the Video app plays H.265
-   MP4 (`vibe_mp4::hevc` reads `hvcC`; until then it says "H.265 video cannot be played yet").
+3. **Playback** (done, 2026-12-13): `DISPLAY_VIDEO` takes SAND pictures (`VIDEO_SAND8`,
+   `VIDEO_SAND10`) and the HVS5 scans them out as they are (vc4's `HVS_PIXEL_FORMAT_H264` and
+   `YCBCR_10BIT`, tiling 128B, both pitch words the column height, the chroma pointer at its
+   rows); the compositor's CPU fallback reads them too. The Video app plays H.265 MP4
+   (`user/video/src/hevc.rs`): one picture per sample through the session, the slots mapped
+   onto a pool of `VC_BUFFER`s that grows while the window still holds a slot's old buffer
+   (12 for the Sintel trailer). Pictures a bump outputs are queued *before* the picture that
+   takes their slot is decoded (first version: after, which overwrote them: half the frames
+   came late). On the bench board: the Sintel trailer re-encoded with x265 (1080p24, CRF 24,
+   AAC sound) at 24 pictures/s, none late, 3.5 ms per picture on the block (Main 10: 3.9 ms);
+   every one of its 1253 frames identical to ffmpeg's (`hevcdec`). Seeking works. Not checked
+   from here: how the picture looks (screen captures do not include video planes).
 
 ## Card image
 

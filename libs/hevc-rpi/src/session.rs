@@ -36,7 +36,7 @@ pub struct Format {
     pub bit_depth: u32,
     /// The conformance window: left, right, top, bottom (luma samples).
     pub crop: (u32, u32, u32, u32),
-    /// BT.709 when the stream says so (else BT.601).
+    /// BT.709 colours (the stream's matrix; without one, HD sizes), else BT.601.
     pub bt709: bool,
     pub full_range: bool,
 }
@@ -153,6 +153,12 @@ impl Session {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Ends the picture being gathered (when the caller knows it is complete: an MP4 sample is
+    /// one whole picture) and returns its job; later units start the next picture.
+    pub fn end_picture(&mut self) -> Result<Option<PictureJob>, Error> {
+        self.finish_picture()
     }
 
     /// The end of the stream: the last picture's job (if one was being gathered) and the
@@ -290,7 +296,12 @@ impl Session {
             height: sps.height,
             bit_depth: sps.bit_depth_luma as u32,
             crop: sps.crop,
-            bt709: vui.matrix == Some(1),
+            // The matrix the stream names; without one, BT.709 for HD sizes.
+            bt709: match vui.matrix {
+                Some(1) => true,
+                Some(_) => false,
+                None => sps.height >= 720,
+            },
             full_range: vui.full_range,
         };
         Ok(Some(PictureJob {

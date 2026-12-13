@@ -1251,6 +1251,14 @@ pub mod display {
     /// `VideoPlane::format`: 32-bit premultiplied `0xAARRGGBB` (the framebuffer's format), one
     /// plane: `offsets[0]`, `pitches[0]` (bytes). Any position and size.
     pub const VIDEO_ARGB: u32 = 2;
+    /// `VideoPlane::format`: SAND, 8-bit (what the Raspberry Pi 4's HEVC block writes,
+    /// `vibe_abi::hevc`): 128-byte-wide columns of `pitches[0]` rows each, luma rows from
+    /// `offsets[0]`, interleaved U/V rows from `offsets[1]` (both multiples of 128, inside the
+    /// first column's rows). The HVS5 only. The source rectangle's x a multiple of 2.
+    pub const VIDEO_SAND8: u32 = 3;
+    /// `VideoPlane::format`: SAND, 10-bit (three samples per 32-bit word, 96 pixels per column
+    /// row); otherwise as [`VIDEO_SAND8`]. The source rectangle's x a multiple of 12.
+    pub const VIDEO_SAND10: u32 = 4;
     /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601 (I420 only).
     pub const VIDEO_BT709: u32 = 1;
     /// `VideoPlane::flags`: over the framebuffer (a window animating on the display), else
