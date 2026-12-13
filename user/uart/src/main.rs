@@ -1,6 +1,7 @@
 //! uart: a serial port from the shell (`vibe_rt::uart`): the header's (TXD GPIO 14 = header pin
-//! 8, RXD GPIO 15 = pin 10, 8N1, 3.3 V), or with `-p N` USB serial adapter N (an FTDI, CP210x or
-//! CH340 cable, an Arduino, a Pico...).
+//! 8, RXD GPIO 15 = pin 10, 8N1, 3.3 V), with `-u N` the SoC's UART N on its header pins (on a
+//! Pi 4, 2..5: TXD/RXD on GPIO 0/1, 4/5, 8/9, 12/13), or with `-p N` USB serial adapter N (an
+//! FTDI, CP210x or CH340 cable, an Arduino, a Pico...).
 //!
 //! ```text
 //! uart [-p N] [-b BAUD] send TEXT...   sends the text and a newline (115200 by default)
@@ -25,14 +26,16 @@ use vibe_rt::uart::Uart;
 
 vibe_rt::entry!(main);
 
-const USAGE: &str = "usage: uart [-p PORT] [-b BAUD] send TEXT... | listen | test\n  port 0: TXD GPIO 14, RXD GPIO 15 (default); 1, 2...: USB serial adapters (hwinfo lists them)\n";
+const USAGE: &str = "usage: uart [-p PORT | -u UART] [-b BAUD] send TEXT... | listen | test
+  port 0: TXD GPIO 14, RXD GPIO 15 (default); 1, 2...: USB serial adapters (hwinfo lists them)
+  -u 2..5 (Pi 4): UART2..5, TXD/RXD on GPIO 0/1, 4/5, 8/9, 12/13\n";
 
 fn why(e: Error) -> &'static str {
     match e {
         Error::UNSUPPORTED => "no serial port here (not a Raspberry Pi)",
         Error::BUSY => "in use (another program, or GPIO 14/15 opened as GPIO)",
         Error::ACCESS => "GPIO 14/15 are the serial console (Bluetooth is off)",
-        Error::INVALID => "invalid baud rate (300 to 1000000)",
+        Error::INVALID => "invalid baud rate (300 to 1000000), or no such UART on this board",
         Error::NOT_FOUND => "no USB serial adapter with that number",
         Error::PEER_CLOSED => "the adapter was unplugged",
         _ => "error",
@@ -43,6 +46,7 @@ fn main() -> i32 {
     let mut io = Io::take();
     let all: Vec<&str> = process::args().skip(1).collect();
     let (mut baud, mut port_no, mut args) = (115_200u32, 0u32, all.as_slice());
+    let mut header: Option<u32> = None;
     loop {
         match args {
             ["-b", b, rest @ ..] => match b.parse() {
@@ -53,6 +57,10 @@ fn main() -> i32 {
                 Ok(p) => (port_no, args) = (p, rest),
                 Err(_) => return usage(&mut io),
             },
+            ["-u" | "--uart", u, rest @ ..] => match u.parse() {
+                Ok(u) => (header, args) = (Some(u), rest),
+                Err(_) => return usage(&mut io),
+            },
             _ => break,
         }
     }
@@ -60,7 +68,11 @@ fn main() -> i32 {
         let _ = io.out.write_str(USAGE);
         return if args.is_empty() { 2 } else { 0 };
     }
-    let port = match Uart::open_port(port_no, baud) {
+    let opened = match header {
+        Some(n) => Uart::open_header(n, baud),
+        None => Uart::open_port(port_no, baud),
+    };
+    let port = match opened {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(io.err(), "uart: {}", why(e));

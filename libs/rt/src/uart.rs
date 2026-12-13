@@ -42,7 +42,18 @@ impl Uart {
     /// a Pico) in the order they were plugged in. Errors as `open`, and `NOT_FOUND` (no adapter
     /// with that number); `PEER_CLOSED` from any call once the adapter is unplugged.
     pub fn open_port(port: u32, baud: u32) -> Result<Uart> {
-        let h = sys::uart_open(port)?;
+        Self::open_with(port, 0, baud)
+    }
+
+    /// Opens the SoC's UART `n` on its header pins: 1 the mini UART (GPIO 14/15, as
+    /// [`open`](Self::open)); on the Raspberry Pi 4 also 2..=5 (TXD/RXD on GPIO 0/1, 4/5, 8/9,
+    /// 12/13). Errors as `open`, and `INVALID` (no such UART on this board).
+    pub fn open_header(n: u32, baud: u32) -> Result<Uart> {
+        Self::open_with(n, vibe_abi::uart::OPEN_HEADER, baud)
+    }
+
+    fn open_with(port: u32, flags: u64, baud: u32) -> Result<Uart> {
+        let h = sys::uart_open(port, flags)?;
         // SAFETY: a fresh handle owned by us.
         let mut u = Uart { h: unsafe { Handle::from_raw(h as u32) }, baud: 115_200 };
         u.set_baud(baud)?;

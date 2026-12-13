@@ -122,7 +122,8 @@ fn thread() {
     }
     let clock = bcm2835_clk::uart_clock_hz().unwrap_or(48_000_000);
     let u = UART.call_once(|| Uart::new(regs, clock, flow_control));
-    if irq::register_spec(spec, bt_irq, 0).is_err() {
+    // Shared: the Pi 4's other PL011s (UART2..5, `bcm2711_pl011`) use the same line.
+    if irq::register_shared(spec, bt_irq, 0).is_err() {
         warn!("bt: UART interrupt {} already taken", spec.intid);
         return;
     }

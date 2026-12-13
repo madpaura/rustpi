@@ -607,8 +607,9 @@ pub mod sys {
     // Like GPIO: no right is needed, one handle at a time per bus or channel, and opening one
     // takes its header pins (refused, `BUSY`, while a GPIO handle has one of them); closing
     // gives them back as inputs. Transfers block (interrupt-driven, bounded by a timeout).
-    /// `i2c_open(bus, 0) -> handle`. Bus 1: SDA on GPIO 2, SCL on GPIO 3, 100 kHz. Errors:
-    /// `UNSUPPORTED` (no controller), `INVALID` (another bus), `BUSY`, `ACCESS`.
+    /// `i2c_open(bus, 0) -> handle`. Bus 1: SDA on GPIO 2, SCL on GPIO 3, 100 kHz. On the
+    /// Raspberry Pi 4 also buses 3..=6: SDA/SCL on GPIO 4/5, 8/9, 12/13, 22/23 (internal pull-ups
+    /// on). Errors: `UNSUPPORTED` (no controller), `INVALID` (another bus), `BUSY`, `ACCESS`.
     pub const I2C_OPEN: u64 = 173;
     /// `i2c_config(h, hz) -> 0`. Needs `WRITE`. The bus clock, `bus::I2C_MIN_HZ..=I2C_MAX_HZ`.
     pub const I2C_CONFIG: u64 = 174;
@@ -619,7 +620,9 @@ pub mod sys {
     /// clock too long), `INVALID`.
     pub const I2C_TRANSFER: u64 = 175;
     /// `spi_open(bus, 0) -> handle`. Bus 0: SCLK GPIO 11, MOSI 10, MISO 9, CE0 8, CE1 7; mode 0
-    /// at 1 MHz. Errors as `I2C_OPEN`.
+    /// at 1 MHz. On the Raspberry Pi 4 also buses 3..=6: MISO/MOSI/SCLK on GPIO 1-3, 5-7, 13-15,
+    /// 19-21, chip selects CE0/CE1 on 0/24, 4/25, 12/26, 18/27 (GPIO outputs the kernel drives).
+    /// Errors as `I2C_OPEN`.
     pub const SPI_OPEN: u64 = 176;
     /// `spi_config(h, hz, mode) -> 0`. Needs `WRITE`. Clock (`bus::SPI_MIN_HZ..=SPI_MAX_HZ`,
     /// rounded down to what the divider gives) and `bus::SPI_MODE_*` (CPOL/CPHA) plus
@@ -639,7 +642,10 @@ pub mod sys {
     pub const PWM_SET: u64 = 180;
 
     // ---- UART (`obj::UART`; see [`super::uart`]) ---------------------------------------------
-    /// `uart_open(port, 0) -> handle`. Port 0: the mini UART on GPIO 14 (TXD, header pin 8) and
+    /// `uart_open(port, flags) -> handle`. With `uart::OPEN_HEADER` in `flags`, `port` is a UART
+    /// of the SoC on its header pins: 1 the mini UART (as port 0 below), and on the Raspberry
+    /// Pi 4 2..=5, its PL011s: TXD/RXD on GPIO 0/1, 4/5, 8/9, 12/13 (`INVALID` for others).
+    /// Without it: port 0, the mini UART on GPIO 14 (TXD, header pin 8) and
     /// 15 (RXD, pin 10), 115200 8N1. Free while Bluetooth has the full UART (the default); with
     /// Bluetooth off those pins are the serial console (`ACCESS`). While a port is open the CPU
     /// clock stays at its maximum (the mini UART's baud rate is divided from the core clock,
@@ -683,6 +689,9 @@ pub mod sys {
 
 /// UART (`sys::UART_*`).
 pub mod uart {
+    /// `UART_OPEN` flag: `port` is the SoC's UART number on its header pins (1: the mini UART,
+    /// as port 0; 2..=5: the Raspberry Pi 4's PL011s) instead of the port list.
+    pub const OPEN_HEADER: u64 = 1;
     pub const MIN_BAUD: u64 = 300;
     pub const MAX_BAUD: u64 = 1_000_000;
     /// Receive and send queues, each.
