@@ -13,7 +13,9 @@ Pi 4's HEVC decoder block following Linux's `hevc_dec` driver
     Copyright (C) 2018 Bootlin
 
 and licensed under the GNU General Public License, version 2 or (at your option) any later
-version: <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>.
+version. The licence's text is [LICENSE-GPL-2.0](LICENSE-GPL-2.0) (from
+<https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt>); the system image carries the same file
+as `/licenses/GPL-2.0.txt`, next to the programs that link this crate.
 
 What this means for vibeOS: a program that links this crate (the H.265 decoding tools and the
 Video app once it plays H.265) is distributed under GPL-2.0-or-later as a whole, with its
