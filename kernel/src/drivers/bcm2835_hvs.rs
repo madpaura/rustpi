@@ -1600,13 +1600,16 @@ impl DisplayDevice for Hvs {
             } else {
                 (bus + b) * hz <= video::MEMBUS_MAX && (cycles + c) * hz <= video::HVS_CYCLES_MAX
             };
-            if used + need <= video::LBM_WORDS && fits {
-                line_bytes += video::line_bytes(&p);
-                placed.push((p, used));
-                used += need;
-                bus += b;
-                cycles += c;
+            if used + need > video::LBM_WORDS || !fits {
+                // The rest stay off too: the ones left out are always the lowest, which the
+                // compositor relies on (it draws them itself).
+                break;
             }
+            line_bytes += video::line_bytes(&p);
+            placed.push((p, used));
+            used += need;
+            bus += b;
+            cycles += c;
         }
         placed.reverse();
         let shown = placed.len();

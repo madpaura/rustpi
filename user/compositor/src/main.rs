@@ -34,6 +34,7 @@ mod clients;
 mod input;
 mod options;
 mod prefs;
+mod videodraw;
 mod wallload;
 #[cfg(feature = "screencast")]
 mod screencast;
@@ -199,6 +200,10 @@ struct Compositor {
     /// What the display's video planes show (as last set), and how many fit.
     video: Vec<vibe_wm::VideoOut>,
     video_shown: usize,
+    /// Videos the display left without a plane, drawn here each frame (`videodraw`), and the
+    /// row scratch for it.
+    fallback: Vec<videodraw::Fallback>,
+    fallback_rows: Vec<u8>,
     /// Windows animating on the display (`gpuanim`), and what the display was last given.
     anim: Option<animplanes::AnimPlanes>,
     anim_last: Vec<vibe_wm::AnimPlane>,
@@ -422,6 +427,8 @@ fn main() -> i32 {
         resyncs: 0,
         video: Vec::new(),
         video_shown: 0,
+        fallback: Vec::new(),
+        fallback_rows: Vec::new(),
         anim: None,
         anim_last: Vec::new(),
         start_ns,
@@ -708,6 +715,7 @@ impl Compositor {
             return true;
         };
         let damage = self.eng.render(now, &mut canvas);
+        self.draw_fallback(w, h, stride);
         let t1 = Instant::now().as_nanos();
         for c in &mut self.clients {
             c.commits = 0;
@@ -754,6 +762,29 @@ impl Compositor {
         true
     }
 
+    /// Draws the videos the display left without a plane into their windows' areas (only
+    /// where the framebuffer is not opaque: the area the engine has just repainted).
+    fn draw_fallback(&mut self, w: i32, h: i32, stride: usize) {
+        for f in &self.fallback {
+            let Some(c) = self.clients.iter_mut().find(|c| c.id == f.client) else {
+                continue;
+            };
+            let Some(b) = c
+                .videos
+                .iter_mut()
+                .find(|b| b.window == f.window && b.index == f.index)
+            else {
+                continue;
+            };
+            if b.map.is_none() {
+                b.map = videodraw::map(b);
+            }
+            let b: &clients::VideoBuffer = b;
+            let Some(m) = &b.map else { continue };
+            videodraw::draw(self.fb.pixels(), stride, (w, h), f, b, m, &mut self.fallback_rows);
+        }
+    }
+
     /// Puts what the engine wants on the display's video planes, when that changed.
     /// `places`: the windows' places on screen too (with a presented frame), else only their
     /// pictures (the places already on the display kept; new videos and animations wait).
@@ -774,9 +805,12 @@ impl Compositor {
         }
         let r =
             |x: vibe_gfx::Rect| display::Rect::new(x.x as u32, x.y as u32, x.w as u32, x.h as u32);
+        // Each video plane with the index of its wish in `want` (for the ones left out).
+        let mut from: Vec<usize> = Vec::new();
         let planes: Vec<vibe_rt::abi::VideoPlane> = want
             .iter()
-            .filter_map(|v| {
+            .enumerate()
+            .filter_map(|(i, v)| {
                 let c = self.clients.iter().find(|c| c.id == v.client)?;
                 let b = c
                     .videos
@@ -785,6 +819,7 @@ impl Compositor {
                 let crop =
                     v.crop
                         .intersect(&vibe_gfx::Rect::new(0, 0, b.width as i32, b.height as i32));
+                from.push(i);
                 Some(vibe_rt::abi::VideoPlane {
                     vmo: vibe_rt::handle::AsHandle::as_handle(&b.vmo).raw(),
                     format: vibe_rt::abi::display::VIDEO_I420,
@@ -808,21 +843,53 @@ impl Compositor {
             a.planes(&self.eng, &anim[..anim.len().min(room)], &mut planes);
         }
         self.anim_last = anim;
-        match self.display.set_video(&planes) {
+        let videos = from.len();
+        let left_out = match self.display.set_video(&planes) {
             Ok(n) => {
                 if n < planes.len() && n != self.video_shown {
                     println!(
-                        "compositor: {} videos, the display has room for {}: the lowest are not shown",
+                        "compositor: {} videos, the display has room for {}: the lowest are drawn by the compositor",
                         planes.len(),
                         n
                     );
                 }
                 self.video_shown = n;
+                // The kernel keeps the topmost `n` after a stable sort that puts the planes
+                // over the framebuffer (the animations', after the videos) last: the videos
+                // left out are the first ones.
+                videos.min(planes.len() - n.min(planes.len()))
             }
             Err(e) => {
                 println!("compositor: video planes: {:?}", e);
                 let _ = self.display.set_video(&[]);
+                videos
             }
+        };
+        let fallback: Vec<videodraw::Fallback> = from[..left_out]
+            .iter()
+            .map(|&i| {
+                let v = &want[i];
+                videodraw::Fallback {
+                    client: v.client,
+                    window: v.window,
+                    index: v.index,
+                    dst: v.dst,
+                    crop: v.crop,
+                    above: want[i + 1..]
+                        .iter()
+                        .map(|o| o.dst)
+                        .filter(|r| r.intersects(&v.dst))
+                        .collect(),
+                }
+            })
+            .collect();
+        if fallback != self.fallback {
+            // Repainted: the window's transparent area again, then the picture drawn over it
+            // (or, for one that got a plane back, left transparent for it).
+            for f in self.fallback.iter().chain(fallback.iter()) {
+                self.eng.damage_rect(f.dst);
+            }
+            self.fallback = fallback;
         }
         // Not retried until the engine wants something else.
         self.video = want;
@@ -1127,6 +1194,7 @@ impl Compositor {
                         offsets,
                         pitches,
                         bt709,
+                        map: None,
                     });
                     let req = Request::VideoBuffer {
                         window,

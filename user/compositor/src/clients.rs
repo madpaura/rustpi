@@ -75,6 +75,8 @@ pub struct VideoBuffer {
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
     pub bt709: bool,
+    /// Mapped (read only) once the compositor draws it itself (`videodraw`).
+    pub map: Option<vibe_rt::vmo::Mapping>,
 }
 
 pub struct Client {

@@ -1066,6 +1066,15 @@ impl Engine {
         self.damage.add(Rect::new(0, 0, self.screen.w, self.screen.h));
     }
 
+    /// Marks `r` for repainting: the host draws a video there itself (one the display left
+    /// without a plane), over the window's freshly drawn (transparent) video area.
+    pub fn damage_rect(&mut self, r: Rect) {
+        let r = r.intersect(&Rect::new(0, 0, self.screen.w, self.screen.h));
+        if !r.is_empty() {
+            self.damage.add(r);
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // Outputs
 

@@ -169,8 +169,11 @@ on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware
   even for the bare desktop), so the budget is calibrated by eye: bytes the planes read per
   output line (a plane reads its whole source while drawing its own lines, so a small window
   over a 1080p picture costs most): two 1080p videos at about 2:1 (11.8 KB) steady; three at
-  2:1 (17.7 KB) or two at about 4:1 (21 KB) drop out. Limit 12.5 KB; a video left out shows
-  black in its window (no CPU fallback yet). Videos in covered windows take no plane.
+  2:1 (17.7 KB) or two at about 4:1 (21 KB) drop out. Limit 12.5 KB. The kernel places
+  planes from the top and stops at the first that does not fit; the compositor draws the
+  videos left out itself (`user/compositor/src/videodraw.rs`: their current picture scaled
+  into the window's transparent area, under the client's controls, not into the areas of
+  videos stacked above), so every video shows; those cost CPU and may drop frames.
 - `gpu_mem=256` on the Pi 4 (card and network boot): the Pi 3's 128 MiB leave room for three
   1080p decoders (about 35 MiB each); the fourth was refused.
 - Mode switches take the Pi 3's path (the firmware sets the timing, the driver checks the
