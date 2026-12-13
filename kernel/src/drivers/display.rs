@@ -265,6 +265,26 @@ impl Framebuffer {
         Self::alloc(width, height, format, false)
     }
 
+    /// [`new`](Self::new) below the machine's DMA limit (`mm::dma`): for a display engine that
+    /// reads it (the Pi 4's HVS reaches only the first GiB).
+    pub fn new_dma(width: u32, height: u32, format: PixelFormat) -> Option<Self> {
+        let stride = width.checked_mul(4)?;
+        let bytes = (stride as usize).checked_mul(height as usize)?;
+        let pages = bytes.div_ceil(PAGE_SIZE).max(1);
+        if pages > MAX_FB_PAGES {
+            return None;
+        }
+        Some(Self {
+            backing: Backing::Owned(PhysPages::zeroed_dma(pages)?),
+            mode: ModeInfo {
+                width,
+                height,
+                stride,
+                format,
+            },
+        })
+    }
+
     /// Like [`new`](Self::new), but when free memory has no run large enough the buffer is
     /// made of up to [`MAX_RUNS`] runs ([`runs`](Self::runs)): for devices that take a list of
     /// entries, so a mode change does not fail while plenty of memory is free.

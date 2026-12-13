@@ -129,23 +129,31 @@ Pi 3's); 4 GB boards first.
   and the Video app are not yet checked; the HVS5 (video planes) is not driven: the Video app
   falls back to converting pictures itself.
 
-## HVS5 (not driven yet: groundwork)
+## HVS5 (page flips and the hardware cursor)
 
-`brcm,bcm2711-hvs` at 0xfe400000 is `disabled` in the firmware's tree: the firmware runs it, and
-RustPi shows the plain firmware framebuffer (software cursor; the Video app converts pictures on
-the CPU). Read over JTAG on the bench board (1920x1080 on HDMI):
+`bcm2835_hvs.rs` drives the BCM2711's HVS5 (`brcm,bcm2711-hvs`, `disabled` in the firmware's
+tree: the firmware set the mode and runs the channel; the driver takes its list pointer, as
+on the Pi 3). What differs from the Pi 3's HVS, read over JTAG from the firmware's own list:
 
-- Channel 0 drives the screen: `DISPCTRL0` = 0x87800438 (enable, width in bits 28:16, height in
-  11:0; the Pi 3's HVS has the width in 23:12). `DISPLIST0` = `DISPLACT0` = word 4.
-- List memory starts at byte 0x4000 of the HVS window (0x2000 on the Pi 3).
-- The firmware's screen plane is 8 words (the Pi 3's is 7):
-  `0x4800d807` (valid, 8 words, unity, pixel order and alpha/RGB expansion, RGBA8888),
-  `0x00000000` (position), `0x4000fff0` (control word 2: alpha mode, 12-bit alpha 0xfff),
-  `0x04380780` (size), `0x020c0000` (context), `0xfe2b7000` (pointer, the 0xC0000000 alias),
-  `0xfe69aa00` (pointer context), `0x00001e00` (pitch 7680); then the end word 0x80000000.
-
-Driving it (`bcm2835_hvs.rs` for the HVS5) means new plane words for the screen, the cursor,
-scaled video and animation strips, and the Pi 4's PixelValve for flip completion.
+- List memory starts at byte 0x4000 of the HVS window (0x2000 on the Pi 3); the firmware's list
+  sits at word 4.
+- `DISPCTRLn` holds the width in bits 28:16 (23:12 on the Pi 3), the height in 11:0.
+- Planes are 8 words, not 7: control 0 (unity in bit 15, pixel order and alpha/RGB expansion
+  0x5800, format), position 0 (y in 29:16, x in 13:0), control 2 (alpha mode in 31:30,
+  premultiplied in bit 29, a 12-bit plane alpha in 15:4), the source size, context, pointer,
+  pointer context, pitch. The firmware's screen plane: `0x4800d807 0 0x4000fff0 0x04380780
+  ctx ptr ctx 0x1e00`.
+- The screen's PixelValve is the enabled one of PixelValve 2 (HDMI0) and 4 (HDMI1) showing
+  the screen; the HDMI PixelValves move two pixels a clock (active width 960 for 1920).
+  PixelValves 1 and 4 share an interrupt line.
+- The scanout buffers come from below the DMA limit (`Framebuffer::new_dma`): the HVS reads
+  RAM through the 0xC0000000 alias of the first GiB.
+- On the bench board (HDMI1, 1920x1080): channel 0 on our lists, flips completing, the cursor
+  plane where the pointer is; the picture and pointer checked on the monitor.
+- **Not yet**: video planes (scaled YUV, the animations' ARGB planes): their HVS5 words
+  (scaler, colour matrix, line memory) are not in the firmware's list. `has_video_plane` is
+  false: the Video app converts pictures itself, the compositor draws animations. Mode
+  switches use the Pi 3's path (the firmware sets the timing), not yet tried here.
 
 ## Card image
 
