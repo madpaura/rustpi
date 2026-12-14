@@ -269,6 +269,26 @@ impl Framebuffer {
         Self::alloc(width, height, format, false)
     }
 
+    /// [`new`](Self::new) below the machine's DMA limit (`mm::dma`): for a display engine that
+    /// reads it (the Pi 4's HVS reaches only the first GiB).
+    pub fn new_dma(width: u32, height: u32, format: PixelFormat) -> Option<Self> {
+        let stride = width.checked_mul(4)?;
+        let bytes = (stride as usize).checked_mul(height as usize)?;
+        let pages = bytes.div_ceil(PAGE_SIZE).max(1);
+        if pages > MAX_FB_PAGES {
+            return None;
+        }
+        Some(Self {
+            backing: Backing::Owned(PhysPages::zeroed_dma(pages)?),
+            mode: ModeInfo {
+                width,
+                height,
+                stride,
+                format,
+            },
+        })
+    }
+
     /// Like [`new`](Self::new), but when free memory has no run large enough the buffer is
     /// made of up to [`MAX_RUNS`] runs ([`runs`](Self::runs)): for devices that take a list of
     /// entries, so a mode change does not fail while plenty of memory is free.
@@ -468,12 +488,16 @@ impl PictureMemory {
 pub struct VideoPicture {
     /// The memory (kept alive while shown).
     pub buffer: PictureMemory,
-    /// `vibe_abi::display::VIDEO_I420`, `VIDEO_NV12` or `VIDEO_ARGB`.
+    /// `vibe_abi::display::VIDEO_I420`, `VIDEO_NV12`, `VIDEO_SAND8`, `VIDEO_SAND10` or
+    /// `VIDEO_ARGB`.
     pub format: u32,
     pub bt709: bool,
     /// One premultiplied ARGB plane (`offsets[0]`, `pitches[0]`; `format` is `VIDEO_ARGB`),
-    /// else YUV.
+    /// else YUV (I420, NV12 or SAND).
     pub argb: bool,
+    /// SAND (0: not; else the bit depth, 8 or 10): columns of `pitches[0]` rows, luma rows
+    /// from `offsets[0]`, chroma rows from `offsets[1]`.
+    pub sand: u8,
     /// Over the framebuffer (an animating window), else under it.
     pub above: bool,
     /// The plane's own opacity, multiplied with its per-pixel alpha (255: as drawn).

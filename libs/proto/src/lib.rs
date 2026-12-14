@@ -97,10 +97,10 @@
 //! 6 of `SetSetting`). A client subscribed with `GetFullSettings` gets `FullSettings` (never
 //! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
 //! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
-//! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle), `VideoShow` (22), `VideoStop`
-//! (23); then the picture format: a format byte at the end of `VideoBuffer` and the display's
-//! formats (`u32`) at the end of `VideoSupport`, both optional when decoding (absent: I420, the
-//! first encoding). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
+//! by `VideoSupport` (event 18; the display's formats, a `u32`, at its end: optional when
+//! decoding, absent means I420), `VideoBuffer` (21, one handle; its last byte the picture
+//! format: I420, the HEVC block's SAND or NV12), `VideoShow` (22; with a
+//! slot: several videos per window), `VideoStop` (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
 //! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), then the accent colour
@@ -1073,8 +1073,10 @@ pub enum Request {
     /// Registers a picture buffer for a window's video (one handle: a VMO of the kind the
     /// display takes, a `VC_BUFFER` on the Raspberry Pi, a physically contiguous one on the
     /// Amlogic boards) as number `index` (replacing a buffer of that number): a picture of
-    /// `width × height` in `format` with its planes at `offsets` and rows `pitches` bytes
-    /// apart. A format the display does not take is refused with [`ErrorCode::BadValue`].
+    /// `width × height` in `format` ([`VIDEO_I420`], [`VIDEO_NV12`]: planes at `offsets`, rows
+    /// `pitches` bytes apart; [`VIDEO_SAND8`], [`VIDEO_SAND10`]: the HEVC block's columns, as
+    /// `vibe_abi::display::VIDEO_SAND8`). A format the display does not take is refused with
+    /// [`ErrorCode::BadValue`].
     VideoBuffer {
         /// Window id.
         window: u32,
@@ -1093,18 +1095,22 @@ pub enum Request {
         pitches: [u32; 3],
         /// BT.709 colours (else BT.601).
         bt709: bool,
-        /// [`VIDEO_I420`] or [`VIDEO_NV12`] (the kernel's `display::VIDEO_*` numbers). Encoded
-        /// after `bt709`; a message without it (the first encoding) is I420.
+        /// [`VIDEO_I420`], [`VIDEO_SAND8`], [`VIDEO_SAND10`] or [`VIDEO_NV12`] (this
+        /// protocol's numbers, not the kernel's `display::VIDEO_*`).
         format: u8,
     },
-    /// Shows buffer `index` scaled into `area` (content coordinates): `crop` is the part of
-    /// the picture shown. The compositor makes that area of the window transparent while the
-    /// window is shown whole and still; the client draws nothing there that matters. An `area`
-    /// that is empty once clipped to the content hides the video and keeps the buffers
-    /// (`VideoStop` forgets them).
+    /// Shows buffer `index` scaled into `area` (content coordinates) as the window's video
+    /// number `slot` (a window shows up to [`MAX_VIDEO_SLOTS`] at once, each on its own
+    /// display plane: a camera wall; a player uses slot 0): `crop` is the part of the picture
+    /// shown. The compositor makes that area of the window transparent while the window is
+    /// shown whole and still; the client draws nothing there that matters. An `area` that is
+    /// empty once clipped to the content hides that slot's video and keeps the buffers
+    /// (`VideoStop` forgets them all).
     VideoShow {
         /// Window id.
         window: u32,
+        /// Which of the window's videos (below [`MAX_VIDEO_SLOTS`]).
+        slot: u8,
         /// Buffer number.
         index: u8,
         /// Where in the window's content.
@@ -1119,16 +1125,25 @@ pub enum Request {
     },
 }
 
-/// Buffers a window's video may register ([`Request::VideoBuffer`]).
-pub const MAX_VIDEO_BUFFERS: u8 = 16;
-/// [`Request::VideoBuffer`] format: Y, then U and V at half resolution both ways.
-pub const VIDEO_I420: u8 = 1;
-/// [`Request::VideoBuffer`] format: Y, then interleaved Cb, Cr at half resolution both ways.
-pub const VIDEO_NV12: u8 = 5;
+/// [`Request::VideoBuffer`] format: I420 (three planes).
+pub const VIDEO_I420: u8 = 0;
+/// [`Request::VideoBuffer`] format: the HEVC block's 8-bit SAND columns.
+pub const VIDEO_SAND8: u8 = 1;
+/// [`Request::VideoBuffer`] format: the HEVC block's 10-bit SAND columns.
+pub const VIDEO_SAND10: u8 = 2;
+/// [`Request::VideoBuffer`] format: NV12 (Y, then one plane of interleaved Cb, Cr pairs at
+/// half resolution both ways; the third `offsets`/`pitches` entry zero): what the Amlogic
+/// boards' decoder writes.
+pub const VIDEO_NV12: u8 = 3;
 /// The bit of `format` in [`Event::VideoSupport`]'s `formats`.
 pub const fn video_format_bit(format: u8) -> u32 {
     if format < 16 { 1 << format } else { 0 }
 }
+
+/// Buffers a window's videos may register ([`Request::VideoBuffer`]), all slots together.
+pub const MAX_VIDEO_BUFFERS: u8 = 96;
+/// Videos a window shows at once ([`Request::VideoShow`]).
+pub const MAX_VIDEO_SLOTS: u8 = 9;
 
 /// Compositor → client messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1743,10 +1758,11 @@ impl Request {
                 w.u8(*format);
                 handles.push(*buffer);
             }
-            Request::VideoShow { window, index, area, crop } => {
+            Request::VideoShow { window, slot, index, area, crop } => {
                 w.u8(22);
                 w.u32(*window);
                 w.u8(*index);
+                w.u8(*slot);
                 for r in [area, crop] {
                     w.i32(r.x);
                     w.i32(r.y);
@@ -1862,19 +1878,22 @@ impl Request {
                 let offsets = [r.u32()?, r.u32()?, r.u32()?];
                 let pitches = [r.u32()?, r.u32()?, r.u32()?];
                 let bt709 = r.bool()?;
-                // The format byte came later: its absence is the first encoding's I420.
-                let format = if r.pos < r.b.len() { r.u8()? } else { VIDEO_I420 };
+                let format = r.u8()?;
+                if format > VIDEO_NV12 {
+                    return Err(DecodeError::BadValue);
+                }
                 Request::VideoBuffer { window, index, buffer: handles[0], width, height, offsets, pitches, bt709, format }
             }
             22 => {
                 let window = r.u32()?;
                 let index = r.u8()?;
-                if index >= MAX_VIDEO_BUFFERS {
+                let slot = r.u8()?;
+                if index >= MAX_VIDEO_BUFFERS || slot >= MAX_VIDEO_SLOTS {
                     return Err(DecodeError::BadValue);
                 }
                 let area = Rect::new(r.i32()?, r.i32()?, r.i32()?, r.i32()?);
                 let crop = Rect::new(r.i32()?, r.i32()?, r.i32()?, r.i32()?);
-                Request::VideoShow { window, index, area, crop }
+                Request::VideoShow { window, slot, index, area, crop }
             }
             23 => Request::VideoStop { window: r.u32()? },
             op => return Err(DecodeError::UnknownOpcode(op)),

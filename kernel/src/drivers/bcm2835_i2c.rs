@@ -1,8 +1,11 @@
-//! BCM2835 BSC master for the header's I2C bus (bus 1: `brcm,bcm2835-i2c` at 0x7e804000, SDA
-//! GPIO 2, SCL GPIO 3), for `object::bus` (`I2C_*`). Interrupt-driven: the 16-byte FIFO is
-//! filled and drained from the controller's interrupt (shared by the three BSCs), and the caller
-//! sleeps until the transfer is done or a timeout passes. A write followed by a read is two
-//! transfers with a stop between them (the controller has no repeated start of its own).
+//! BCM2835 BSC masters for the header's I2C buses, for `object::bus` (`I2C_*`): bus 1
+//! (`brcm,bcm2835-i2c` at 0x7e804000, SDA GPIO 2, SCL GPIO 3) on every Pi, and on the Pi 4 buses
+//! 3..=6 (`brcm,bcm2711-i2c` behind the `i2cN` aliases; SDA/SCL on GPIO 4/5, 8/9, 12/13, 22/23,
+//! alternate function 5, the pins of the tree's `i2cN` groups). Interrupt-driven: the 16-byte
+//! FIFO is filled and drained from the controller's interrupt (one line shared by the BSCs: each
+//! bus's handler looks at its own), and the caller sleeps until the transfer is done or a
+//! timeout passes. A write followed by a read is two transfers with a stop between them (the
+//! controller has no repeated start of its own).
 
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -64,40 +67,72 @@ pub struct Bsc {
     serial: Mutex<()>,
 }
 
-static BUS1: Once<Option<Bsc>> = Once::new();
+/// Buses 0..=6 (0 and 2 are the firmware's and HDMI's: never offered).
+static BUSES: [Once<Option<Bsc>>; 7] = [
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+];
 
-/// Bus 1, set up on first use (`None`: not a Raspberry Pi).
-pub fn get() -> Option<&'static Bsc> {
-    if let Some(b) = BUS1.get() {
+/// SDA, SCL of bus `n` on the header and their alternate function: bus 1 everywhere, 3..=6 on
+/// the Pi 4.
+pub fn pins(n: u8) -> Option<([u32; 2], crate::drivers::bcm2835_gpio::Function)> {
+    use crate::drivers::bcm2835_gpio::Function::{Alt0, Alt5};
+    match n {
+        1 => Some(([2, 3], Alt0)),
+        3 => Some(([4, 5], Alt5)),
+        4 => Some(([8, 9], Alt5)),
+        5 => Some(([12, 13], Alt5)),
+        6 => Some(([22, 23], Alt5)),
+        _ => None,
+    }
+}
+
+/// Bus `n`, set up on first use (`None`: no such bus on this board).
+pub fn get(n: u8) -> Option<&'static Bsc> {
+    pins(n)?;
+    let slot = &BUSES[n as usize];
+    if let Some(b) = slot.get() {
         return b.as_ref();
     }
-    let b = probe();
-    let b = BUS1.set(b).unwrap_or_else(|_| BUS1.get().expect("set"));
+    let node_irq = {
+        let fdt = dtb::get();
+        node_of(fdt, n).map(|node| (fdt.translate_reg(&node).next(), dtb::irq_spec(fdt, &node, 0)))
+    };
+    let b = node_irq.as_ref().and_then(|(reg, _)| probe(reg.map(|(pa, _)| pa)?));
+    let b = slot.set(b).unwrap_or_else(|_| slot.get().expect("set"));
     if let Some(bsc) = b {
-        let spec = {
-            let fdt = dtb::get();
-            fdt.find_compatible("brcm,bcm2835-i2c").find(|n| is_bus1(fdt, n)).and_then(|n| dtb::irq_spec(fdt, &n, 0))
-        };
-        match spec.map(|s| (s.intid, irq::register_spec(s, on_irq, bsc as *const Bsc as usize))) {
-            Some((n, Ok(()))) => info!("i2c: bus 1, interrupt {}", n),
-            Some((n, Err(_))) => warn!("i2c: interrupt {} already taken", n),
-            None => warn!("i2c: no interrupt described"),
+        let spec = node_irq.and_then(|(_, s)| s);
+        let ctx = bsc as *const Bsc as usize;
+        match spec.map(|s| (s.intid, irq::register_shared(s, on_irq, ctx))) {
+            Some((i, Ok(()))) => info!("i2c: bus {}, interrupt {}", n, i),
+            Some((i, Err(_))) => warn!("i2c: bus {}: interrupt {} not shareable", n, i),
+            None => warn!("i2c: bus {}: no interrupt described", n),
         }
     }
     b.as_ref()
 }
 
-fn is_bus1(fdt: &dtb::Fdt, n: &dtb::Node) -> bool {
-    fdt.translate_reg(n).next().is_some_and(|(pa, _)| pa & 0xff_ffff == 0x80_4000)
+/// The node of bus `n`: bus 1 by its address (every Pi's tree), the others by alias and the
+/// BCM2711's compatible (the Pi 4's tree only).
+fn node_of<'a>(fdt: &'a dtb::Fdt, n: u8) -> Option<dtb::Node<'a>> {
+    if n == 1 {
+        return fdt.find_compatible("brcm,bcm2835-i2c").find(|node| {
+            fdt.translate_reg(node).next().is_some_and(|(pa, _)| pa & 0xff_ffff == 0x80_4000)
+        });
+    }
+    let node = fdt.find_path(fdt.alias(&alloc::format!("i2c{n}"))?)?;
+    node.is_compatible("brcm,bcm2711-i2c").then_some(node)
 }
 
-/// `status` deliberately not checked: the firmware's tree has bus 1 "disabled" unless
-/// `dtparam=i2c_arm=on` (that is Linux's pin choice); programs open the bus on demand and take
-/// its pins then. Only a Pi's tree has this compatible.
-fn probe() -> Option<Bsc> {
-    let fdt = dtb::get();
-    let node = fdt.find_compatible("brcm,bcm2835-i2c").find(|n| is_bus1(fdt, n))?;
-    let (pa, _) = fdt.translate_reg(&node).next()?;
+/// `status` deliberately not checked: the firmware's tree has the buses "disabled" unless
+/// `dtparam=i2c_arm=on` or an overlay enables them (claiming their pins at boot); programs open
+/// a bus on demand and take its pins then. Only a Pi's tree has these compatibles.
+fn probe(pa: u64) -> Option<Bsc> {
     let regs = mm::ioremap(pa as usize, 0x20).ok()?;
     Some(Bsc {
         regs,
@@ -167,7 +202,7 @@ impl Bsc {
 
 /// Fills or drains the FIFO; finishes the transfer when it is done or failed.
 fn on_irq(_intid: u32, ctx: usize) {
-    // SAFETY: `ctx` is the `Bsc` in `BUS1`, a static `Once` that is never cleared.
+    // SAFETY: `ctx` is a `Bsc` in `BUSES`, a static `Once` that is never cleared.
     let b = unsafe { &*(ctx as *const Bsc) };
     let r = &b.regs;
     let mut x = b.xfer.lock();

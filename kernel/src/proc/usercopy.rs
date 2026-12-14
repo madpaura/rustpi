@@ -217,6 +217,10 @@ pub unsafe trait Pod: Copy {}
 
 // SAFETY: integers and the ABI's repr(C) integer-only structs accept any bit pattern.
 unsafe impl Pod for u32 {}
+// SAFETY: `repr(C)` integers only, no padding (112 bytes).
+unsafe impl Pod for vibe_abi::hevc::Job {}
+// SAFETY: two `u32`s.
+unsafe impl Pod for vibe_abi::hevc::Cmd {}
 // SAFETY: as above.
 unsafe impl Pod for u64 {}
 // SAFETY: as above.

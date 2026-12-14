@@ -234,6 +234,8 @@ struct Tx {
 }
 
 pub struct Vchiq {
+    /// The BCM2711's firmware: pagelists carry 36-bit physical addresses.
+    addr36: bool,
     /// Slot memory (uncached view) and its bus address.
     shm: usize,
     shm_bus: u32,
@@ -647,9 +649,11 @@ impl Vchiq {
             return Err(Error::Invalid);
         }
         let _g = self.bulk_lock.lock();
-        // The pagelist: length, type, offset, then (bus address | pages - 1) per run of at most
-        // 4096 pages (the low 12 bits count).
-        let page = PhysPages::zeroed(1).ok_or(Error::NoMemory)?;
+        // The pagelist: length, type, offset, then one word per run of pages: (bus address |
+        // pages - 1), at most 4096 pages (the low 12 bits count); on the BCM2711 (`addr36`)
+        // (physical address >> 4 | pages - 1), at most 256 pages: the firmware reads 36-bit
+        // addresses there (Linux's `use_36bit_addrs`), so every page of RAM is reachable.
+        let page = PhysPages::zeroed_dma(1).ok_or(Error::NoMemory)?;
         let pl = page.as_mut_ptr() as *mut u32;
         let mut words: Vec<u32> = Vec::new();
         let mut left = len + offset;
@@ -657,9 +661,17 @@ impl Vchiq {
             let mut pa = pa;
             let mut pages = pages.min(left.div_ceil(PAGE_SIZE));
             while pages > 0 && left > 0 {
-                let n = pages.min(4096);
-                let bus = dma_bus(pa.as_usize() as u64).ok_or(Error::Invalid)?;
-                words.push((bus & !0xfff) | (n as u32 - 1));
+                let n = pages.min(if self.addr36 { 256 } else { 4096 });
+                let word = if self.addr36 {
+                    let a = pa.as_usize() as u64;
+                    if a >> 36 != 0 {
+                        return Err(Error::Invalid);
+                    }
+                    (a >> 4) as u32 & !0xff
+                } else {
+                    dma_bus(pa.as_usize() as u64).ok_or(Error::Invalid)? & !0xfff
+                };
+                words.push(word | (n as u32 - 1));
                 pa = pa.add(n * PAGE_SIZE);
                 pages -= n;
                 left = left.saturating_sub(n * PAGE_SIZE);
@@ -787,11 +799,21 @@ fn for_each_range(
 /// The bus address the VideoCore uses for RAM at `pa` (the uncached alias).
 pub(crate) fn dma_bus(pa: u64) -> Option<u32> {
     let fdt = dtb::get();
-    let node = fdt
-        .find_available("brcm,bcm2835-vchiq")
-        .next()
-        .or_else(|| fdt.find_available("brcm,bcm2836-vchiq").next())?;
+    let node = vchiq_node(fdt)?;
     dtb::dma_address(fdt, &node, pa).and_then(|b| u32::try_from(b).ok())
+}
+
+/// The VCHIQ doorbells: the Pi 2/3's (`brcm,bcm2835-vchiq`, `brcm,bcm2836-vchiq`) or the
+/// Pi 4's (`brcm,bcm2711-vchiq`: the same doorbells; its slots and fragments below the 1 GiB
+/// the VideoCore's 32-bit view reaches, `mm::dma`; bulk pagelists in 36-bit form).
+fn vchiq_node<'a>(fdt: &'a vibe_fdt::Fdt<'a>) -> Option<dtb::Node<'a>> {
+    [
+        "brcm,bcm2835-vchiq",
+        "brcm,bcm2836-vchiq",
+        "brcm,bcm2711-vchiq",
+    ]
+    .iter()
+    .find_map(|c| fdt.find_available(c).next())
 }
 
 fn doorbell_irq(_intid: u32, _ctx: usize) {
@@ -809,11 +831,7 @@ pub fn init() {
         return;
     }
     let fdt = dtb::get();
-    let Some(node) = fdt
-        .find_available("brcm,bcm2835-vchiq")
-        .next()
-        .or_else(|| fdt.find_available("brcm,bcm2836-vchiq").next())
-    else {
+    let Some(node) = vchiq_node(fdt) else {
         return;
     };
     let (Some((reg_pa, _)), Some(spec)) = (
@@ -830,7 +848,7 @@ pub fn init() {
     // Slots and fragments, mapped uncached (the VideoCore does not see our caches).
     let bytes = TOTAL_SLOTS * SLOT_SIZE + FRAGMENTS * FRAGMENT_SIZE;
     let pages = bytes.div_ceil(PAGE_SIZE);
-    let Some(mem) = PhysPages::zeroed(pages) else {
+    let Some(mem) = PhysPages::zeroed_dma(pages) else {
         warn!("vchiq: no memory for the slots");
         return;
     };
@@ -861,6 +879,7 @@ pub fn init() {
     };
     let (_pa, _count) = mem.leak();
     let v: &'static Vchiq = crate::drivers::virtio::leak(Vchiq {
+        addr36: node.is_compatible("brcm,bcm2711-vchiq"),
         shm: va.as_usize(),
         shm_bus: bus,
         regs,

@@ -56,12 +56,21 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::bcm2835_clk::init,
     },
     InitStage {
+        name: "cpudiag",
+        run: crate::arch::cpudiag::run,
+    },
+    InitStage {
         name: "leds",
         run: crate::drivers::leds::init,
     },
     InitStage {
         name: "sdhost",
         run: crate::drivers::sdhost::init,
+    },
+    // The Raspberry Pi 4's SD slot (mmc0, /data). Silent elsewhere.
+    InitStage {
+        name: "emmc2",
+        run: crate::drivers::bcm2711_emmc2::init,
     },
     // The BPI-M5's SD slot (mmc0, /data) and eMMC (mmc1). Silent elsewhere.
     InitStage {
@@ -98,6 +107,7 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "bcm2835-rng",
         run: || {
             crate::drivers::bcm2835_rng::init(crate::dtb::get());
+            crate::drivers::bcm2711_rng200::init(crate::dtb::get());
         },
     },
     InitStage {
@@ -109,6 +119,16 @@ pub static LATE_INIT: &[InitStage] = &[
     InitStage {
         name: "dwmac",
         run: crate::drivers::dwmac::init,
+    },
+    // The Raspberry Pi 4's wired Ethernet, the same way. Silent elsewhere.
+    InitStage {
+        name: "genet",
+        run: crate::drivers::genet::init,
+    },
+    // The Raspberry Pi 4's H.265 decoder block. Silent elsewhere.
+    InitStage {
+        name: "hevc",
+        run: crate::drivers::hevc_dec::init,
     },
     InitStage {
         name: "net",

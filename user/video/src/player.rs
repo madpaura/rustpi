@@ -27,9 +27,13 @@ use crate::decoder::{DecodeError, Decoder, Layout};
 const BUSY: &str = "The hardware decoder is out of memory: too many videos playing? Close one";
 
 /// Pictures decoded ahead of the one on screen.
-const QUEUE: usize = 4;
-/// Zero copy: shared picture buffers (queued, on screen, the one before, the decoder's).
-const POOL: usize = 8;
+pub const QUEUE: usize = 4;
+/// Zero copy: shared picture buffers (queued, on screen, up to [`HELD_MAX`] it replaced, the
+/// decoder's two).
+const POOL: usize = 11;
+/// Zero copy: replaced pictures the window keeps from the decoder for a moment (the display
+/// may still be showing them), unless the decoder's buffers allow fewer (`State::held_max`).
+pub const HELD_MAX: usize = 4;
 
 /// A decoded picture (I420) and when to show it.
 pub struct Frame {
@@ -49,9 +53,8 @@ pub struct Frame {
 pub struct NewBuffer {
     pub index: u8,
     pub vmo: Handle,
+    /// With its format: I420 or SAND (the Pi's decoders), NV12 (the Amlogic boards').
     pub layout: vibe_app::VideoLayout,
-    /// `vibe_proto::VIDEO_I420` (the Pi's) or `VIDEO_NV12` (the Amlogic boards').
-    pub format: u8,
 }
 
 /// What the file holds.
@@ -88,6 +91,10 @@ pub struct State {
     /// After a seek the decoder may write any of its buffers, the one on screen included (the
     /// Amlogic decoder's flush): the window hides the picture until the next one.
     pub hide_on_seek: bool,
+    /// Zero copy: how many replaced pictures the window may keep from the decoder
+    /// ([`HELD_MAX`]; one with the Amlogic decoder, whose buffer set leaves the window four
+    /// buffers in all).
+    pub held_max: usize,
     /// Without sound, the clock starts with the first picture shown after a start or a seek
     /// (the decoder takes a moment to start: those pictures would be late).
     pub clock_from_first: bool,
@@ -121,6 +128,7 @@ impl Default for State {
             new_buffers: Vec::new(),
             released: Vec::new(),
             hide_on_seek: false,
+            held_max: HELD_MAX,
             clock_from_first: false,
             decoded: 0,
             measure: false,
@@ -236,8 +244,11 @@ pub fn run(shared: Arc<Shared>, resource: Handle, path: String) {
         Err(e) => return shared.fail(e),
     };
     let Some(track) = movie.video() else {
-        return shared.fail(String::from("no H.264 video in this file"));
+        return shared.fail(String::from("no H.264 or H.265 video in this file"));
     };
+    if let Codec::Hevc(cfg) = &track.codec {
+        return crate::hevc::run(shared.clone(), resource, src, &movie, track, cfg);
+    }
     match vibe_rt::vdec::Decoder::open(&resource) {
         Ok(dec) => return crate::hw::run(shared, dec, src, &movie),
         // No such decoder: the Pi's firmware, as always.
@@ -549,6 +560,7 @@ fn make_pool(
         offsets: [0, y, y + y / 4],
         pitches: [stride, stride / 2, stride / 2],
         bt709: height >= 720,
+        format: vibe_app::VIDEO_I420,
     };
     let mut pool = Vec::new();
     let mut give = Vec::new();
@@ -571,7 +583,6 @@ fn make_pool(
             index: i as u8,
             vmo: vmo.into_handle(),
             layout,
-            format: vibe_proto::VIDEO_I420,
         });
         pool.push((keep, vc));
     }

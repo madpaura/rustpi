@@ -53,6 +53,7 @@ mod input;
 mod options;
 mod prefs;
 mod probe;
+mod videodraw;
 mod wallload;
 #[cfg(feature = "screencast")]
 mod screencast;
@@ -216,6 +217,8 @@ struct Compositor {
     services: Option<Handle>,
     /// Capabilities `apps.conf` grants to launched commands.
     grants: Vec<options::Grant>,
+    /// Commands to start once the desktop is on screen (`/data/etc/autostart`).
+    autostart: Vec<alloc::string::String>,
     /// `perfapp`: the command and argument to start once the first frame is on screen.
     perf_app: Option<(alloc::string::String, alloc::string::String)>,
     clients: Vec<Client>,
@@ -259,6 +262,13 @@ struct Compositor {
     /// What the display's video planes show (as last set), and how many fit.
     video: Vec<vibe_wm::VideoOut>,
     video_shown: usize,
+    /// Videos the display left without a plane, drawn here each frame (`videodraw`), and the
+    /// row scratch for it.
+    fallback: Vec<videodraw::Fallback>,
+    fallback_rows: Vec<u8>,
+    /// Pictures drawn that way and the time it took, since `fallback_since` (for the log).
+    fallback_stats: (u32, u64),
+    fallback_since: u64,
     /// The picture formats the display's video plane takes from clients
     /// (`vibe_proto::video_format_bit`).
     video_formats: u32,
@@ -327,6 +337,7 @@ fn main() -> i32 {
     };
     let t_setup = Instant::now().as_nanos();
     let (apps, grants) = options::load_apps();
+    let autostart = options::autostart(&apps);
     let perf_app = opts.perf_app.and_then(|v| options::perf_app(v, &apps));
     // The board's identity (raspberry, banana or none) and with it the default wallpaper.
     let identity = options::identity(process::args().skip(1));
@@ -483,6 +494,7 @@ fn main() -> i32 {
         root,
         services,
         grants,
+        autostart,
         perf_app,
         clients: Vec::new(),
         decoder: input::Decoder::default(),
@@ -513,6 +525,10 @@ fn main() -> i32 {
         resyncs: 0,
         video: Vec::new(),
         video_shown: 0,
+        fallback: Vec::new(),
+        fallback_rows: Vec::new(),
+        fallback_stats: (0, 0),
+        fallback_since: 0,
         video_formats: video_formats(&info),
         anim: None,
         anim_last: Vec::new(),
@@ -612,9 +628,14 @@ impl Compositor {
             // The video planes move with the frame that shows their windows' new places: while
             // a frame waits (the last one not on screen yet, the frame interval, or the pacer
             // holding it for the vertical sync), a moved window's picture would run ahead of it
-            // (a drag).
+            // (a drag). New pictures go up at once, in
+            // the places on screen (before a frame that may take a while to draw): a client
+            // gives a picture's buffer back to its decoder once a newer one has been shown for
+            // a while, and the display must not be showing it then (a resize drag kept the
+            // planes a picture or two behind, showing buffers being decoded into).
+            self.sync_video(false);
             if self.frame(now_ns, now) {
-                self.sync_video();
+                self.sync_video(true);
             }
             self.flush_outputs(now);
             let requested = self.arm_timer(now_ns);
@@ -819,6 +840,7 @@ impl Compositor {
             return true;
         };
         let damage = self.eng.render(now, &mut canvas);
+        self.draw_fallback(w, h, stride);
         let t1 = Instant::now().as_nanos();
         for c in &mut self.clients {
             c.commits = 0;
@@ -886,19 +908,76 @@ impl Compositor {
         true
     }
 
+    /// Draws the videos the display left without a plane into their windows' areas (only
+    /// where the framebuffer is not opaque: the area the engine has just repainted).
+    fn draw_fallback(&mut self, w: i32, h: i32, stride: usize) {
+        if self.fallback.is_empty() {
+            return;
+        }
+        let t0 = Instant::now().as_nanos();
+        for f in &self.fallback {
+            let Some(c) = self.clients.iter_mut().find(|c| c.id == f.client) else {
+                continue;
+            };
+            let Some(b) = c
+                .videos
+                .iter_mut()
+                .find(|b| b.window == f.window && b.index == f.index)
+            else {
+                continue;
+            };
+            if b.map.is_none() {
+                b.map = videodraw::map(b);
+            }
+            let b: &clients::VideoBuffer = b;
+            let Some(m) = &b.map else { continue };
+            videodraw::draw(self.fb.pixels(), stride, (w, h), f, b, m, &mut self.fallback_rows);
+        }
+        let t1 = Instant::now().as_nanos();
+        let (n, ns) = &mut self.fallback_stats;
+        *n += 1;
+        *ns += t1 - t0;
+        if t1 - self.fallback_since >= 10_000_000_000 {
+            if *n > 0 {
+                println!(
+                    "compositor: drawing {} video(s) without a plane: {} frames, {} us each",
+                    self.fallback.len(),
+                    n,
+                    *ns / 1000 / *n as u64
+                );
+            }
+            self.fallback_stats = (0, 0);
+            self.fallback_since = t1;
+        }
+    }
+
     /// Puts what the engine wants on the display's video planes, when that changed. The
     /// kernel shows the topmost it has room for (one on the Amlogic boards).
-    fn sync_video(&mut self) {
-        let want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
-        let anim = if self.anim.is_some() { self.eng.anim_planes() } else { Vec::new() };
+    /// `places`: the windows' places on screen too (with a presented frame), else only their
+    /// pictures (the places already on the display kept; new videos and animations wait).
+    fn sync_video(&mut self, places: bool) {
+        let mut want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
+        let anim = if self.anim.is_some() && places { self.eng.anim_planes() } else { self.anim_last.clone() };
+        if !places {
+            let mut shown = self.video.clone();
+            for v in &mut shown {
+                if let Some(w) = want.iter().find(|w| w.client == v.client && w.window == v.window && w.slot == v.slot) {
+                    v.index = w.index;
+                }
+            }
+            want = shown;
+        }
         if want == self.video && anim == self.anim_last {
             return;
         }
         let r =
             |x: vibe_gfx::Rect| display::Rect::new(x.x as u32, x.y as u32, x.w as u32, x.h as u32);
+        // Each video plane with the index of its wish in `want` (for the ones left out).
+        let mut from: Vec<usize> = Vec::new();
         let planes: Vec<vibe_rt::abi::VideoPlane> = want
             .iter()
-            .filter_map(|v| {
+            .enumerate()
+            .filter_map(|(i, v)| {
                 let c = self.clients.iter().find(|c| c.id == v.client)?;
                 let b = c
                     .videos
@@ -907,9 +986,15 @@ impl Compositor {
                 let crop =
                     v.crop
                         .intersect(&vibe_gfx::Rect::new(0, 0, b.width as i32, b.height as i32));
+                from.push(i);
                 Some(vibe_rt::abi::VideoPlane {
                     vmo: vibe_rt::handle::AsHandle::as_handle(&b.vmo).raw(),
-                    format: b.format as u32,
+                    format: match b.format {
+                        vibe_proto::VIDEO_SAND8 => vibe_rt::abi::display::VIDEO_SAND8,
+                        vibe_proto::VIDEO_SAND10 => vibe_rt::abi::display::VIDEO_SAND10,
+                        vibe_proto::VIDEO_NV12 => vibe_rt::abi::display::VIDEO_NV12,
+                        _ => vibe_rt::abi::display::VIDEO_I420,
+                    },
                     flags: if b.bt709 {
                         vibe_rt::abi::display::VIDEO_BT709
                     } else {
@@ -930,21 +1015,53 @@ impl Compositor {
             a.planes(&self.eng, &anim[..anim.len().min(room)], &mut planes);
         }
         self.anim_last = anim;
-        match self.display.set_video(&planes) {
+        let videos = from.len();
+        let left_out = match self.display.set_video(&planes) {
             Ok(n) => {
                 if n < planes.len() && n != self.video_shown {
                     println!(
-                        "compositor: {} videos, the display has room for {}: the lowest are not shown",
+                        "compositor: {} videos, the display has room for {}: the lowest are drawn by the compositor",
                         planes.len(),
                         n
                     );
                 }
                 self.video_shown = n;
+                // The kernel keeps the topmost `n` after a stable sort that puts the planes
+                // over the framebuffer (the animations', after the videos) last: the videos
+                // left out are the first ones.
+                videos.min(planes.len() - n.min(planes.len()))
             }
             Err(e) => {
                 println!("compositor: video planes: {:?}", e);
                 let _ = self.display.set_video(&[]);
+                videos
             }
+        };
+        let fallback: Vec<videodraw::Fallback> = from[..left_out]
+            .iter()
+            .map(|&i| {
+                let v = &want[i];
+                videodraw::Fallback {
+                    client: v.client,
+                    window: v.window,
+                    index: v.index,
+                    dst: v.dst,
+                    crop: v.crop,
+                    above: want[i + 1..]
+                        .iter()
+                        .map(|o| o.dst)
+                        .filter(|r| r.intersects(&v.dst))
+                        .collect(),
+                }
+            })
+            .collect();
+        if fallback != self.fallback {
+            // Repainted: the window's transparent area again, then the picture drawn over it
+            // (or, for one that got a plane back, left transparent for it).
+            for f in self.fallback.iter().chain(fallback.iter()) {
+                self.eng.damage_rect(f.dst);
+            }
+            self.fallback = fallback;
         }
         // Not retried until the engine wants something else.
         self.video = want;
@@ -1102,6 +1219,13 @@ impl Compositor {
                     done / 1_000_000,
                     (done - self.start_ns) / 1_000_000
                 );
+                for command in core::mem::take(&mut self.autostart) {
+                    let hs = self.grant(&command);
+                    if let Some(pid) = launch(&command, &[], hs) {
+                        println!("compositor: autostart {}", command);
+                        self.eng.app_launched(done / 1_000_000, pid, &command);
+                    }
+                }
             }
         }
         if self.items[0].observed & signals::READABLE != 0 {
@@ -1381,6 +1505,7 @@ impl Compositor {
                             pitches,
                             bt709,
                             format,
+                            map: None,
                         });
                     }
                     let req = Request::VideoBuffer {
@@ -1846,21 +1971,29 @@ fn launch(command: &str, extra: &[alloc::string::String], caps: Vec<Handle>) -> 
     }
 }
 
-/// The picture formats the display's video plane takes from clients
-/// (`vibe_proto::video_format_bit`; the kernel's `display::video_format_bit` numbers are the
-/// same): the video formats only, not the ARGB the compositor's own window animations use
-/// ([`anim_planes`]). A kernel that reports a plane without formats predates them: its plane
-/// takes I420.
+/// The picture formats the display's video plane takes from clients, as the protocol's
+/// `vibe_proto::video_format_bit` (the kernel's `DisplayInfo::video_caps` numbers its formats
+/// differently): the video formats only, not the ARGB the compositor's own window animations
+/// use ([`anim_planes`]). A kernel that reports a plane without formats predates them: its
+/// plane takes I420.
 fn video_formats(info: &vibe_rt::abi::DisplayInfo) -> u32 {
-    if info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE == 0 {
+    use vibe_rt::abi::display as d;
+    if info.flags & d::FLAG_VIDEO_PLANE == 0 {
         return 0;
     }
-    let video = vibe_proto::video_format_bit(vibe_proto::VIDEO_I420)
-        | vibe_proto::video_format_bit(vibe_proto::VIDEO_NV12);
-    match info.video_caps & 0xFFFF {
-        0 => vibe_proto::video_format_bit(vibe_proto::VIDEO_I420),
-        f => f & video,
+    let caps = info.video_caps & 0xFFFF;
+    if caps == 0 {
+        return vibe_proto::video_format_bit(vibe_proto::VIDEO_I420);
     }
+    [
+        (d::VIDEO_I420, vibe_proto::VIDEO_I420),
+        (d::VIDEO_SAND8, vibe_proto::VIDEO_SAND8),
+        (d::VIDEO_SAND10, vibe_proto::VIDEO_SAND10),
+        (d::VIDEO_NV12, vibe_proto::VIDEO_NV12),
+    ]
+    .iter()
+    .filter(|(kernel, _)| caps & d::video_format_bit(*kernel) != 0)
+    .fold(0, |f, (_, proto)| f | vibe_proto::video_format_bit(*proto))
 }
 
 /// The display shows ARGB pictures over the framebuffer (`display::VIDEO_ABOVE`): windows can

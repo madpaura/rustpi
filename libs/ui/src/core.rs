@@ -292,7 +292,7 @@ impl Core {
         self.damage(r);
     }
 
-    fn damage_node_bounds(&mut self, i: usize) {
+    pub(crate) fn damage_node_bounds(&mut self, i: usize) {
         let n = &self.nodes[i];
         if !n.has(flag::FRESH) {
             let r = n.bounds;

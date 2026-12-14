@@ -14,6 +14,7 @@ mod handlers;
 pub mod vc;
 mod bus;
 mod gpio;
+mod hevc;
 pub mod net;
 mod vdec;
 
@@ -105,6 +106,9 @@ pub fn name(nr: u64) -> &'static str {
         sys::SECRET_WRITE => "secret_write",
         sys::SECRET_REMOVE => "secret_remove",
         sys::FS_WAIT_DATA => "fs_wait_data",
+        sys::FS_EJECT => "fs_eject",
+        sys::FS_MEDIA_WATCH => "fs_media_watch",
+        sys::FS_FORMAT => "fs_format",
         sys::SOCKET_CREATE => "socket_create",
         sys::SOCKET_BIND => "socket_bind",
         sys::SOCKET_CONNECT => "socket_connect",
@@ -149,6 +153,8 @@ pub fn name(nr: u64) -> &'static str {
         sys::UART_WRITE => "uart_write",
         sys::UART_PENDING => "uart_pending",
         sys::LED => "led",
+        sys::HEVC_OPEN => "hevc_open",
+        sys::HEVC_DECODE => "hevc_decode",
         sys::VDEC_OPEN => "vdec_open",
         sys::VDEC_FEED => "vdec_feed",
         sys::VDEC_NEXT => "vdec_next",

@@ -76,6 +76,8 @@ pub enum Icon {
     Note,
     Network,
     Bluetooth,
+    Eject,
+    Usb,
 }
 
 impl Icon {
@@ -133,6 +135,8 @@ impl Icon {
         Icon::Note,
         Icon::Network,
         Icon::Bluetooth,
+        Icon::Eject,
+        Icon::Usb,
     ];
 
     /// Stable lower-case names (kebab-case of the variant), parallel to [`Icon::ALL`]: used
@@ -190,6 +194,8 @@ impl Icon {
         "note",
         "network",
         "bluetooth",
+        "eject",
+        "usb",
     ];
 
     /// The icon's stable name, e.g. `"file-text"` for [`Icon::FileText`].
@@ -751,6 +757,32 @@ pub fn icon_ops(icon: Icon, ops: &mut Vec<IconOp>) {
                     (6.5, 16.5),
                 ]),
             );
+        }
+        Eject => {
+            // A triangle pointing up over a bar.
+            let mut t = p();
+            t.move_to(12.0, 4.5)
+                .line_to(19.5, 13.0)
+                .line_to(4.5, 13.0)
+                .close();
+            stroke(ops, t);
+            let mut bar = p();
+            bar.rounded_rect(4.0, 16.5, 16.0, 3.0, 1.0);
+            ops.push(IconOp::Fill(bar));
+        }
+        Usb => {
+            // A USB stick: the body, its connector, the connector's two windows.
+            let mut body = p();
+            body.rounded_rect(6.0, 9.5, 12.0, 12.0, 2.2);
+            body.move_to(8.5, 9.5)
+                .line_to(8.5, 3.0)
+                .line_to(15.5, 3.0)
+                .line_to(15.5, 9.5);
+            stroke(ops, body);
+            let mut win = p();
+            win.rect(10.0, 5.0, 1.5, 1.8);
+            win.rect(12.5, 5.0, 1.5, 1.8);
+            ops.push(IconOp::Fill(win));
         }
     }
 }

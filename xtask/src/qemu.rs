@@ -96,6 +96,9 @@ pub enum Board {
     /// QEMU `raspi3b`: BCM2837, 4 Cortex-A53, 1 GiB, TCG only, no virtio; booted with a
     /// generated device tree (`rpi3.rs`).
     Rpi3,
+    /// QEMU `raspi4b`: BCM2711, 4 Cortex-A72, 2 GiB, TCG only, no virtio, no USB (no PCIe model);
+    /// booted with the firmware's device tree (`rpi4.rs`).
+    Rpi4,
 }
 
 impl Board {
@@ -103,6 +106,7 @@ impl Board {
         match v {
             "virt" => Some(Board::Virt),
             "rpi3" => Some(Board::Rpi3),
+            "rpi4" => Some(Board::Rpi4),
             _ => None,
         }
     }
@@ -162,7 +166,7 @@ pub struct QemuConfig {
     pub board: Board,
     /// `raspi3b`: the device tree handed to `-dtb`.
     pub dtb: Option<PathBuf>,
-    /// `raspi3b`: the SD card image (`-drive if=sd`).
+    /// `raspi3b`, `raspi4b`: the SD card image (`-drive if=sd`).
     pub sd_card: Option<PathBuf>,
     /// `virt`: input over USB instead of virtio (`--usb`): a `qemu-xhci` controller, a hub on
     /// its root port 1 with the keyboard (1.1), the tablet (1.2) and the mouse (1.3) behind it.
@@ -203,7 +207,9 @@ impl QemuConfig {
         }
         if self.usb || self.usb_disk.is_some() {
             d.extend(self.usb_devices());
-        } else {
+        }
+        // Input on USB only with `--usb`: a stick alone keeps the virtio keyboard and tablet.
+        if !self.usb {
             d.extend([
                 "-device".into(),
                 self.virtio("keyboard", false),
@@ -336,9 +342,50 @@ impl QemuConfig {
         c
     }
 
+    /// `-M raspi4b`: fixed CPUs, TCG, the first serial (PL011) on stdio; QEMU has no PCIe model,
+    /// so no USB input.
+    fn command_rpi4(&self) -> Command {
+        let mut c = Command::new("qemu-system-aarch64");
+        c.env_remove("ANTHROPIC_API_KEY")
+            .env_remove("DEEPSEEK_API_KEY");
+        c.args(["-M", "raspi4b", "-nodefaults", "-no-reboot"]);
+        c.arg("-m").arg(format!("{}M", self.mem_mb));
+        c.args(["-serial", "stdio", "-monitor", "none"]);
+        match self.display {
+            Display::Headless => c.args(["-display", "none"]),
+            Display::Window if cfg!(target_os = "macos") => {
+                c.args(["-display", "cocoa,zoom-to-fit=off,zoom-interpolation=on"])
+            }
+            Display::Window => c.args(["-display", "default"]),
+        };
+        c.arg("-kernel").arg(&self.kernel);
+        if let Some(initrd) = &self.initrd {
+            c.arg("-initrd").arg(initrd);
+        }
+        // The card goes to the EMMC2 controller (the Pi 4's slot). QEMU's `if=sd` would put it
+        // behind the GPIO-routed SDHOST/Arasan pair instead; EMMC2 is the first `generic-sdhci`
+        // on the system bus (the Arasan one comes after SDHOST).
+        if let Some(card) = &self.sd_card {
+            c.arg("-drive")
+                .arg(format!("if=none,id=card,format=raw,file={}", card.display()));
+            c.args(["-device", "sd-card,drive=card,bus=/generic-sdhci/sd-bus"]);
+        }
+        if let Some(dtb) = &self.dtb {
+            c.arg("-dtb").arg(dtb);
+        }
+        if !self.append.is_empty() {
+            c.arg("-append").arg(&self.append);
+        }
+        c.args(&self.extra);
+        c
+    }
+
     pub fn command(&self) -> Command {
         if self.board == Board::Rpi3 {
             return self.command_rpi3();
+        }
+        if self.board == Board::Rpi4 {
+            return self.command_rpi4();
         }
         let mut c = Command::new("qemu-system-aarch64");
         // The host's API keys stay in xtask (the relay, `run --agent-key`): not in QEMU's

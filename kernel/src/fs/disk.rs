@@ -349,6 +349,21 @@ impl DiskFs {
     }
 }
 
+impl super::writeback::Committer for DiskFs {
+    fn due(&self) -> u64 {
+        DiskFs::due(self)
+    }
+    fn has_pending_closes(&self) -> bool {
+        DiskFs::has_pending_closes(self)
+    }
+    fn drain(&self) {
+        DiskFs::drain(self)
+    }
+    fn commit(&self, background: bool) -> KResult<()> {
+        DiskFs::commit(self, background)
+    }
+}
+
 impl FileSystem for DiskFs {
     fn root(&self) -> Arc<dyn Node> {
         self.node(ROOT_INO, vfs::KIND_DIR)
@@ -733,17 +748,17 @@ pub fn mount_data() {
 }
 
 /// A block device that appeared after boot (a USB stick): mounted at `/data` by the same rules
-/// if nothing is there yet. Thread context.
-pub fn device_added(dev: Arc<dyn block::BlockDevice>) {
+/// if nothing is there yet. Thread context. Whether it became `/data`.
+pub fn device_added(dev: Arc<dyn block::BlockDevice>) -> bool {
     if DATA_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
-        return;
+        return false;
     }
     match bootargs::value("data") {
-        Some("none") => return,
-        Some(names) if !names.split(',').any(|n| n == dev.name()) => return,
+        Some("none") => return false,
+        Some(names) if !names.split(',').any(|n| n == dev.name()) => return false,
         _ => {}
     }
-    try_mount(dev);
+    try_mount(dev)
 }
 
 /// Mounts `dev` at `/data` if it holds a vibe-fs volume (or is blank and writable: formatted

@@ -1,6 +1,10 @@
-//! BCM2835 SPI0 master (`brcm,bcm2835-spi` at 0x7e204000: SCLK GPIO 11, MOSI 10, MISO 9, CE0 8,
-//! CE1 7), for `object::bus` (`SPI_*`). Interrupt-driven, full duplex: the 64-byte FIFOs are
-//! kept fed and drained from the controller's interrupt while the caller sleeps.
+//! BCM2835 SPI masters for `object::bus` (`SPI_*`): SPI0 (`brcm,bcm2835-spi` at 0x7e204000:
+//! SCLK GPIO 11, MOSI 10, MISO 9, CE0 8, CE1 7) on every Pi, and on the Pi 4 SPI3..=6 (the
+//! `spiN` aliases; MISO, MOSI, SCLK on GPIO 1-3, 5-7, 13-15, 19-21, alternate function 3, the
+//! tree's `spiN_pins`). The Pi 4's tree drives their chip selects as plain GPIO outputs
+//! (`spiN_cs_pins`: 0/24, 4/25, 12/26, 18/27), and so does this driver. Interrupt-driven, full
+//! duplex: the 64-byte FIFOs are kept fed and drained from the controller's interrupt (one line
+//! shared by the SPIs: each handler looks at its own) while the caller sleeps.
 //!
 //! With TA clear, writes to the FIFO register go to DLEN/CS instead (the DMA mode's way of
 //! setting them), so a transfer sets TA first and only then writes data.
@@ -58,18 +62,63 @@ pub struct Spi {
     xfer: SpinLock<Xfer>,
     done: Event,
     serial: Mutex<()>,
+    /// Chip selects driven as GPIO outputs (SPI3..=6); `None`: the controller's own (SPI0).
+    soft_cs: Option<[u32; 2]>,
 }
 
-static SPI0: Once<Option<Spi>> = Once::new();
+/// Buses 0..=6 (1 and 2 are the auxiliary SPIs, another controller: not offered).
+static BUSES: [Once<Option<Spi>>; 7] = [
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+    Once::new(),
+];
 
-pub fn get() -> Option<&'static Spi> {
-    if let Some(s) = SPI0.get() {
+/// Bus `n`'s pins: the controller's (alternate function) and the chip selects (CE0, CE1) when
+/// they are GPIO outputs.
+pub struct Pins {
+    pub data: &'static [u32],
+    pub function: crate::drivers::bcm2835_gpio::Function,
+    pub cs: Option<[u32; 2]>,
+}
+
+/// The header pins of bus `n`: SPI0 everywhere, SPI3..=6 on the Pi 4.
+pub fn pins(n: u8) -> Option<Pins> {
+    use crate::drivers::bcm2835_gpio::Function::{Alt0, Alt3};
+    let (data, function, cs): (&'static [u32], _, _) = match n {
+        0 => (&[7, 8, 9, 10, 11], Alt0, None),
+        3 => (&[1, 2, 3], Alt3, Some([0, 24])),
+        4 => (&[5, 6, 7], Alt3, Some([4, 25])),
+        5 => (&[13, 14, 15], Alt3, Some([12, 26])),
+        6 => (&[19, 20, 21], Alt3, Some([18, 27])),
+        _ => return None,
+    };
+    Some(Pins { data, function, cs })
+}
+
+/// Bus `n`, set up on first use (`None`: no such bus on this board).
+pub fn get(n: u8) -> Option<&'static Spi> {
+    let p = pins(n)?;
+    let slot = &BUSES[n as usize];
+    if let Some(s) = slot.get() {
         return s.as_ref();
     }
     let fdt = dtb::get();
-    // `status` deliberately not checked: the firmware's tree has SPI0 "disabled" unless
-    // `dtparam=spi=on` (Linux's pin choice); opening the bus takes its pins. Pi-only compatible.
-    let node = fdt.find_compatible("brcm,bcm2835-spi").next();
+    // `status` deliberately not checked: the firmware's tree has the SPIs "disabled" unless
+    // `dtparam=spi=on` or an overlay (Linux's pin choices); opening a bus takes its pins.
+    // Pi-only compatible.
+    let node = if n == 0 {
+        fdt.find_compatible("brcm,bcm2835-spi").find(|node| {
+            fdt.translate_reg(node).next().is_some_and(|(pa, _)| pa & 0xff_ffff == 0x20_4000)
+        })
+    } else {
+        fdt.alias(&alloc::format!("spi{n}"))
+            .and_then(|path| fdt.find_path(path))
+            .filter(|node| node.is_compatible("brcm,bcm2835-spi"))
+    };
     let spi = node.as_ref().and_then(|n| {
         let (pa, _) = fdt.translate_reg(n).next()?;
         let regs = mm::ioremap(pa as usize, 0x20).ok()?;
@@ -78,14 +127,16 @@ pub fn get() -> Option<&'static Spi> {
             xfer: SpinLock::new(Xfer { tx: Vec::new(), rx: Vec::new(), tx_pos: 0, base: 0, active: false }),
             done: Event::new(),
             serial: Mutex::new(()),
+            soft_cs: p.cs,
         })
     });
-    let s = SPI0.set(spi).unwrap_or_else(|_| SPI0.get().expect("set"));
-    if let (Some(spi), Some(n)) = (s, node) {
-        match dtb::irq_spec(fdt, &n, 0).map(|sp| (sp.intid, irq::register_spec(sp, on_irq, spi as *const Spi as usize))) {
-            Some((i, Ok(()))) => info!("spi: SPI0, interrupt {}", i),
-            Some((i, Err(_))) => warn!("spi: interrupt {} already taken", i),
-            None => warn!("spi: no interrupt described"),
+    let s = slot.set(spi).unwrap_or_else(|_| slot.get().expect("set"));
+    if let (Some(spi), Some(node)) = (s, node) {
+        let ctx = spi as *const Spi as usize;
+        match dtb::irq_spec(fdt, &node, 0).map(|sp| (sp.intid, irq::register_shared(sp, on_irq, ctx))) {
+            Some((i, Ok(()))) => info!("spi: SPI{}, interrupt {}", n, i),
+            Some((i, Err(_))) => warn!("spi: SPI{}: interrupt {} not shareable", n, i),
+            None => warn!("spi: SPI{}: no interrupt described", n),
         }
     }
     s.as_ref()
@@ -112,6 +163,12 @@ impl Spi {
         if setup.cs_high {
             base |= CS_CSPOL | CS_CSPOL0 << (setup.cs & 1);
         }
+        // GPIO chip selects: the selected one active for the whole transfer (the others are
+        // left inactive by `SPI_OPEN` and every transfer's end).
+        let soft = self.soft_cs.map(|cs| cs[(setup.cs & 1) as usize]);
+        if let Some(pin) = soft {
+            crate::drivers::bcm2835_gpio::write(pin, setup.cs_high);
+        }
         self.done.reset();
         {
             let mut x = self.xfer.lock();
@@ -128,12 +185,20 @@ impl Spi {
         let timeout = Duration::from_micros(len as u64 * 8 * 1_000_000 / hz * 2) + Duration::from_millis(50);
         let finished = self.done.wait_timeout(timeout);
         let mut x = self.xfer.lock();
+        if let Some(pin) = soft {
+            crate::drivers::bcm2835_gpio::write(pin, !setup.cs_high);
+        }
         if !finished || x.active {
             x.active = false;
             r.write32(CS, base | CS_CLEAR);
             return Err(());
         }
         Ok(core::mem::take(&mut x.rx))
+    }
+
+    /// GPIO chip selects (`None` for SPI0's own).
+    pub fn soft_cs(&self) -> Option<[u32; 2]> {
+        self.soft_cs
     }
 }
 
@@ -143,7 +208,7 @@ fn divider(core: u32, hz: u32) -> u32 {
 }
 
 fn on_irq(_intid: u32, ctx: usize) {
-    // SAFETY: `ctx` is the `Spi` in `SPI0`, a static `Once` that is never cleared.
+    // SAFETY: `ctx` is a `Spi` in `BUSES`, a static `Once` that is never cleared.
     let s = unsafe { &*(ctx as *const Spi) };
     let r = &s.regs;
     let mut x = s.xfer.lock();

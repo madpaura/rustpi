@@ -2,6 +2,8 @@
 name = "video"
 version.workspace = true
 edition.workspace = true
+# Links vibe-hevc-rpi (H.265 on the Pi 4): GPL-2.0-or-later as a whole (libs/hevc-rpi/COPYING.md).
+license = "GPL-2.0-or-later"
 
 # What the board's decoder plays, NV12 to I420 and the measurement statistics are a `no_std`
 # library tested on the host with `cargo test -p video`; the window and the decoders are the
@@ -28,3 +30,5 @@ vibe-app = { workspace = true }
 vibe-proto = { workspace = true }
 vibe-ui = { workspace = true }
 vibe-gfx = { workspace = true }
+vibe-hevc = { workspace = true }
+vibe-hevc-rpi = { workspace = true }

@@ -15,9 +15,30 @@ pub enum IrqChip {
 static CHIP: Once<IrqChip> = Once::new();
 static BCM: Once<Bcm2836> = Once::new();
 
+/// The BCM2836 local controller (Raspberry Pi 2/3) when it is the machine's interrupt
+/// controller: the root's `interrupt-parent` names it, or its armctrl companion. The BCM2711
+/// (Raspberry Pi 4) still has the local controller's node, but there the root's
+/// `interrupt-parent` is the GIC-400, which then takes every interrupt.
+fn bcm2836_l1<'a>(fdt: &'a Fdt) -> Option<crate::dtb::Node<'a>> {
+    let l1 = fdt.find_available("brcm,bcm2836-l1-intc").next()?;
+    match fdt
+        .root()
+        .and_then(|r| r.prop_u32("interrupt-parent"))
+        .and_then(|ph| fdt.find_phandle(ph))
+    {
+        Some(parent) if parent.is_compatible("arm,gic-400")
+            || parent.is_compatible("arm,cortex-a15-gic")
+            || parent.is_compatible("arm,gic-v3") =>
+        {
+            None
+        }
+        _ => Some(l1),
+    }
+}
+
 /// Finds the interrupt controller in the device tree and initialises it plus the boot CPU.
 pub fn init(fdt: &Fdt) -> Result<IrqChip, &'static str> {
-    let chip = if let Some(l1) = fdt.find_available("brcm,bcm2836-l1-intc").next() {
+    let chip = if let Some(l1) = bcm2836_l1(fdt) {
         let b = BCM
             .set(Bcm2836::from_dtb(fdt, &l1)?)
             .map_err(|_| "interrupt controller initialised twice")?;

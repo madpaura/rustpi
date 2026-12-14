@@ -3,6 +3,7 @@
 //! skipping everything hidden under an opaque window.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Size, Surface};
 
 use crate::calendar::{render_calendar, Calendar};
@@ -64,7 +65,9 @@ fn draw_body(c: &mut Canvas<'_>, w: &Window, at: Point, look: &Look, (corner, co
         Rect::new(content.x, content.y, content.w, content.h - rc),
         Rect::new(content.x + rc, content.bottom() - rc, content.w - 2 * rc, rc),
     ];
-    let bg = look.content_bg;
+    // Around a video, where the client has not drawn yet (the window grew), black like the
+    // picture's bars rather than the theme's background.
+    let bg = if w.videos.iter().any(|v| !v.area.is_empty()) { Color::BLACK } else { look.content_bg };
     for part in parts {
         let pc = part.intersect(&clip);
         if pc.is_empty() {
@@ -81,17 +84,33 @@ fn draw_body(c: &mut Canvas<'_>, w: &Window, at: Point, look: &Look, (corner, co
         }
     }
     c.set_clip(clip);
-    // Where the display's video plane shows through: the client's pixels with their alpha
-    // where it drew for this area (its controls over the picture), transparent elsewhere (and
-    // all of it while a mode change waits for the client).
-    if hole && let Some(a) = w.video_area() {
-        let r = a.translate(content.x, content.y).intersect(&content).intersect(&clip);
-        if !r.is_empty() {
-            let kept = if w.video_refit.is_some() { Rect::EMPTY } else { w.video_alpha.translate(content.x, content.y).intersect(&shown) };
-            let mut out = [Rect::EMPTY; 4];
-            let n = subtract(r, kept, &mut out);
-            for p in &out[..n] {
-                c.fill_rect_copy(*p, Color::TRANSPARENT);
+    // Where the display's video planes show through: the client's pixels with their alpha
+    // where it drew for these areas (its controls over the pictures), transparent elsewhere
+    // (and all of it while the client has not drawn at the window's size: a mode change, a
+    // resize).
+    if hole && !w.videos.is_empty() {
+        let interim = w.video_interim(look);
+        for v in &w.videos {
+            let r = w.video_area(v, look).translate(content.x, content.y).intersect(&content).intersect(&clip);
+            if r.is_empty() {
+                continue;
+            }
+            // `r` less every kept area, a piece at a time.
+            let mut pieces: Vec<Rect> = alloc::vec![r];
+            if !interim {
+                for k in &w.video_alpha {
+                    let k = k.translate(content.x, content.y).intersect(&shown);
+                    let mut next = Vec::new();
+                    for p in pieces {
+                        let mut out = [Rect::EMPTY; 4];
+                        let n = subtract(p, k, &mut out);
+                        next.extend_from_slice(&out[..n]);
+                    }
+                    pieces = next;
+                }
+            }
+            for p in pieces {
+                c.fill_rect_copy(p, Color::TRANSPARENT);
             }
         }
     }

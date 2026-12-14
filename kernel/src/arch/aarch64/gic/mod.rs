@@ -40,7 +40,7 @@ static GIC: Once<Gic> = Once::new();
 /// boot CPU's interface.
 pub fn init(fdt: &Fdt) -> Result<&'static Gic, &'static str> {
     let gic = if let Some(node) = fdt.find_available("arm,gic-v3").next() {
-        Gic::V3(v3::GicV3::new(&node)?)
+        Gic::V3(v3::GicV3::new(fdt, &node)?)
     } else if let Some(node) = [
         "arm,cortex-a15-gic",
         "arm,gic-400",
@@ -50,7 +50,7 @@ pub fn init(fdt: &Fdt) -> Result<&'static Gic, &'static str> {
     .iter()
     .find_map(|c| fdt.find_available(c).next())
     {
-        Gic::V2(v2::GicV2::new(&node)?)
+        Gic::V2(v2::GicV2::new(fdt, &node)?)
     } else {
         return Err("no supported interrupt controller in device tree");
     };

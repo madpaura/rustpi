@@ -16,9 +16,10 @@ use crate::time::Instant;
 use crate::{info, sched, warn};
 
 /// The chip's patch file, installed by xtask when the build host has it.
-/// The patch for the board's chip: the Model B's BCM43430A1, the B+'s BCM4345C0 (experimental).
+/// The patch for the board's chip: the Model B's BCM43430A1, the B+'s and the Pi 4's BCM4345C0
+/// (experimental).
 fn firmware() -> &'static str {
-    if super::is_b_plus() {
+    if super::is_cyw43455() {
         "/lib/firmware/brcm/BCM4345C0.hcd"
     } else {
         "/lib/firmware/brcm/BCM43430A1.hcd"
@@ -165,12 +166,24 @@ impl Hci {
     /// The board's own address, as Raspberry Pi OS derives it (b8:27:eb and the low three bytes
     /// of the serial number XOR 0xaa): the ROM's is a placeholder shared by every chip, and
     /// paired devices remember the address.
+    /// The Pi 4's firmware writes the board's real address into the tree's Bluetooth node
+    /// (`local-bd-address`, least significant byte first): that one wins when it is set.
     fn set_board_address(&mut self) {
-        let Some(serial) = bcm2835_mbox::board_serial() else {
-            return;
+        let from_tree = crate::dtb::get()
+            .find_compatible("brcm,bcm43438-bt")
+            .find_map(|n| n.prop("local-bd-address"))
+            .and_then(|p| <[u8; 6]>::try_from(p).ok())
+            .filter(|a| *a != [0; 6]);
+        let a = match from_tree {
+            Some(a) => BdAddr(a),
+            None => {
+                let Some(serial) = bcm2835_mbox::board_serial() else {
+                    return;
+                };
+                let s = serial.to_le_bytes();
+                BdAddr([s[0] ^ 0xaa, s[1] ^ 0xaa, s[2] ^ 0xaa, 0xeb, 0x27, 0xb8])
+            }
         };
-        let s = serial.to_le_bytes();
-        let a = BdAddr([s[0] ^ 0xaa, s[1] ^ 0xaa, s[2] ^ 0xaa, 0xeb, 0x27, 0xb8]);
         match self.command(BCM_WRITE_BD_ADDR, &a.0) {
             Ok(_) => {
                 self.addr = a;
@@ -206,7 +219,7 @@ impl Hci {
             self.addr = addr;
             crate::hwinfo::set("bluetooth.address", &alloc::format!("{addr}"));
         }
-        let chip = if super::is_b_plus() {
+        let chip = if super::is_cyw43455() {
             "Cypress CYW43455 / BCM4345C0 (UART, H4, experimental)"
         } else {
             "Broadcom BCM43430A1 (UART, H4)"

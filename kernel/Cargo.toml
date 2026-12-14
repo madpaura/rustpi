@@ -17,6 +17,7 @@ selftest = ["vibe-vdec/sim"]
 [dependencies]
 vibe-abi = { workspace = true }
 vibe-fs = { workspace = true }
+vibe-fat = { workspace = true }
 vibe-fdt = { workspace = true }
 vibe-usb = { workspace = true }
 vibe-mmc = { workspace = true }

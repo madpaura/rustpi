@@ -793,7 +793,7 @@ fn video_keeps_its_place_while_a_window_changes_mode() {
     let (w, h) = r.window(c, 1, 960, 600);
     let show = |r: &mut Raw, area: vibe_proto::Rect| {
         let crop = vibe_proto::Rect::new(0, 0, 1920, 1080);
-        r.req(c, Request::VideoShow { window: 1, index: 0, area, crop });
+        r.req(c, Request::VideoShow { window: 1, slot: 0, index: 0, area, crop });
         r.frame();
     };
     // The app letterboxes the picture above a 48-pixel row of controls.
@@ -832,6 +832,55 @@ fn video_keeps_its_place_while_a_window_changes_mode() {
 }
 
 #[test]
+fn video_follows_a_resize_drag_before_the_app_redraws() {
+    let mut r = Raw::new();
+    r.eng.set_video_plane(true);
+    let c = r.client();
+    let (w, h) = r.window(c, 1, 640, 400);
+    r.wait(300);
+    // The app fills its window with a 16:9 picture, letterboxed (black bars above and below).
+    let crop = vibe_proto::Rect::new(0, 0, 1280, 720);
+    let area = vibe_proto::Rect::new(0, 20, 640, 360);
+    r.req(c, Request::VideoShow { window: 1, slot: 0, index: 0, area, crop });
+    r.show(c, 1, w, h, 0xFF00_0000);
+    r.wait(50);
+    let dst = |r: &Raw| r.eng.video_out(4).first().map(|v| v.dst);
+    let at = r.info(c, 1).content;
+    assert_eq!(dst(&r), Some(Rect::new(at.x, at.y + 20, 640, 360)));
+
+    // Bottom-right corner dragged out; the app does not redraw during the drag. Every frame
+    // the picture is where the app will put it: scaled with the window, its shape kept.
+    let f = r.info(c, 1).frame;
+    r.move_to(f.right() - 1, f.bottom() - 1);
+    r.button(true);
+    for k in 1..=4 {
+        r.move_to(f.right() - 1 + 80 * k, f.bottom() - 1 + 30 * k);
+        r.frame();
+        let at = r.info(c, 1).content;
+        let d = dst(&r).expect("still on the plane");
+        assert!(at.contains_rect(&d), "{d:?} {at:?}");
+        assert!((d.w * 9 - d.h * 16).abs() <= 2 * 16, "16:9 kept: {d:?}");
+        assert!(d.w == at.w || d.h + 1 >= at.h * 360 / 400, "fills the scaled area: {d:?} {at:?}");
+        assert!((d.x + d.w / 2 - (at.x + at.w / 2)).abs() <= 1, "centred: {d:?} {at:?}");
+        // No hole left where the picture was: the frame's pixels match the plane.
+        let px = |x: i32, y: i32| r.fb.pixel(x, y).unwrap();
+        assert_eq!(px(d.x + 2, d.y + 2), 0, "the picture shows through");
+        // Where the app has not drawn yet (the window grew), black like the bars.
+        assert_eq!(px(at.right() - 3, at.y + at.h / 2), 0xFF00_0000);
+    }
+    r.button(false);
+    // The app catches up: its own area holds again.
+    let (nw, nh) = r.last_configure(c, 1).unwrap();
+    let at = r.info(c, 1).content;
+    assert_eq!((nw as i32, nh as i32), (at.w, at.h));
+    let mine = vibe_proto::Rect::new(0, 4, nw as i32, nh as i32 - 8);
+    r.req(c, Request::VideoShow { window: 1, slot: 0, index: 0, area: mine, crop });
+    r.show(c, 1, nw, nh, 0xFF00_0000);
+    r.frame();
+    assert_eq!(dst(&r), Some(Rect::new(at.x, at.y + 4, nw as i32, nh as i32 - 8)));
+}
+
+#[test]
 fn an_apps_translucent_pixels_show_over_its_video() {
     let mut r = Raw::new();
     r.eng.set_video_plane(true);
@@ -840,7 +889,7 @@ fn an_apps_translucent_pixels_show_over_its_video() {
     r.wait(300);
     let area = vibe_proto::Rect::new(0, 0, w as i32, h as i32 - 40);
     let crop = vibe_proto::Rect::new(0, 0, 1280, 720);
-    r.req(c, Request::VideoShow { window: 1, index: 0, area, crop });
+    r.req(c, Request::VideoShow { window: 1, slot: 0, index: 0, area, crop });
     // Half-transparent black (premultiplied) everywhere: over the picture it stays so (the
     // display blends it over the video plane); below the area it is made opaque.
     r.show(c, 1, w, h, 0x8000_0000);
@@ -853,4 +902,54 @@ fn an_apps_translucent_pixels_show_over_its_video() {
     r.show(c, 1, w, h, 0);
     r.wait(50);
     assert_eq!(px(&r, at.x + 20, at.y + 20), 0);
+}
+
+#[test]
+fn a_window_shows_several_videos() {
+    let mut r = Raw::new();
+    r.eng.set_video_plane(true);
+    let c = r.client();
+    let (w, h) = r.window(c, 1, 640, 400);
+    r.wait(300);
+    let crop = vibe_proto::Rect::new(0, 0, 1280, 720);
+    // A 2x1 camera wall: two pictures side by side, the gap between them black.
+    let left = vibe_proto::Rect::new(0, 100, 316, 178);
+    let right = vibe_proto::Rect::new(324, 100, 316, 178);
+    r.req(c, Request::VideoShow { window: 1, slot: 0, index: 0, area: left, crop });
+    r.req(c, Request::VideoShow { window: 1, slot: 1, index: 8, area: right, crop });
+    // Translucent black everywhere: kept over both pictures, made opaque in the gap.
+    r.show(c, 1, w, h, 0x8000_0000);
+    r.wait(50);
+    let at = r.info(c, 1).content;
+    let out = r.eng.video_out(4);
+    let got: Vec<(u8, u8, Rect)> = out.iter().map(|v| (v.slot, v.index, v.dst)).collect();
+    assert_eq!(
+        got,
+        [(0, 0, Rect::new(at.x, at.y + 100, 316, 178)), (1, 8, Rect::new(at.x + 324, at.y + 100, 316, 178))]
+    );
+    let px = |r: &Raw, x: i32, y: i32| r.fb.pixel(x, y).unwrap();
+    assert_eq!(px(&r, at.x + 10, at.y + 150), 0x8000_0000);
+    assert_eq!(px(&r, at.x + 400, at.y + 150), 0x8000_0000);
+    assert_eq!(px(&r, at.x + 320, at.y + 150) >> 24, 0xff, "the gap is opaque");
+    // At most `max` planes: the top-most slots of the top-most window first.
+    assert_eq!(r.eng.video_out(1).iter().map(|v| v.slot).collect::<Vec<_>>(), [1]);
+    // Hiding one slot keeps the other; a new picture in a slot keeps its place.
+    r.req(c, Request::VideoShow { window: 1, slot: 0, index: 0, area: vibe_proto::Rect::new(0, 0, 0, 0), crop });
+    r.req(c, Request::VideoShow { window: 1, slot: 1, index: 9, area: right, crop });
+    r.frame();
+    assert_eq!(r.eng.video_out(4).iter().map(|v| (v.slot, v.index)).collect::<Vec<_>>(), [(1, 9)]);
+    // Stop forgets them all.
+    r.req(c, Request::VideoShow { window: 1, slot: 0, index: 1, area: left, crop });
+    r.req(c, Request::VideoStop { window: 1 });
+    r.frame();
+    assert!(r.eng.video_out(4).is_empty());
+    // Several videos follow a mode change scaled with the window (not each letterboxed in
+    // the whole content, which a single player's video gets).
+    r.req(c, Request::VideoShow { window: 1, slot: 0, index: 0, area: left, crop });
+    r.req(c, Request::VideoShow { window: 1, slot: 1, index: 8, area: right, crop });
+    r.req(c, Request::SetFullscreen { window: 1, on: true });
+    r.frame();
+    let d: Vec<Rect> = r.eng.video_out(4).iter().map(|v| v.dst).collect();
+    assert_eq!(d.len(), 2);
+    assert!(d[0].right() <= d[1].x && d[0].w > 316 && d[1].w > 316, "{d:?}");
 }

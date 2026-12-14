@@ -108,6 +108,28 @@ const fn dispstat_euflow(chan: usize) -> u32 {
 /// An unscaled plane: control, position 0, position 2, context, pointer, context, pitch.
 const PLANE_WORDS: usize = 7;
 
+/// The BCM2711's HVS5 (Raspberry Pi 4): list memory further up, the channel's width in bits
+/// 28:16, and planes of 8 words (control 0, position 0, control 2 with the alpha, source size,
+/// context, pointer, pointer context, pitch); unity and pixel order elsewhere in control 0. The
+/// values are those the Pi 4's firmware writes for its own framebuffer (read over JTAG).
+mod gen5 {
+    pub const DLIST_START: usize = 0x4000;
+    pub const PLANE_WORDS: u32 = 8;
+    pub const CTL0_UNITY: u32 = 1 << 15;
+    /// Pixel order and alpha/RGB expansion for our `0xAARRGGBB` pixels.
+    pub const CTL0_ORDER_RGBA: u32 = 0x5800;
+    pub const CTL2_ALPHA_FIXED: u32 = 1 << 30;
+    pub const CTL2_ALPHA_PREMULT: u32 = 1 << 29;
+    /// The plane's own alpha (12 bits at 15:4), opaque.
+    pub const CTL2_ALPHA_OPAQUE: u32 = 0xfff << 4;
+}
+
+/// Room for the biggest screen plane (the HVS5's).
+const SCREEN_WORDS_MAX: usize = 8;
+
+/// PixelValve control: enabled.
+const PV_CONTROL: usize = 0x00;
+const PV_CONTROL_EN: u32 = 1 << 0;
 /// PixelValve interrupt enable/status, and the vertical front porch start.
 const PV_INTEN: usize = 0x24;
 const PV_INTSTAT: usize = 0x28;
@@ -131,7 +153,7 @@ struct State {
     /// The HVS channel, the firmware's plane words (pointer and contexts replaced when used),
     /// the buffers' bus addresses and the mode: they change with the mode.
     chan: usize,
-    plane: [u32; PLANE_WORDS],
+    plane: [u32; SCREEN_WORDS_MAX],
     bus: [u32; 2],
     mode: ModeInfo,
     /// A mode switch is under way: lists are left alone (the firmware owns the channel).
@@ -175,6 +197,10 @@ struct Cursor {
 
 pub struct Hvs {
     hvs: MmioRegion,
+    /// The Pi 4's HVS5 (plane layout, list memory, channel size), and where its list memory
+    /// starts.
+    hvs5: bool,
+    dlist: usize,
     pv: MmioRegion,
     /// What clients draw into (cacheable RAM); replaced by a mode switch (the old one stays
     /// valid while mapped).
@@ -225,12 +251,16 @@ pub fn register(mode: ModeInfo) -> bool {
 
 /// The enabled HVS channel showing `w x h` (the firmware may take a moment after a timing
 /// change: look for a second).
-fn find_channel(hvs: &MmioRegion, w: u32, h: u32) -> Option<usize> {
-    let size = (w << 12) | h;
+fn find_channel(hvs: &MmioRegion, w: u32, h: u32, hvs5: bool) -> Option<usize> {
+    let (size, mask) = if hvs5 {
+        ((w << 16) | h, 0x1fff_0fff)
+    } else {
+        ((w << 12) | h, 0x00ff_ffff)
+    };
     for _ in 0..50 {
         if let Some(c) = (0..3).find(|&c| {
             let ctrl = hvs.read32(dispctrl(c));
-            ctrl & DISPCTRL_ENABLE != 0 && ctrl & 0x00ff_ffff == size
+            ctrl & DISPCTRL_ENABLE != 0 && ctrl & mask == size
         }) {
             return Some(c);
         }
@@ -241,7 +271,23 @@ fn find_channel(hvs: &MmioRegion, w: u32, h: u32) -> Option<usize> {
 
 /// The plane words of an opaque, unscaled RGBA8888 plane of `mode` at the top left (the layout
 /// the firmware uses for its own framebuffer on this board: pixel order and alpha as there).
-fn screen_plane(mode: ModeInfo) -> [u32; PLANE_WORDS] {
+fn screen_plane(mode: ModeInfo, hvs5: bool) -> [u32; SCREEN_WORDS_MAX] {
+    if hvs5 {
+        return [
+            CTL0_VALID
+                | gen5::PLANE_WORDS << CTL0_SIZE_SHIFT
+                | gen5::CTL0_UNITY
+                | gen5::CTL0_ORDER_RGBA
+                | FORMAT_RGBA8888,
+            0,
+            gen5::CTL2_ALPHA_FIXED | gen5::CTL2_ALPHA_OPAQUE,
+            (mode.height << 16) | mode.width,
+            CONTEXT,
+            0,
+            CONTEXT,
+            mode.stride,
+        ];
+    }
     [
         CTL0_VALID
             | (PLANE_WORDS as u32) << CTL0_SIZE_SHIFT
@@ -254,21 +300,73 @@ fn screen_plane(mode: ModeInfo) -> [u32; PLANE_WORDS] {
         0,
         CONTEXT,
         mode.stride,
+        0,
     ]
+}
+
+/// Whether PixelValve `pv` runs `w x h`. The BCM2711's HDMI PixelValves move two pixels a
+/// clock: their active width is half the screen's.
+fn pv_shows(pv: &MmioRegion, w: u32, h: u32, hvs5: bool) -> bool {
+    let (pw, ph) = (pv.read32(PV_HORZB) & 0xffff, pv.read32(PV_VERTB) & 0xffff);
+    ph == h && (pw == w || (hvs5 && pw * 2 == w))
+}
+
+/// The HVS node: the Pi 2/3's (`brcm,bcm2835-hvs`) or the Pi 4's HVS5 (`brcm,bcm2711-hvs`).
+fn hvs_node<'a>(fdt: &'a vibe_fdt::Fdt<'a>) -> Option<dtb::Node<'a>> {
+    fdt.find_compatible("brcm,bcm2835-hvs")
+        .next()
+        .or_else(|| fdt.find_compatible("brcm,bcm2711-hvs").next())
+}
+
+/// The PixelValve that runs the screen and its interrupt: the Pi 3's PixelValve 2 (HDMI);
+/// on the Pi 4 the enabled one of PixelValve 2 (HDMI0) and 4 (HDMI1) whose active size is
+/// the screen's.
+fn find_pixelvalve(
+    fdt: &vibe_fdt::Fdt<'_>,
+    hvs5: bool,
+    w: u32,
+    h: u32,
+) -> Result<(MmioRegion, dtb::IrqSpec), &'static str> {
+    let names: &[&str] = if hvs5 {
+        &["brcm,bcm2711-pixelvalve2", "brcm,bcm2711-pixelvalve4"]
+    } else {
+        &["brcm,bcm2835-pixelvalve2"]
+    };
+    for name in names {
+        let Some(node) = fdt.find_compatible(name).next() else {
+            continue;
+        };
+        let (Some((pa, _)), Some(irq)) = (
+            fdt.translate_reg(&node).next(),
+            dtb::irq_spec(fdt, &node, 0),
+        ) else {
+            continue;
+        };
+        let pv = crate::mm::ioremap(pa as usize, 0x100).map_err(|_| "cannot map PixelValve")?;
+        if !hvs5 || (pv.read32(PV_CONTROL) & PV_CONTROL_EN != 0 && pv_shows(&pv, w, h, hvs5)) {
+            if hvs5 {
+                // Which HDMI port the screen is on: where the sound goes (`vibe_rt::audio`).
+                let port = if name.ends_with('4') { "1" } else { "0" };
+                crate::hwinfo::set("display.hdmi_port", port);
+            }
+            return Ok((pv, irq));
+        }
+    }
+    Err("no PixelValve running the screen")
 }
 
 /// The bus address the HVS reads RAM at `pa` through.
 fn bus_of(pa: u64) -> Option<u32> {
     let fdt = dtb::get();
-    let node = fdt.find_compatible("brcm,bcm2835-hvs").next()?;
+    let node = hvs_node(fdt)?;
     dtb::dma_address(fdt, &node, pa).and_then(|b| u32::try_from(b).ok())
 }
 
 /// Two scanout buffers of `mode` in RAM (zeroed and written back to memory) and their bus
 /// addresses.
 fn ram_buffers(mode: ModeInfo) -> Option<([Framebuffer; 2], [u32; 2])> {
-    let a = Framebuffer::new(mode.width, mode.height, mode.format)?;
-    let b = Framebuffer::new(mode.width, mode.height, mode.format)?;
+    let a = Framebuffer::new_dma(mode.width, mode.height, mode.format)?;
+    let b = Framebuffer::new_dma(mode.width, mode.height, mode.format)?;
     let buses = [
         bus_of(a.phys_base().as_usize() as u64)?,
         bus_of(b.phys_base().as_usize() as u64)?,
@@ -285,37 +383,27 @@ impl Hvs {
         // `status` deliberately not checked: the firmware's tree says "disabled" for the HVS
         // and PixelValve 2 (they are Linux's vc4 driver's to take; the firmware drives the
         // display without it). Only a Pi's tree has these compatibles.
-        let hvs_node = fdt
-            .find_compatible("brcm,bcm2835-hvs")
-            .next()
-            .ok_or("no HVS in the device tree")?;
-        let pv_node = fdt
-            .find_compatible("brcm,bcm2835-pixelvalve2")
-            .next()
-            .ok_or("no PixelValve 2 in the device tree")?;
+        let hvs_node = hvs_node(fdt).ok_or("no HVS in the device tree")?;
+        let hvs5 = hvs_node.is_compatible("brcm,bcm2711-hvs");
+        let dlist = if hvs5 { gen5::DLIST_START } else { DLIST_START };
         let (hvs_pa, _) = fdt
             .translate_reg(&hvs_node)
             .next()
             .ok_or("HVS without reg")?;
-        let (pv_pa, _) = fdt
-            .translate_reg(&pv_node)
-            .next()
-            .ok_or("PixelValve without reg")?;
-        let pv_irq = dtb::irq_spec(fdt, &pv_node, 0).ok_or("PixelValve without interrupt")?;
-        let hvs = crate::mm::ioremap(hvs_pa as usize, DLIST_START + DLIST_WORDS as usize * 4)
+        let hvs = crate::mm::ioremap(hvs_pa as usize, dlist + DLIST_WORDS as usize * 4)
             .map_err(|_| "cannot map the HVS")?;
-        let pv = crate::mm::ioremap(pv_pa as usize, 0x100).map_err(|_| "cannot map PixelValve")?;
-        let chan = find_channel(&hvs, mode.width, mode.height)
+        let (pv, pv_irq) = find_pixelvalve(fdt, hvs5, mode.width, mode.height)?;
+        let chan = find_channel(&hvs, mode.width, mode.height, hvs5)
             .ok_or("no enabled HVS channel of the screen's size")?;
-        let plane = screen_plane(mode);
+        let plane = screen_plane(mode, hvs5);
 
         let shadow = Framebuffer::new(mode.width, mode.height, mode.format)
             .ok_or("no memory for the shadow framebuffer")?;
         let (scanout, bus) = ram_buffers(mode).ok_or("no memory for the scanout buffers")?;
         let pages = CURSOR_BYTES.div_ceil(crate::mm::PAGE_SIZE);
         let cursor_img = [
-            PhysPages::zeroed(pages).ok_or("no memory for the cursor")?,
-            PhysPages::zeroed(pages).ok_or("no memory for the cursor")?,
+            PhysPages::zeroed_dma(pages).ok_or("no memory for the cursor")?,
+            PhysPages::zeroed_dma(pages).ok_or("no memory for the cursor")?,
         ];
         let dma = |pa: u64| -> Result<u32, &'static str> {
             dtb::dma_address(fdt, &hvs_node, pa)
@@ -351,6 +439,8 @@ impl Hvs {
 
         let h = Hvs {
             hvs,
+            hvs5,
+            dlist,
             pv,
             shadow: SpinLock::new(Arc::new(shadow)),
             scanout: Mutex::new(scanout),
@@ -391,12 +481,12 @@ impl Hvs {
         // Both buffers start black, as the shadow: nothing to catch up on.
         h.pv.write32(PV_INTEN, 0);
         h.pv.write32(PV_INTSTAT, 0xffff_ffff);
-        if irq::register_spec(pv_irq, vblank_irq, 0).is_err() {
+        // Shared on the Pi 4 (PixelValves 1 and 4 have one line); the handler reads its own.
+        if irq::register_shared(pv_irq, vblank_irq, 0).is_err() {
             return Err("PixelValve interrupt taken");
         }
         for (i, w) in video::filter_kernel().iter().enumerate() {
-            h.hvs
-                .write32(DLIST_START + (FILTER_AT as usize + i) * 4, *w);
+            h.hvs.write32(dlist + (FILTER_AT as usize + i) * 4, *w);
         }
         // Our own list for the same picture, so everything from now on is ours.
         {
@@ -423,7 +513,14 @@ impl Hvs {
                 names.join(" ")
             }
         );
-        crate::hwinfo::set("display.engine", "HVS (page flips, hardware cursor)");
+        crate::hwinfo::set(
+            "display.engine",
+            if hvs5 {
+                "HVS5 (page flips, hardware cursor)"
+            } else {
+                "HVS (page flips, hardware cursor)"
+            },
+        );
         Ok(h)
     }
 
@@ -455,12 +552,12 @@ impl Hvs {
         let p = st.plane;
         // Planes under the screen bottom to top, each with its line memory (the list keeps
         // room for the screen, the cursor and the end: planes that would not fit are left out).
-        let room = SLOT_WORDS as usize - 2 * PLANE_WORDS - 1;
+        let room = SLOT_WORDS as usize - 2 * SCREEN_WORDS_MAX - 1;
         let video = st.video.iter().any(|(p, _)| !p.above);
         let mut used = 0;
         let mut dropped = 0;
         for (pic, lbm) in st.video.iter().filter(|(p, _)| !p.above) {
-            let words = video::plane(pic, FILTER_AT, *lbm);
+            let words = video::plane(pic, FILTER_AT, *lbm, self.hvs5);
             if used + words.len() > room {
                 dropped += 1;
                 continue;
@@ -471,20 +568,32 @@ impl Hvs {
             }
         }
         // Planes over it (windows animating) are pushed after the screen.
-        push(p[0]);
-        push(p[1]);
-        // Over video planes the screen blends with its own (premultiplied) alpha.
-        push(if video {
-            (p[2] & !POS2_ALPHA_MODE_MASK) | POS2_ALPHA_PREMULT
+        if self.hvs5 {
+            for (i, v) in p.iter().enumerate() {
+                push(match i {
+                    // Over video planes the screen blends with its own (premultiplied)
+                    // alpha: the pipeline's alpha mode.
+                    2 if video => gen5::CTL2_ALPHA_PREMULT | gen5::CTL2_ALPHA_OPAQUE,
+                    5 => st.bus[buf],
+                    _ => *v,
+                });
+            }
         } else {
-            p[2]
-        });
-        push(CONTEXT);
-        push(st.bus[buf]);
-        push(CONTEXT);
-        push(p[6]);
+            push(p[0]);
+            push(p[1]);
+            // Over video planes the screen blends with its own (premultiplied) alpha.
+            push(if video {
+                (p[2] & !POS2_ALPHA_MODE_MASK) | POS2_ALPHA_PREMULT
+            } else {
+                p[2]
+            });
+            push(CONTEXT);
+            push(st.bus[buf]);
+            push(CONTEXT);
+            push(p[6]);
+        }
         for (pic, lbm) in st.video.iter().filter(|(p, _)| p.above) {
-            let words = video::plane(pic, FILTER_AT, *lbm);
+            let words = video::plane(pic, FILTER_AT, *lbm, self.hvs5);
             if used + words.len() > room {
                 dropped += 1;
                 continue;
@@ -498,7 +607,21 @@ impl Hvs {
             st.overflow_logged = true;
             warn!("hvs: {} planes left out: the display list is full", dropped);
         }
-        if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height) {
+        if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height)
+            && self.hvs5
+        {
+            // Per-pixel alpha, premultiplied (the pipeline's alpha: mode 0), the plane opaque.
+            push(p[0]);
+            push((c.y << 16) | c.x);
+            push(gen5::CTL2_ALPHA_PREMULT | gen5::CTL2_ALPHA_OPAQUE);
+            push((c.h << 16) | c.w);
+            push(CONTEXT);
+            push(
+                self.cursor_bus[st.cursor.img].wrapping_add((c.src_y * CURSOR_SIZE + c.src_x) * 4),
+            );
+            push(CONTEXT);
+            push(CURSOR_SIZE * 4);
+        } else if let Some(c) = cursor_plane(&st.cursor, st.mode.width, st.mode.height) {
             push(p[0]);
             push((0xff << 24) | (c.y << 12) | c.x);
             // Per-pixel alpha, premultiplied (the system's pixel format).
@@ -518,13 +641,17 @@ impl Hvs {
         push(CTL0_END);
         let off = Self::slot_offset(slot);
         for (i, v) in w[..n].iter().enumerate() {
-            self.hvs.write32(DLIST_START + (off as usize + i) * 4, *v);
+            self.hvs.write32(self.dlist + (off as usize + i) * 4, *v);
         }
         dsb_sy();
         st.slot_buf[slot] = buf;
+        // Under video planes the background is filled black (the screen plane above is no
+        // longer opaque). The HVS5's firmware fills it already: kept as it is without video.
         let bk = self.hvs.read32(dispbkgnd(chan));
         let fill = if video {
             (bk | DISPBKGND_FILL) & !0x00ff_ffff
+        } else if self.hvs5 {
+            bk
         } else {
             bk & !DISPBKGND_FILL
         };
@@ -626,11 +753,11 @@ impl Hvs {
         let fresh = Framebuffer::new(w, h, mode.format).ok_or(DisplayError::NoMemory)?;
         let (bufs, bus) = ram_buffers(mode).ok_or(DisplayError::NoMemory)?;
         super::bcm2835_fb::set_timing(t).map_err(|_| DisplayError::Device)?;
-        let chan = find_channel(&self.hvs, w, h).ok_or(DisplayError::Device)?;
+        let chan = find_channel(&self.hvs, w, h, self.hvs5).ok_or(DisplayError::Device)?;
         // The firmware's timing on the display hardware (it answers without a status).
-        let pv_h = self.pv.read32(PV_HORZB) & 0xffff;
-        let pv_v = self.pv.read32(PV_VERTB) & 0xffff;
-        if (pv_h, pv_v) != (w, h) {
+        if !pv_shows(&self.pv, w, h, self.hvs5) {
+            let pv_h = self.pv.read32(PV_HORZB) & 0xffff;
+            let pv_v = self.pv.read32(PV_VERTB) & 0xffff;
             warn!(
                 "hvs: asked for {}x{}, the display runs {}x{}: the firmware refused the timing",
                 w, h, pv_h, pv_v
@@ -642,7 +769,7 @@ impl Hvs {
         *self.timing.lock() = Some(*t);
         let mut st = self.st.lock();
         st.chan = chan;
-        st.plane = screen_plane(mode);
+        st.plane = screen_plane(mode, self.hvs5);
         st.bus = bus;
         st.mode = mode;
         st.front = 0;
@@ -669,7 +796,7 @@ impl Hvs {
         if super::bcm2835_fb::set_timing(&t).is_err() {
             return false;
         }
-        let Some(chan) = find_channel(&self.hvs, t.width as u32, t.height as u32) else {
+        let Some(chan) = find_channel(&self.hvs, t.width as u32, t.height as u32, self.hvs5) else {
             return false;
         };
         let mut st = self.st.lock();
@@ -689,6 +816,11 @@ mod video {
     use crate::drivers::display::VideoPicture;
 
     const FORMAT_YUV420_3PLANE: u32 = 8;
+    /// SAND pictures: 8-bit (two planes, 128-byte columns: the "H264" format), 10-bit (P030).
+    const FORMAT_SAND8: u32 = 12;
+    const FORMAT_SAND10: u32 = 17;
+    /// Control 0's tiling field (bits 21:20): 128-byte columns.
+    const CTL0_TILING_128B: u32 = 2 << 20;
     /// RGBA expansion by rounding, pixel order X-Y-Cb-Cr.
     const CTL0_EXPAND_ROUND: u32 = 3 << 11;
     const SCL0_SHIFT: u32 = 5;
@@ -773,45 +905,107 @@ mod video {
 
     /// An ARGB plane's line memory (0: no vertical scaling): a line of what the horizontal
     /// scaler reads, 8 words a pixel with trapezoidal vertical scaling, else 16 (Linux).
-    fn argb_lbm(p: &VideoPicture, c: &Channel) -> u32 {
+    fn argb_lbm(p: &VideoPicture, c: &Channel, hvs5: bool) -> u32 {
         if c.y == Scaling::None {
             return 0;
         }
         let per_line = if c.x == Scaling::Tpz { p.dst.w } else { p.src.w };
         let mult = if c.y == Scaling::Tpz { 8 } else { 16 };
-        ((per_line * mult).div_ceil(64) * 64 / 2).div_ceil(32) * 32
+        lbm_round(per_line * mult, hvs5)
     }
 
-    /// Mixes the plane's own alpha with the pixels' (`POS2`).
+    /// Line memory words for `bytes` of a line: in 64-byte steps, 2 pixels a word, allocations
+    /// of 32 words (the Pi 3's HVS); in 128-byte steps, 4 pixels a word, allocations of 64
+    /// words on the HVS5 (Linux's `vc4_lbm_size`).
+    fn lbm_round(bytes: u32, hvs5: bool) -> u32 {
+        if hvs5 {
+            (bytes.div_ceil(128) * 128 / 4).div_ceil(64) * 64
+        } else {
+            (bytes.div_ceil(64) * 64 / 2).div_ceil(32) * 32
+        }
+    }
+
+    /// The HVS5's plane head (Linux's `vc4_plane_mode_set`, generation 5): control 0 (unity in
+    /// bit 15, alpha and RGB expansion), position 0 (no alpha), control 2 (the alpha mode and
+    /// a 12-bit plane alpha), the scaled size unless unity, the source size, the context.
+    #[allow(clippy::too_many_arguments)]
+    fn head5(
+        w: &mut heapless_words::Words,
+        p: &VideoPicture,
+        format: u32,
+        order: u32,
+        unity: bool,
+        scl: (u32, u32),
+        ctl2: u32,
+    ) {
+        w.push(
+            CTL0_VALID
+                | order << 13
+                | format
+                | if unity { super::gen5::CTL0_UNITY } else { 0 }
+                | scl.0 << SCL0_SHIFT
+                | scl.1 << SCL1_SHIFT
+                | CTL0_ALPHA_EXPAND5
+                | CTL0_RGB_EXPAND5,
+        );
+        w.push(p.dst.y << 16 | p.dst.x);
+        w.push(ctl2);
+        if !unity {
+            w.push(p.dst.h << 16 | p.dst.w);
+        }
+        w.push(p.src.h << 16 | p.src.w);
+        w.push(CONTEXT);
+    }
+
+    const CTL0_ALPHA_EXPAND5: u32 = 1 << 12;
+    const CTL0_RGB_EXPAND5: u32 = 1 << 11;
+    /// HVS5 pixel orders: ARGB for our `0xAARRGGBB` words, X-Y-Cb-Cr for YUV.
+    const ORDER5_ARGB: u32 = 2;
+    const ORDER5_XYCBCR: u32 = 0;
+    /// A 12-bit HVS5 plane alpha from an 8-bit one, in control 2 (bits 15:4).
+    fn alpha12(a: u8) -> u32 {
+        ((a as u32 * 257) >> 4) << 4
+    }
+
+    /// Mixes the plane's own alpha with the pixels' (`POS2`; the HVS5's control 2).
     const POS2_ALPHA_MIX: u32 = 1 << 28;
+    const CTL2_ALPHA_MIX5: u32 = 1 << 28;
 
     /// An ARGB plane's words (premultiplied pixels, per-pixel alpha times `p.alpha`).
-    fn argb_plane(p: &VideoPicture, filter: u32, lbm: u32) -> heapless_words::Words {
+    fn argb_plane(p: &VideoPicture, filter: u32, lbm: u32, hvs5: bool) -> heapless_words::Words {
         let c = argb_channel(p);
         let unity = c.x == Scaling::None && c.y == Scaling::None;
         let scl = scl_field(c.x, c.y);
         let mut w = heapless_words::Words::new();
-        w.push(
-            CTL0_VALID
-                | FORMAT_RGBA8888
-                | CTL0_ORDER_RGBA
-                | if unity { CTL0_UNITY } else { 0 }
-                | scl << SCL0_SHIFT
-                | scl << SCL1_SHIFT,
-        );
-        w.push((p.alpha as u32) << 24 | p.dst.y << 12 | p.dst.x);
-        if !unity {
-            w.push(p.dst.h << 16 | p.dst.w);
+        if hvs5 {
+            // Per-pixel premultiplied alpha (pipeline mode), times the plane's when it is
+            // not opaque.
+            let mix = if p.alpha < 255 { CTL2_ALPHA_MIX5 } else { 0 };
+            let ctl2 = super::gen5::CTL2_ALPHA_PREMULT | mix | alpha12(p.alpha);
+            head5(&mut w, p, FORMAT_RGBA8888, ORDER5_ARGB, unity, (scl, scl), ctl2);
+        } else {
+            w.push(
+                CTL0_VALID
+                    | FORMAT_RGBA8888
+                    | CTL0_ORDER_RGBA
+                    | if unity { CTL0_UNITY } else { 0 }
+                    | scl << SCL0_SHIFT
+                    | scl << SCL1_SHIFT,
+            );
+            w.push((p.alpha as u32) << 24 | p.dst.y << 12 | p.dst.x);
+            if !unity {
+                w.push(p.dst.h << 16 | p.dst.w);
+            }
+            let mix = if p.alpha < 255 { POS2_ALPHA_MIX } else { 0 };
+            w.push(POS2_ALPHA_PREMULT | mix | p.src.h << 16 | p.src.w);
+            w.push(CONTEXT);
         }
-        let mix = if p.alpha < 255 { POS2_ALPHA_MIX } else { 0 };
-        w.push(POS2_ALPHA_PREMULT | mix | p.src.h << 16 | p.src.w);
-        w.push(CONTEXT);
         // Firmware memory, as `set_video` checked.
         let bus = p.buffer.vc().map_or(0, |b| b.bus);
         w.push(bus.wrapping_add(p.offsets[0] + p.src.y * p.pitches[0] + p.src.x * 4));
         w.push(CONTEXT);
         w.push(p.pitches[0] & 0xffff);
-        if argb_lbm(p, &c) > 0 {
+        if argb_lbm(p, &c, hvs5) > 0 {
             w.push(lbm);
         }
         if c.x == Scaling::Ppf {
@@ -843,7 +1037,7 @@ mod video {
     }
 
     /// Line buffer words the plane needs (0: no vertical scaling).
-    fn lbm_words(p: &VideoPicture, c: &[Channel; 2]) -> u32 {
+    fn lbm_words(p: &VideoPicture, c: &[Channel; 2], hvs5: bool) -> u32 {
         if c[0].y == Scaling::None && c[1].y == Scaling::None {
             return 0;
         }
@@ -852,7 +1046,30 @@ mod video {
         } else {
             p.src.w
         };
-        ((per_line * 16).div_ceil(64) * 64 / 2).div_ceil(32) * 32
+        lbm_round(per_line * 16, hvs5)
+    }
+
+    /// The HVS5's budget: bytes its planes may read in one output line's time (besides the
+    /// screen and the cursor). A plane reads its whole source while it draws its output lines,
+    /// so a small window over a big picture is the expensive case. Measured on the bench Pi 4
+    /// at 1920x1080 60 Hz, 1080p YUV videos in windows: two at about 2:1 (11.8 KB a line)
+    /// played steadily; three at 2:1 (17.7 KB) or two at 3.5..4:1 (21 KB) made HDMI drop out
+    /// over and over. (Linux does no load tracking for this generation.)
+    pub const HVS5_LINE_BYTES: u64 = 12_500;
+
+    /// What a plane reads per output line: a source line's bytes (YUV 4:2:0: 1.5 a pixel;
+    /// ARGB: 4) times the source lines per output line. Counted as if every plane shared the
+    /// same lines (windows side by side do).
+    pub fn line_bytes(p: &VideoPicture) -> u64 {
+        // Bytes per pixel, doubled (10-bit SAND: 4 bytes per 3 samples).
+        let bpp2 = if p.argb {
+            8
+        } else if p.sand == 10 {
+            4
+        } else {
+            3
+        };
+        p.src.w as u64 * bpp2 * p.src.h as u64 / (2 * p.dst.h.max(1) as u64)
     }
 
     /// Memory bus bytes per second the planes may read: 1.5 GiB/s (2 GiB/s is the hardware's
@@ -888,16 +1105,19 @@ mod video {
             let (w, h) = (w as u64, h as u64);
             bus += w * h * h.div_ceil(dst_h);
         }
+        if p.sand == 10 {
+            bus = bus * 4 / 3;
+        }
         let cycles = 3 * p.dst.w as u64 * p.dst.h as u64 / 2;
         (bus, cycles)
     }
 
     /// The line memory `p` needs (words).
-    pub fn lbm_need(p: &VideoPicture) -> u32 {
+    pub fn lbm_need(p: &VideoPicture, hvs5: bool) -> u32 {
         if p.argb {
-            return argb_lbm(p, &argb_channel(p));
+            return argb_lbm(p, &argb_channel(p), hvs5);
         }
-        lbm_words(p, &channels(p))
+        lbm_words(p, &channels(p), hvs5)
     }
 
     fn ppf(src: u32, dst: u32, chroma: bool) -> u32 {
@@ -924,41 +1144,70 @@ mod video {
     }
 
     /// The list words of the plane; `filter` is the kernel's word offset in list memory.
-    pub fn plane(p: &VideoPicture, filter: u32, lbm: u32) -> heapless_words::Words {
+    pub fn plane(p: &VideoPicture, filter: u32, lbm: u32, hvs5: bool) -> heapless_words::Words {
         if p.argb {
-            return argb_plane(p, filter, lbm);
+            return argb_plane(p, filter, lbm, hvs5);
         }
         let c = channels(p);
         let unity = c[0].x == Scaling::None && c[0].y == Scaling::None;
         let mut w = heapless_words::Words::new();
-        w.push(
-            CTL0_VALID
-                | CTL0_EXPAND_ROUND
-                | FORMAT_YUV420_3PLANE
-                | if unity { CTL0_UNITY } else { 0 }
-                | scl_field(c[1].x, c[1].y) << SCL0_SHIFT
-                | scl_field(c[0].x, c[0].y) << SCL1_SHIFT,
-        );
-        w.push(0xff << 24 | p.dst.y << 12 | p.dst.x);
-        if !unity {
-            w.push(p.dst.h << 16 | p.dst.w);
-        }
-        w.push(POS2_ALPHA_FIXED | p.src.h << 16 | p.src.w);
-        w.push(CONTEXT);
-        // `set_video` takes firmware buffers only (checked there).
-        let bus = p.buffer.vc().map_or(0, |b| b.bus);
-        for i in 0..3 {
-            let (x, y) = if i == 0 {
-                (p.src.x, p.src.y)
-            } else {
-                (p.src.x / 2, p.src.y / 2)
+        let scl = (scl_field(c[1].x, c[1].y), scl_field(c[0].x, c[0].y));
+        let planes = if p.sand != 0 { 2 } else { 3 };
+        if hvs5 {
+            // Opaque: the fixed alpha mode with the plane's alpha at its maximum.
+            let ctl2 = super::gen5::CTL2_ALPHA_FIXED | super::gen5::CTL2_ALPHA_OPAQUE;
+            let format = match p.sand {
+                8 => FORMAT_SAND8 | CTL0_TILING_128B,
+                10 => FORMAT_SAND10 | CTL0_TILING_128B,
+                _ => FORMAT_YUV420_3PLANE,
             };
-            w.push(bus.wrapping_add(p.offsets[i] + y * p.pitches[i] + x));
-        }
-        for _ in 0..3 {
+            head5(&mut w, p, format, ORDER5_XYCBCR, unity, scl, ctl2);
+        } else {
+            w.push(
+                CTL0_VALID
+                    | CTL0_EXPAND_ROUND
+                    | FORMAT_YUV420_3PLANE
+                    | if unity { CTL0_UNITY } else { 0 }
+                    | scl.0 << SCL0_SHIFT
+                    | scl.1 << SCL1_SHIFT,
+            );
+            w.push(0xff << 24 | p.dst.y << 12 | p.dst.x);
+            if !unity {
+                w.push(p.dst.h << 16 | p.dst.w);
+            }
+            w.push(POS2_ALPHA_FIXED | p.src.h << 16 | p.src.w);
             w.push(CONTEXT);
         }
-        for pitch in p.pitches {
+        // `set_video` takes firmware buffers only (checked there).
+        let bus = p.buffer.vc().map_or(0, |b| b.bus);
+        if p.sand != 0 {
+            // The first pixel shown (Linux's vc4): its column, its row, its place in the row
+            // (10-bit: the 128-bit word holding it, then which of its 12 samples).
+            let (sx, sy) = (p.src.x, p.src.y);
+            let (per_col, x_off) = if p.sand == 10 {
+                (96, (sx % 96) / 12 * 16 + (sx % 96) % 12)
+            } else {
+                (128, sx % 128)
+            };
+            let col = (sx / per_col) * p.pitches[0] * 128;
+            w.push(bus.wrapping_add(p.offsets[0] + col + sy * 128 + x_off));
+            let c_x = if p.sand == 10 { x_off } else { x_off & !1 };
+            w.push(bus.wrapping_add(p.offsets[1] + col + sy / 2 * 128 + c_x));
+        } else {
+            for i in 0..3 {
+                let (x, y) = if i == 0 {
+                    (p.src.x, p.src.y)
+                } else {
+                    (p.src.x / 2, p.src.y / 2)
+                };
+                w.push(bus.wrapping_add(p.offsets[i] + y * p.pitches[i] + x));
+            }
+        }
+        for _ in 0..planes {
+            w.push(CONTEXT);
+        }
+        // SAND: both pitch words are the column height.
+        for pitch in &p.pitches[..planes] {
             w.push(pitch & 0xffff);
         }
         // Limited-range YCbCr to RGB (the matrices Linux's vc4 driver programs).
@@ -971,7 +1220,7 @@ mod video {
             w.push(0xe733_04a8);
             w.push(0x0006_6604);
         }
-        if lbm_words(p, &c) > 0 {
+        if lbm_words(p, &c, hvs5) > 0 {
             w.push(lbm);
         }
         let mut any_ppf = false;
@@ -1155,7 +1404,11 @@ fn copy_rect(src: &Framebuffer, dst: &Framebuffer, r: Rect) {
 
 impl DisplayDevice for Hvs {
     fn name(&self) -> &'static str {
-        "bcm2835-hvs"
+        if self.hvs5 {
+            "bcm2711-hvs"
+        } else {
+            "bcm2835-hvs"
+        }
     }
 
     fn fixed_mode(&self) -> bool {
@@ -1334,8 +1587,15 @@ impl DisplayDevice for Hvs {
     }
 
     fn video_formats(&self) -> u32 {
-        use vibe_abi::display::{VIDEO_ARGB, VIDEO_I420, video_format_bit};
-        video_format_bit(VIDEO_I420) | video_format_bit(VIDEO_ARGB)
+        use vibe_abi::display::{
+            VIDEO_ARGB, VIDEO_I420, VIDEO_SAND8, VIDEO_SAND10, video_format_bit,
+        };
+        let sand = if self.hvs5 {
+            video_format_bit(VIDEO_SAND8) | video_format_bit(VIDEO_SAND10)
+        } else {
+            0
+        };
+        video_format_bit(VIDEO_I420) | video_format_bit(VIDEO_ARGB) | sand
     }
 
     fn video_memory(&self) -> super::display::MemoryKind {
@@ -1346,15 +1606,18 @@ impl DisplayDevice for Hvs {
         if pics.len() > vibe_abi::display::VIDEO_PLANES_MAX {
             return Err(DisplayError::InvalidArgument);
         }
-        // The HVS reads I420 and ARGB, from firmware memory only (the syscall layer checks
-        // this too).
+        // The HVS reads from firmware memory only (the syscall layer checks this too).
         if pics.iter().any(|p| p.buffer.vc().is_none()) {
             return Err(DisplayError::WrongMemory);
         }
-        if pics
-            .iter()
-            .any(|p| !p.argb && p.format != vibe_abi::display::VIDEO_I420)
-        {
+        // I420, ARGB and, on the HVS5 only, the SAND pictures of the Pi 4's HEVC block.
+        if pics.iter().any(|p| {
+            if p.sand != 0 {
+                !self.hvs5
+            } else {
+                !p.argb && p.format != vibe_abi::display::VIDEO_I420
+            }
+        }) {
             return Err(DisplayError::InvalidArgument);
         }
         // Under the screen, then over it (each group in the caller's order): the top of the
@@ -1389,21 +1652,30 @@ impl DisplayDevice for Hvs {
         let (mut bus, mut cycles) = video::screen_load(mode.width, mode.height);
         let mut placed = Vec::with_capacity(pics.len());
         let mut used = 0;
+        let mut line_bytes = 0;
         for p in pics.into_iter().rev() {
             if placed.len() >= cap {
                 break;
             }
-            let need = video::lbm_need(&p);
+            let need = video::lbm_need(&p, self.hvs5);
             let (b, c) = video::load(&p);
-            if used + need <= video::LBM_WORDS
-                && (bus + b) * hz <= video::MEMBUS_MAX
-                && (cycles + c) * hz <= video::HVS_CYCLES_MAX
-            {
-                placed.push((p, used));
-                used += need;
-                bus += b;
-                cycles += c;
+            // The HVS5 (Pi 4) by what its planes read per output line, calibrated on the board;
+            // the Pi 3's HVS by Linux's per-second estimate.
+            let fits = if self.hvs5 {
+                line_bytes + video::line_bytes(&p) <= video::HVS5_LINE_BYTES
+            } else {
+                (bus + b) * hz <= video::MEMBUS_MAX && (cycles + c) * hz <= video::HVS_CYCLES_MAX
+            };
+            if used + need > video::LBM_WORDS || !fits {
+                // The rest stay off too: the ones left out are always the lowest, which the
+                // compositor relies on (it draws them itself).
+                break;
             }
+            line_bytes += video::line_bytes(&p);
+            placed.push((p, used));
+            used += need;
+            bus += b;
+            cycles += c;
         }
         placed.reverse();
         let shown = placed.len();

@@ -59,7 +59,8 @@ const SOCSRAM_BANKX_PDA: u32 = 0x44;
 /// Cortex-R4 TCM: capabilities (bank counts) and per-bank size.
 const CR4_CAP: u32 = 0x04;
 const CR4_BANKIDX: u32 = 0x40;
-const CR4_BANKINFO: u32 = 0x48;
+/// Linux's `ARMCR4_BANKINFO` (0x48 read zero: every bank then counted as 8 KiB).
+const CR4_BANKINFO: u32 = 0x44;
 /// The 43430's RAM: 512 KiB at backplane address 0.
 const CM3_RAM_SIZE: u32 = 0x8_0000;
 /// SDIO core: host interrupt mask (the firmware's mailbox interrupts, bits 4..7).
@@ -283,6 +284,11 @@ impl Chip {
                 ID_4345 => 0x19_8000,
                 _ => return Err(SdioError::Unsupported),
             };
+            // Out of reset and halted before its registers are read (Linux sets the chip
+            // passive before `brcmf_chip_get_raminfo`): a core still in reset reads as no
+            // banks (the Pi 4's chip, which nothing has started).
+            let halted = self.read8(h, arm.wrap + AI_IOCTRL)? & CR4_IOCTL_CPUHALT;
+            self.ai_reset(h, arm, halted, CR4_IOCTL_CPUHALT, CR4_IOCTL_CPUHALT)?;
             let cap = self.read32(h, arm.base + CR4_CAP)?;
             let banks = (cap & 0xf) + ((cap >> 4) & 0xf);
             let mut size = 0u32;
@@ -574,7 +580,16 @@ impl Chip {
             sched::sleep(Duration::from_millis(5));
         }
         if !ht {
-            return Err("the HT clock never came (firmware not running?)".into());
+            // A running firmware replaces the NVRAM token with its shared area's address.
+            let last = self.read32(h, base + size - 4).unwrap_or(0);
+            let csr = h.cmd52_read(1, SBSDIO_FUNC1_CHIPCLKCSR).unwrap_or(0);
+            return Err(format!(
+                "the HT clock never came (CHIPCLKCSR {:#x}; RAM's last word {:#x}, the token was {:#x}: {})",
+                csr,
+                last,
+                token,
+                if last == token { "the firmware did not run" } else { "the firmware ran" }
+            ));
         }
         self.write32(h, self.sdio + SDIO_INT_HOST_MASK, I_HMB_SW_MASK)
             .map_err(e("host interrupt mask"))?;

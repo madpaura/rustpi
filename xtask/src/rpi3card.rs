@@ -2,7 +2,7 @@
 //! `rpi3-flash`): one image to write to a whole card, like Raspberry Pi OS's.
 //!
 //! Layout (MBR, 4 MiB aligned):
-//! * partition 1, FAT32 (type 0x0c, [`BOOT_MIB`]): the GPU firmware from `firmware/rpi3/boot`,
+//! * partition 1, FAT32 (type 0x0c, [`BOOT_MIB`]): the GPU firmware from `firmware/rpi/boot`,
 //!   `config.txt`, `cmdline.txt`, `kernel8.img`, `system.img`;
 //! * partition 2, the vibeOS data volume (type 0xda, [`DATA_MIB`] in the image, all zeros). At
 //!   first boot the kernel sees it blank and last, extends it to the end of the card
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Where partition 1 starts (sectors): 4 MiB, the erase-block alignment SD cards like.
-const BOOT_START: u32 = 8192;
+pub const BOOT_START: u32 = 8192;
 /// The boot partition's size. Its files take about 20 MiB; room for larger kernels and for
 /// files a user adds (a FAT32 volume of 512-byte clusters needs at least 33 MiB anyway).
 pub const BOOT_MIB: u32 = 128;
@@ -28,7 +28,7 @@ pub const DATA_MIB: u32 = 64;
 /// the network) the stick's: the same image boots from an SD card or a USB stick.
 pub const CMDLINE: &str = "deftheme=dark wallpaper=rustpi bootanim data=mmc0p2,sda2 bt=on";
 
-/// The boot firmware files, relative to `firmware/rpi3/boot`.
+/// The boot firmware files, relative to `firmware/rpi/boot`.
 pub const BOOT_FILES: [&str; 7] = [
     "bootcode.bin",
     "start.elf",
@@ -55,7 +55,7 @@ under LICENCE.broadcom.
 
 /// The firmware directory in the repository.
 pub fn firmware_dir(root: &Path) -> PathBuf {
-    root.join("firmware").join("rpi3")
+    root.join("firmware").join("rpi")
 }
 
 /// The card image's bytes.
@@ -68,14 +68,12 @@ pub fn image(
     program_usb_boot: bool,
 ) -> Result<Vec<u8>, String> {
     let boot_sectors = BOOT_MIB << 11;
-    let data_start = BOOT_START + boot_sectors;
-    let data_sectors = DATA_MIB << 11;
     let mut fat = crate::fat::Builder::new(boot_sectors as u64 * 512, BOOT_START, "RUSTPI");
     for f in BOOT_FILES {
         let p = boot_firmware.join(f);
         let d = std::fs::read(&p).map_err(|e| {
             format!(
-                "{}: {e} (the Pi's firmware is committed under firmware/rpi3: see its README.md)",
+                "{}: {e} (the Pi's firmware is committed under firmware/rpi: see its README.md)",
                 p.display()
             )
         })?;
@@ -97,11 +95,21 @@ pub fn image(
     fat.add("kernel8.img", kernel.to_vec())?;
     fat.add("system.img", system.to_vec())?;
     fat.add("README.txt", README_TXT.as_bytes().to_vec())?;
+    card(fat, b"RPi3")
+}
+
+/// The boot partition `fat` holds (FAT32 at [`BOOT_START`], [`BOOT_MIB`]) and a blank vibeOS
+/// data partition behind it (type 0xDA, [`DATA_MIB`], grown to the card's end at first boot),
+/// under an MBR with disk signature `signature`. Shared by the Pi 3 and Pi 4 cards.
+pub fn card(fat: crate::fat::Builder, signature: &[u8; 4]) -> Result<Vec<u8>, String> {
+    let boot_sectors = BOOT_MIB << 11;
+    let data_start = BOOT_START + boot_sectors;
+    let data_sectors = DATA_MIB << 11;
     let (vol, _) = fat.build()?;
     let total = (data_start + data_sectors) as usize * 512;
     let mut img = vec![0u8; total];
-    // Disk signature ("RPi3"), then the two entries, LBA only (CHS "beyond 8 GiB").
-    img[440..444].copy_from_slice(b"RPi3");
+    // Disk signature, then the two entries, LBA only (CHS "beyond 8 GiB").
+    img[440..444].copy_from_slice(signature);
     let mut entry = |i: usize, ty: u8, start: u32, len: u32| {
         let e = 446 + 16 * i;
         img[e + 1..e + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);

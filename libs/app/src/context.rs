@@ -69,8 +69,8 @@ pub(crate) struct Inner<M> {
     pub(crate) on_video: Option<Box<dyn FnMut(u32) -> M>>,
 }
 
-/// A picture's layout in its buffer ([`Context::video_buffer`]): I420 (the default) or NV12
-/// ([`VideoLayout::nv12`]).
+/// A picture's layout in its buffer ([`Context::video_buffer`]): I420, the HEVC block's SAND
+/// or NV12 ([`VideoLayout::nv12`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoLayout {
     pub width: u32,
@@ -80,12 +80,16 @@ pub struct VideoLayout {
     pub pitches: [u32; 3],
     /// BT.709 colours (HD video), else BT.601.
     pub bt709: bool,
+    /// `vibe_proto::VIDEO_I420` or `VIDEO_NV12` (planes at `offsets`, rows `pitches` apart) or
+    /// the HEVC block's SAND (`VIDEO_SAND8`/`VIDEO_SAND10`: chroma rows at `offsets[1]`, the
+    /// column height in `pitches[0]`).
+    pub format: u8,
 }
 
 impl VideoLayout {
     /// The layout of an NV12 picture: Y at `luma` with rows `luma_pitch` apart, the
-    /// interleaved CbCr plane at `chroma` with rows `chroma_pitch` apart. Give it to
-    /// [`Context::video_buffer_format`] with `vibe_proto::VIDEO_NV12`.
+    /// interleaved CbCr plane at `chroma` with rows `chroma_pitch` apart
+    /// (`vibe_proto::VIDEO_NV12`).
     pub const fn nv12(
         width: u32,
         height: u32,
@@ -99,6 +103,7 @@ impl VideoLayout {
             offsets: [luma, chroma, 0],
             pitches: [luma_pitch, chroma_pitch, 0],
             bt709,
+            format: vibe_proto::VIDEO_NV12,
         }
     }
 }
@@ -318,24 +323,20 @@ impl<M: Clone + 'static> Context<M> {
 
     /// Asks which picture formats the display's video plane takes; `f(formats)` goes to
     /// `update` when the compositor answers (bit `vibe_proto::video_format_bit(format)` for
-    /// each of `vibe_proto::VIDEO_I420`, `VIDEO_NV12`; 0: no video plane).
+    /// each of `vibe_proto::VIDEO_I420`, `VIDEO_SAND8`, `VIDEO_SAND10`, `VIDEO_NV12`; 0: no
+    /// video plane).
     pub fn video_formats(&self, f: impl FnMut(u32) -> M + 'static) {
         let mut i = self.inner.borrow_mut();
         i.on_video = Some(Box::new(f));
         i.outbox.push(Request::VideoQuery);
     }
 
-    /// Gives the compositor picture buffer number `index` for the window's video: a
-    /// `vibe_rt::vc::buffer` VMO (moved; keep a duplicate to go on using it) holding an I420
-    /// picture laid out as `layout`.
+    /// Gives the compositor picture buffer number `index` for the window's video: a VMO of
+    /// the kind the display takes (a `vibe_rt::vc::buffer` on the Raspberry Pi, physically
+    /// contiguous memory on the Amlogic boards; moved: keep a duplicate to go on using it)
+    /// holding a picture laid out as `layout`, in `layout.format`. A format the display does
+    /// not take ([`Context::video_formats`]) is refused by the compositor.
     pub fn video_buffer(&self, index: u8, vmo: vibe_rt::Handle, layout: VideoLayout) {
-        self.video_buffer_format(index, vmo, layout, vibe_proto::VIDEO_I420);
-    }
-
-    /// [`Context::video_buffer`] for a picture in `format` (`vibe_proto::VIDEO_I420` or
-    /// `VIDEO_NV12`) in a VMO of the kind the display takes (a `VC_BUFFER` on the Raspberry
-    /// Pi, physically contiguous memory on the Amlogic boards).
-    pub fn video_buffer_format(&self, index: u8, vmo: vibe_rt::Handle, layout: VideoLayout, format: u8) {
         let mut i = self.inner.borrow_mut();
         let window = i.window;
         let r = Request::VideoBuffer {
@@ -347,35 +348,50 @@ impl<M: Clone + 'static> Context<M> {
             offsets: layout.offsets,
             pitches: layout.pitches,
             bt709: layout.bt709,
-            format,
+            format: layout.format,
         };
         i.outbox_handles.push((r, vmo));
     }
 
     /// Shows buffer `index` scaled into `area` of the window (physical pixels, content
     /// coordinates), `crop` being the part of the picture: the compositor makes that area
-    /// transparent and the display shows the picture there, under the desktop.
+    /// transparent and the display shows the picture there, under the desktop. The window's
+    /// video slot 0 (see [`Context::video_show_in`]).
     pub fn video_show(&self, index: u8, area: vibe_gfx::Rect, crop: vibe_gfx::Rect) {
+        self.video_show_in(0, index, area, crop);
+    }
+
+    /// Like [`Context::video_show`] for the window's video `slot` (below
+    /// [`vibe_proto::MAX_VIDEO_SLOTS`]): a window shows several videos at once, each on its
+    /// own display plane (a camera wall). Buffer numbers are shared by all slots.
+    pub fn video_show_in(&self, slot: u8, index: u8, area: vibe_gfx::Rect, crop: vibe_gfx::Rect) {
         let mut i = self.inner.borrow_mut();
         let window = i.window;
         let p = |r: vibe_gfx::Rect| vibe_proto::Rect::new(r.x, r.y, r.w, r.h);
         i.outbox.push(Request::VideoShow {
             window,
+            slot,
             index,
             area: p(area),
             crop: p(crop),
         });
     }
 
-    /// Hides the window's video but keeps its buffers registered (a `VideoShow` with an empty
-    /// area): the window's own pixels show there again, for instance a dialog drawn over the
-    /// picture. The next [`Context::video_show`] brings the picture back.
+    /// Hides the window's video (slot 0) but keeps its buffers registered (a `VideoShow` with
+    /// an empty area): the window's own pixels show there again, for instance a dialog drawn
+    /// over the picture. The next [`Context::video_show`] brings the picture back.
     pub fn video_hide(&self) {
+        self.video_hide_in(0);
+    }
+
+    /// Like [`Context::video_hide`] for video `slot`.
+    pub fn video_hide_in(&self, slot: u8) {
         let mut i = self.inner.borrow_mut();
         let window = i.window;
         let r = vibe_proto::Rect::new(0, 0, 0, 0);
         i.outbox.push(Request::VideoShow {
             window,
+            slot,
             index: 0,
             area: r,
             crop: vibe_proto::Rect::new(0, 0, 1, 1),

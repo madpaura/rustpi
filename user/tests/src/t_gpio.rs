@@ -13,6 +13,7 @@ pub static TESTS: &[Test] = &[
     Test { name: "gpio::pins", f: pins },
     Test { name: "gpio::buses", f: buses },
     Test { name: "gpio::usb_serial", f: usb_serial },
+    Test { name: "hevc::refusals", f: hevc_refusals },
 ];
 
 /// USB serial adapters (`UART_OPEN` port 1 and up): none on `virt`; on QEMU `raspi3b` xtask
@@ -76,11 +77,61 @@ fn buses() {
     use vibe_rt::i2c::I2c;
     use vibe_rt::pwm::Pwm;
     use vibe_rt::spi::Spi;
+    use vibe_rt::uart::Uart;
     if !gpio::available() {
         check!(matches!(I2c::open(), Err(Error::UNSUPPORTED)));
         check!(matches!(Spi::open(), Err(Error::UNSUPPORTED)));
         check!(matches!(Pwm::open(0), Err(Error::UNSUPPORTED)));
+        check!(matches!(I2c::open_bus(3), Err(Error::UNSUPPORTED)));
+        check!(matches!(Spi::open_bus(6), Err(Error::UNSUPPORTED)));
+        check!(matches!(Uart::open_header(2, 9600), Err(Error::UNSUPPORTED)));
         return;
+    }
+    // A bus that exists on no Pi: INVALID, or UNSUPPORTED where the tree has no such
+    // controller at all (QEMU `raspi3b`'s generated tree has no I2C or SPI).
+    let no_i2c = matches!(I2c::open().map(drop), Err(Error::UNSUPPORTED));
+    let no_spi = matches!(Spi::open().map(drop), Err(Error::UNSUPPORTED));
+    let missing = |none: bool| Some(if none { Error::UNSUPPORTED } else { Error::INVALID });
+    for n in [2, 7] {
+        let r = I2c::open_bus(n).err();
+        check!(r == missing(no_i2c), "I2C{}: {:?}", n, r);
+    }
+    let r = Spi::open_bus(1).err();
+    check!(r == missing(no_spi), "SPI1: {:?}", r);
+    for n in [0, 6] {
+        let r = Uart::open_header(n, 9600).err();
+        check!(r == Some(Error::INVALID), "UART{}: {:?}", n, r);
+    }
+    match I2c::open_bus(3) {
+        Ok(bus) => {
+            check!(matches!(I2c::open_bus(3), Err(Error::BUSY)));
+            check!(matches!(Pin::open(4), Err(Error::BUSY)));
+            check!(matches!(Uart::open_header(3, 9600), Err(Error::BUSY)));
+            check!(matches!(Spi::open_bus(4), Err(Error::BUSY)));
+            drop(bus);
+            check!(gpio::info(5).is_ok_and(|i| !i.reserved));
+        }
+        Err(e) => check!(Some(e) == missing(no_i2c), "I2C3: {:?}", e),
+    }
+    match Spi::open_bus(6) {
+        Ok(spi) => {
+            check!(matches!(Pin::open(18), Err(Error::BUSY)), "CE0 held");
+            check!(matches!(Pin::open(27), Err(Error::BUSY)), "CE1 held");
+            check!(matches!(Pin::open(20), Err(Error::BUSY)), "MOSI held");
+            drop(spi);
+            check!(gpio::info(18).is_ok_and(|i| !i.reserved));
+            check!(gpio::info(21).is_ok_and(|i| !i.reserved));
+        }
+        Err(e) => check!(Some(e) == missing(no_spi), "SPI6: {:?}", e),
+    }
+    match Uart::open_header(5, 9600) {
+        Ok(u) => {
+            check!(matches!(Uart::open_header(5, 9600), Err(Error::BUSY)));
+            check!(matches!(Pin::open(13), Err(Error::BUSY)));
+            drop(u);
+            check!(gpio::info(12).is_ok_and(|i| !i.reserved));
+        }
+        Err(e) => check!(e == Error::INVALID, "UART5: {:?}", e),
     }
     if let Ok(bus) = I2c::open() {
         check!(matches!(I2c::open(), Err(Error::BUSY)));
@@ -147,4 +198,31 @@ fn pins() {
     // Given back: free again, and another open works.
     check!(gpio::info(n).is_ok_and(|i| !i.owned));
     check!(Pin::open(n).is_ok());
+}
+
+/// The H.265 decoder (`HEVC_OPEN`): only the Raspberry Pi 4 has the block. Elsewhere it is
+/// `UNSUPPORTED` with the media right, `ACCESS` without; `HEVC_DECODE` on another kind of
+/// handle is `WRONG_TYPE`.
+fn hevc_refusals() {
+    use vibe_rt::abi::{hevc, rights};
+    use vibe_rt::handle::AsHandle;
+    let Some(res) = crate::t_polish::resource() else {
+        check!(false, "no resource handle");
+        return;
+    };
+    let Ok(plain) = res.duplicate(rights::BASIC) else {
+        check!(false, "duplicate the resource");
+        return;
+    };
+    check!(matches!(vibe_rt::hevc::Decoder::open(&plain), Err(Error::ACCESS)));
+    let media = res.info().is_ok_and(|i| i.rights & rights::MEDIA != 0);
+    match vibe_rt::hevc::Decoder::open(res) {
+        Err(Error::UNSUPPORTED) if media => {}
+        Err(Error::ACCESS) if !media => {}
+        Ok(_) if media => vibe_rt::println!("utest hevc: a decoder block is here (a Raspberry Pi 4)"),
+        r => check!(false, "hevc_open (media right: {}): {:?}", media, r.err()),
+    }
+    let job = hevc::Job::default();
+    let r = vibe_rt::sys::hevc_decode(res.as_handle().raw(), &job);
+    check!(matches!(r, Err(Error::WRONG_TYPE)), "{:?}", r);
 }

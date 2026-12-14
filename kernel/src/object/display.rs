@@ -517,10 +517,11 @@ impl Display {
                     "display: video plane on: {}x{} {} picture at {}x{}+{}+{}",
                     w,
                     h,
-                    if f == dabi::VIDEO_NV12 {
-                        "NV12"
-                    } else {
-                        "I420"
+                    match f {
+                        dabi::VIDEO_NV12 => "NV12",
+                        dabi::VIDEO_SAND8 => "SAND8",
+                        dabi::VIDEO_SAND10 => "SAND10",
+                        _ => "I420",
                     },
                     d.w,
                     d.h,

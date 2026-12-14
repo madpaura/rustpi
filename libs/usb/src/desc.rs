@@ -338,6 +338,129 @@ impl HubDescriptor {
     }
 }
 
+/// The SuperSpeed hub descriptor (USB 3.2 10.15.2.1): the fields a host needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SsHubDescriptor {
+    pub ports: u8,
+    pub characteristics: u16,
+    pub power_on_to_good_2ms: u8,
+    /// DeviceRemovable for ports 1..15 (bit n = port n).
+    pub removable: u16,
+}
+
+impl SsHubDescriptor {
+    pub fn parse(b: &[u8]) -> Result<Self, DescError> {
+        check(b, 12, desc_type::SS_HUB)?;
+        // A SuperSpeed hub has at most 15 downstream ports.
+        if b[2] == 0 || b[2] > 15 {
+            return Err(DescError::BadLength);
+        }
+        Ok(SsHubDescriptor {
+            ports: b[2],
+            characteristics: le16(b, 3),
+            power_on_to_good_2ms: b[5],
+            removable: le16(b, 10) & !1,
+        })
+    }
+}
+
+/// A SuperSpeed hub port's link state (`wPortStatus` bits 5..8, USB 3.2 table 10-13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    U0,
+    U1,
+    U2,
+    U3,
+    Disabled,
+    RxDetect,
+    Inactive,
+    Polling,
+    Recovery,
+    HotReset,
+    Compliance,
+    Loopback,
+    Other(u8),
+}
+
+/// `GET_STATUS` of a SuperSpeed hub's port (USB 3.2 10.16.2.6.1): a different layout from a
+/// USB 2 hub's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SsPortStatus {
+    pub status: u16,
+    pub change: u16,
+}
+
+impl SsPortStatus {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < 4 {
+            return None;
+        }
+        Some(SsPortStatus {
+            status: le16(b, 0),
+            change: le16(b, 2),
+        })
+    }
+
+    pub fn connected(&self) -> bool {
+        self.status & 1 != 0
+    }
+    pub fn enabled(&self) -> bool {
+        self.status & 2 != 0
+    }
+    pub fn over_current(&self) -> bool {
+        self.status & 8 != 0
+    }
+    pub fn resetting(&self) -> bool {
+        self.status & 0x10 != 0
+    }
+    pub fn powered(&self) -> bool {
+        self.status & 0x200 != 0
+    }
+    pub fn link_state(&self) -> LinkState {
+        match (self.status >> 5) & 0xf {
+            0 => LinkState::U0,
+            1 => LinkState::U1,
+            2 => LinkState::U2,
+            3 => LinkState::U3,
+            4 => LinkState::Disabled,
+            5 => LinkState::RxDetect,
+            6 => LinkState::Inactive,
+            7 => LinkState::Polling,
+            8 => LinkState::Recovery,
+            9 => LinkState::HotReset,
+            0xa => LinkState::Compliance,
+            0xb => LinkState::Loopback,
+            x => LinkState::Other(x as u8),
+        }
+    }
+    /// The link failed and only a warm reset brings it back.
+    pub fn needs_warm_reset(&self) -> bool {
+        matches!(
+            self.link_state(),
+            LinkState::Inactive | LinkState::Compliance
+        )
+    }
+
+    pub fn connection_changed(&self) -> bool {
+        self.change & 1 != 0
+    }
+    pub fn over_current_changed(&self) -> bool {
+        self.change & 8 != 0
+    }
+    pub fn reset_changed(&self) -> bool {
+        self.change & 0x10 != 0
+    }
+    pub fn warm_reset_changed(&self) -> bool {
+        self.change & 0x20 != 0
+    }
+    pub fn link_state_changed(&self) -> bool {
+        self.change & 0x40 != 0
+    }
+    pub fn config_error_changed(&self) -> bool {
+        self.change & 0x80 != 0
+    }
+}
+
 /// `GET_STATUS` result for a hub port: current status and the change bits to acknowledge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PortStatus {

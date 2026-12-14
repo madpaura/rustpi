@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use super::DEFAULT_PRIORITY;
 use crate::arch::cpu;
-use crate::dtb::Node;
+use crate::dtb::{Fdt, Node};
 use crate::mm::{self, mmio::MmioRegion};
 use crate::percpu::{self, MAX_CPUS};
 use crate::sync::SpinLock;
@@ -48,8 +48,10 @@ pub struct GicV3 {
 }
 
 impl GicV3 {
-    pub fn new(node: &Node) -> Result<Self, &'static str> {
-        let mut reg = node.reg();
+    /// `node`'s registers through its buses' `ranges` (on the BCM2711 the GIC sits under `/soc`,
+    /// whose bus addresses are not physical ones).
+    pub fn new(fdt: &Fdt, node: &Node) -> Result<Self, &'static str> {
+        let mut reg = fdt.translate_reg(node);
         let (dpa, dlen) = reg.next().ok_or("GICv3: missing distributor reg")?;
         let (rpa, rlen) = reg.next().ok_or("GICv3: missing redistributor reg")?;
         let gicd = mm::ioremap(dpa as usize, dlen as usize).map_err(|_| "GICv3: ioremap GICD")?;

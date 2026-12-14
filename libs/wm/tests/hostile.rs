@@ -333,10 +333,16 @@ fn video_formats_are_answered_and_checked() {
     assert_eq!(errors(&r.take(c)), [ErrorCode::BadValue]);
     r.req(c, buf(77));
     assert_eq!(errors(&r.take(c)), [ErrorCode::BadValue]);
-    // The Raspberry Pi's call: an I420 plane.
+    // The Raspberry Pi's call: I420 and the HEVC block's SAND pictures, not NV12.
     r.eng.set_video_plane(true);
     r.req(c, Request::VideoQuery);
-    assert_eq!(video(&r.take(c)), Some((true, 1 << vibe_proto::VIDEO_I420)));
-    r.req(c, buf(vibe_proto::VIDEO_I420));
-    assert!(errors(&r.take(c)).is_empty());
+    let pi = [vibe_proto::VIDEO_I420, vibe_proto::VIDEO_SAND8, vibe_proto::VIDEO_SAND10];
+    let bits = pi.iter().fold(0, |f, &x| f | vibe_proto::video_format_bit(x));
+    assert_eq!(video(&r.take(c)), Some((true, bits)));
+    for f in pi {
+        r.req(c, buf(f));
+        assert!(errors(&r.take(c)).is_empty());
+    }
+    r.req(c, buf(vibe_proto::VIDEO_NV12));
+    assert_eq!(errors(&r.take(c)), [ErrorCode::BadValue]);
 }

@@ -27,7 +27,7 @@ use vibe_ui::*;
 use crate::errors;
 use crate::jobs::{self, Job, LoadState, SizeState, Waker};
 use crate::ops::{self, OpKind, OpState};
-use crate::places::{HOME, Places};
+use crate::places::{self, HOME, Places};
 use crate::view::{self, SIDEBAR_W, W};
 
 /// The text editor, by convention: `/bin/editor <path>`.
@@ -87,6 +87,12 @@ pub enum Msg {
     DeleteAnswer(Option<usize>),
     /// Desktop time zone and 12/24-hour clock changed.
     Clock(i32, bool),
+    /// A USB disk's volume was mounted or unmounted.
+    Media,
+    /// Eject the USB disk the current folder is on.
+    Eject,
+    /// Ask how to format the USB disk volume the current folder is on.
+    Format,
 }
 
 impl From<DialogMsg> for Msg {
@@ -159,6 +165,13 @@ enum Dialog {
         contains: WidgetId,
         job: Option<Arc<Job<SizeState>>>,
     },
+    /// Formatting a USB disk's volume (`/media/NAME`).
+    Format {
+        volume: String,
+        field: WidgetId,
+        kind: WidgetId,
+        error: WidgetId,
+    },
 }
 
 /// What is selected, by value.
@@ -195,6 +208,8 @@ pub struct Files {
     quit_after_op: bool,
     /// When the last load finished (ms): focus changes right after it need no refresh.
     loaded_at: u64,
+    /// Tells when USB disks come and go (`None`: the sidebar keeps what it had at start).
+    media: Option<fs::MediaWatch>,
 }
 
 fn now_ms() -> u64 {
@@ -268,7 +283,15 @@ impl Files {
             clock,
             quit_after_op: false,
             loaded_at: 0,
+            media: fs::MediaWatch::new().ok(),
         };
+        if let Some(w) = &f.media
+            && cx
+                .watch(w, vibe_rt::abi::signals::SIGNALED, |_| Msg::Media)
+                .is_err()
+        {
+            println!("files: cannot watch removable disks");
+        }
         if cx
             .watch(&f.rx, vibe_rt::abi::signals::READABLE, |_| Msg::Wake)
             .is_err()
@@ -410,7 +433,214 @@ impl Files {
             let _ = places;
             ui.set_selected(list, k);
         }
+        ui.set_visible(self.w.eject, places::volume_of(&self.cwd).is_some());
         self.volume(ui);
+    }
+
+    /// A USB disk's volume came or went: the sidebar follows, and a folder on a volume that
+    /// went away is left for the home folder.
+    fn media_changed(&mut self, ui: &mut Ui<Msg>) {
+        self.media_changed_quiet(ui);
+        if let Some(v) = places::volume_of(&self.cwd)
+            && !fs::exists(v)
+        {
+            let name = String::from(file_name(v));
+            self.leave(ui);
+            self.info(ui, &format!("{} was removed.", quoted(&name)), false);
+            return;
+        }
+        self.chrome(ui);
+    }
+
+    /// Re-reads the USB disks for the sidebar.
+    fn media_changed_quiet(&mut self, ui: &mut Ui<Msg>) {
+        if let Some(w) = &self.media {
+            let _ = w.clear();
+        }
+        let data = fs::metadata("/data").is_ok_and(|m| m.is_dir());
+        let locs = Places::locations(data);
+        let n = locs.0.len() as i32;
+        ui.set_list_model(self.w.locations, locs);
+        ui.set_height(self.w.locations, Some(32 * n));
+    }
+
+    /// Goes to the home folder (else the system's root).
+    fn leave(&mut self, ui: &mut Ui<Msg>) {
+        let to = if fs::exists(HOME) { HOME } else { "/" };
+        self.go(ui, String::from(to), true, Vec::new());
+    }
+
+    /// Asks for the new volume's name and filesystem before erasing it.
+    fn format_dialog(&mut self, ui: &mut Ui<Msg>) {
+        let Some(v) = places::volume_of(&self.cwd).map(String::from) else {
+            return;
+        };
+        if self.op.is_some() {
+            self.info(ui, "Wait for the operation in progress to finish first.", true);
+            return;
+        }
+        let name = String::from(file_name(&v));
+        // exFAT for large volumes (what they come with), FAT32 otherwise.
+        let big = fs::statfs(&v).is_ok_and(|s| s.total_bytes() > 32 << 30);
+        let initial = if fs::format_label_ok(fs::FormatKind::Fat, &name) {
+            name.clone()
+        } else {
+            String::from("USB DISK")
+        };
+        let (mut field, mut kind, mut error) = (WidgetId::NONE, WidgetId::NONE, WidgetId::NONE);
+        modal_card(ui, |b| {
+            b.column().spacing(2).children(|b| {
+                b.heading(&format!("Format {}", quoted(&name)));
+                b.caption("Everything on it will be erased. This cannot be undone.");
+            });
+            b.label("Name").small().dim();
+            b.text_field(&initial)
+                .on_submit(Msg::DialogOk)
+                .bind(&mut field);
+            b.segmented(&["FAT32", "exFAT"], if big { 1 } else { 0 })
+                .bind(&mut kind);
+            b.label("FAT32 works with nearly everything (files up to 4 GB); exFAT holds larger files.")
+                .small()
+                .dim()
+                .max_lines(3);
+            b.label("")
+                .small()
+                .tone(Tone::Danger)
+                .max_lines(2)
+                .bind(&mut error);
+            b.row().spacing(8).children(|b| {
+                b.spacer();
+                b.button("Cancel")
+                    .cancel_button()
+                    .on_click(Msg::DialogCancel);
+                b.button("Format")
+                    .destructive()
+                    .default_button()
+                    .on_click(Msg::DialogOk);
+            });
+        });
+        self.show_dialog(
+            ui,
+            Dialog::Format {
+                volume: v,
+                field,
+                kind,
+                error,
+            },
+        );
+        ui.focus(field);
+        let n = initial.len();
+        ui.select_text(field, 0..n);
+    }
+
+    fn format_ok(&mut self, ui: &mut Ui<Msg>) {
+        let Dialog::Format {
+            volume,
+            field,
+            kind,
+            error,
+        } = &self.dialog
+        else {
+            return;
+        };
+        let (volume, error) = (volume.clone(), *error);
+        let label = String::from(ui.text(*field).trim());
+        let k = if ui.selected(*kind) == Some(1) {
+            fs::FormatKind::ExFat
+        } else {
+            fs::FormatKind::Fat
+        };
+        if !fs::format_label_ok(k, &label) {
+            let why = if k == fs::FormatKind::Fat {
+                "A FAT32 name has up to 11 letters, digits or spaces (no accents)."
+            } else {
+                "An exFAT name has up to 11 characters, none of \" * / : < > ? \\ |."
+            };
+            ui.set_text(error, why);
+            return;
+        }
+        let old = String::from(file_name(&volume));
+        println!("files: formatting {} as {:?} \"{}\"", volume, k, label);
+        match fs::format(&volume, k, &label) {
+            Ok(()) => {
+                self.close_dialog(ui);
+                // Mounted again under its new name (FAT names are stored upper case).
+                let stored = if k == fs::FormatKind::Fat {
+                    label.to_ascii_uppercase()
+                } else {
+                    label.clone()
+                };
+                let new = join(fs::MEDIA, &stored);
+                self.media_changed_quiet(ui);
+                if fs::exists(&new) {
+                    self.go(ui, new, true, Vec::new());
+                } else {
+                    self.leave(ui);
+                }
+                self.info(
+                    ui,
+                    &format!("{} was formatted as {}.", quoted(&old), quoted(&stored)),
+                    false,
+                );
+            }
+            Err(e) => {
+                let msg = match e {
+                    Error::BUSY => String::from("A file on it is still open in a program: close it first."),
+                    Error::UNSUPPORTED => String::from("This disk also holds the data disk: it can\u{2019}t be formatted here."),
+                    Error::NO_SPACE => String::from("The disk is too small for this kind."),
+                    e => format!("Formatting failed: {}.", errors::reason(e)),
+                };
+                ui.set_text(error, &msg);
+            }
+        }
+    }
+
+    /// Ejects the USB disk the current folder is on.
+    fn eject(&mut self, ui: &mut Ui<Msg>) {
+        let Some(v) = places::volume_of(&self.cwd).map(String::from) else {
+            return;
+        };
+        if self.op.is_some() {
+            self.info(
+                ui,
+                "Wait for the operation in progress to finish (or cancel it), then eject.",
+                true,
+            );
+            return;
+        }
+        let name = String::from(file_name(&v));
+        match fs::eject(&v) {
+            Ok(()) => {
+                self.leave(ui);
+                self.info(
+                    ui,
+                    &format!("{} can be removed safely.", quoted(&name)),
+                    false,
+                );
+            }
+            Err(Error::BUSY) => self.info(
+                ui,
+                &format!(
+                    "A file on {} is still open in a program: close it, then eject again.",
+                    quoted(&name)
+                ),
+                true,
+            ),
+            Err(Error::NOT_FOUND) => self.media_changed(ui),
+            Err(Error::UNSUPPORTED) => self.info(
+                ui,
+                &format!(
+                    "The disk with {} also holds the data disk: power off before removing it.",
+                    quoted(&name)
+                ),
+                true,
+            ),
+            Err(e) => self.info(
+                ui,
+                &format!("{} could not be ejected: {}.", quoted(&name), errors::reason(e)),
+                true,
+            ),
+        }
     }
 
     /// Free space, read-only state.
@@ -866,6 +1096,12 @@ impl Files {
                 .shortcut("F5"),
             MenuItem::new("Folder Properties", Msg::Cmd(Cmd::FolderProperties)).icon(Icon::Info),
         ];
+        let mut items = items;
+        if places::volume_of(&self.cwd).is_some() {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new("Format\u{2026}", Msg::Format).enabled(self.op.is_none()));
+            items.push(MenuItem::new("Eject", Msg::Eject).icon(Icon::Eject));
+        }
         ui.popup_menu(at, items, None);
     }
 
@@ -900,7 +1136,7 @@ impl Files {
                         .filter(|(k, _)| list == self.w.locations || *k == 0)
                 {
                     items.push(
-                        MenuItem::new(pl.name, msg(k))
+                        MenuItem::new(&pl.name, msg(k))
                             .icon(pl.icon)
                             .enabled(pl.available),
                     );
@@ -2015,6 +2251,9 @@ impl App for Files {
             Msg::Header(c) => self.sort_by(ui, c),
             Msg::Key(k, m) => self.key(ui, k, m),
             Msg::Focus(true) => self.refresh_if_changed(ui),
+            Msg::Media => self.media_changed(ui),
+            Msg::Eject => self.eject(ui),
+            Msg::Format => self.format_dialog(ui),
             Msg::Focus(false) => {}
             Msg::Resized(s) => self.adapt(ui, s),
             Msg::Wake => {
@@ -2030,6 +2269,7 @@ impl App for Files {
             }
             Msg::DialogOk => match &self.dialog {
                 Dialog::Name { .. } => self.name_ok(ui),
+                Dialog::Format { .. } => self.format_ok(ui),
                 _ => self.close_dialog(ui),
             },
             Msg::Dialog(m) => self.dialogs.update(ui, m),

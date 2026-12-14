@@ -634,7 +634,7 @@ with Amlogic-based devices, outside the kernel image.** The licence grants no ri
 RustPi's use (loaded at run time by its own kernel from the system image, MIT-licensed code that
 does not make the files GPL-covered) fits these terms.
 
-What the RustPi equivalent of `firmware/rpi3/` would contain (for example `firmware/amlogic/`):
+What the RustPi equivalent of `firmware/rpi/` would contain (for example `firmware/amlogic/`):
 `meson/vdec/g12a_h264.bin` (and later `gxl_mpeg12.bin`, `sm1_vp9_mmu.bin`) unmodified; a copy of
 `LICENSE.amlogic_vdec`; a `README.md` table like the Pi's (file, what, source pinned to a
 linux-firmware tag, for example the `20261124` tag already pinned for the Pi, plus the

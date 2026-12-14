@@ -59,7 +59,7 @@ fn requests() -> Vec<Request> {
             offsets: [0, 1920 * 1088, 1920 * 1088 * 5 / 4],
             pitches: [1920, 960, 960],
             bt709: true,
-            format: VIDEO_I420,
+            format: VIDEO_SAND8,
         },
         Request::VideoBuffer {
             window: 3,
@@ -72,7 +72,8 @@ fn requests() -> Vec<Request> {
             bt709: false,
             format: VIDEO_NV12,
         },
-        Request::VideoShow { window: 3, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
+        Request::VideoShow { window: 3, slot: 0, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
+        Request::VideoShow { window: 3, slot: MAX_VIDEO_SLOTS - 1, index: MAX_VIDEO_BUFFERS - 1, area: Rect::new(4, 4, 640, 360), crop: Rect::new(0, 0, 1280, 720) },
         Request::VideoStop { window: 3 },
     ]
 }
@@ -522,12 +523,16 @@ fn video_buffer_index_and_handles_are_checked() {
     req.encode(&mut b, &mut h).unwrap();
     assert_eq!(h, [5]);
     assert_eq!(Request::decode(&b, &[]), Err(DecodeError::HandleCount));
-    // The first encoding (no format byte) is still I420; more than one byte after it is not.
-    let first = &b[..b.len() - 1];
-    assert_eq!(Request::decode(first, &h), Ok(req.clone()));
-    let mut nv12 = b.clone();
-    *nv12.last_mut().unwrap() = VIDEO_NV12;
-    assert!(matches!(Request::decode(&nv12, &h), Ok(Request::VideoBuffer { format: VIDEO_NV12, .. })));
+    // The format byte is part of the message: every format is taken, a number past them is not.
+    assert_eq!(Request::decode(&b[..b.len() - 1], &h), Err(DecodeError::Truncated));
+    for f in [VIDEO_I420, VIDEO_SAND8, VIDEO_SAND10, VIDEO_NV12] {
+        let mut m = b.clone();
+        *m.last_mut().unwrap() = f;
+        assert!(matches!(Request::decode(&m, &h), Ok(Request::VideoBuffer { format, .. }) if format == f));
+    }
+    let mut bad = b.clone();
+    *bad.last_mut().unwrap() = VIDEO_NV12 + 1;
+    assert_eq!(Request::decode(&bad, &h), Err(DecodeError::BadValue));
     let mut long = b.clone();
     long.push(0);
     assert_eq!(Request::decode(&long, &h), Err(DecodeError::TrailingBytes));
@@ -536,6 +541,13 @@ fn video_buffer_index_and_handles_are_checked() {
     let mut b = Vec::new();
     Request::VideoQuery.encode(&mut b, &mut h).unwrap();
     assert!(Request::decode(&b, &[1]).is_err());
+    // A slot past the limit is refused.
+    let mut b = Vec::new();
+    let show = Request::VideoShow { window: 1, slot: 0, index: 0, area: Rect::new(0, 0, 2, 2), crop: Rect::new(0, 0, 2, 2) };
+    show.encode(&mut b, &mut h).unwrap();
+    assert!(Request::decode(&b, &[]).is_ok());
+    b[6] = MAX_VIDEO_SLOTS;
+    assert_eq!(Request::decode(&b, &[]), Err(DecodeError::BadValue));
 }
 
 #[test]
@@ -547,7 +559,8 @@ fn video_support_first_encoding() {
     );
     assert_eq!(Event::decode(&[18, 0], &[]), Ok(Event::VideoSupport { ok: false, formats: 0 }));
     assert_eq!(Event::decode(&[18, 1, 4, 0, 0], &[]), Err(DecodeError::Truncated));
-    assert_eq!(video_format_bit(VIDEO_NV12), 32);
+    assert_eq!(video_format_bit(VIDEO_I420), 1);
+    assert_eq!(video_format_bit(VIDEO_NV12), 8);
     assert_eq!(video_format_bit(200), 0);
 }
 

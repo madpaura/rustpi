@@ -12,6 +12,7 @@
 pub mod addr;
 pub mod asid;
 pub mod buddy;
+pub mod dma;
 pub mod frame;
 pub mod heap;
 pub mod kpage;

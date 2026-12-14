@@ -215,6 +215,9 @@ fn video_picture(
     if v.format == dabi::VIDEO_ARGB {
         return argb_picture(v, buffer);
     }
+    if v.format == dabi::VIDEO_SAND8 || v.format == dabi::VIDEO_SAND10 {
+        return sand_picture(v, buffer);
+    }
     // Video (I420 or NV12, checked below) stays under the framebuffer, unfaded.
     if v.flags & !dabi::VIDEO_BT709 != 0 {
         return None;
@@ -259,12 +262,77 @@ fn video_picture(
         format: v.format,
         bt709: v.flags & dabi::VIDEO_BT709 != 0,
         argb: false,
+        sand: 0,
         above: false,
         alpha: 255,
         width: w,
         height: h,
         offsets: v.offsets,
         pitches: v.pitches,
+        src,
+        dst,
+    })
+}
+
+/// Checks a SAND `VideoPlane` (the HEVC block's pictures): every column's rows inside the
+/// buffer, the chroma rows after the luma ones within a column.
+fn sand_picture(
+    v: &vibe_abi::VideoPlane,
+    buffer: crate::drivers::display::PictureMemory,
+) -> Option<crate::drivers::display::VideoPicture> {
+    if v.flags & !dabi::VIDEO_BT709 != 0 {
+        return None;
+    }
+    let ten = v.format == dabi::VIDEO_SAND10;
+    let (w, h) = (v.width, v.height);
+    let even = |x: u32| x.is_multiple_of(2);
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || !even(w) || !even(h) {
+        return None;
+    }
+    let col_h = v.pitches[0];
+    let (y_off, c_off) = (v.offsets[0], v.offsets[1]);
+    let row = |off: u32| off.is_multiple_of(128) && off / 128 < col_h;
+    if col_h == 0 || col_h > 0xffff || !row(y_off) || !row(c_off) {
+        return None;
+    }
+    // Luma rows y_off/128 .. +h, chroma rows c_off/128 .. +h/2, in that order.
+    if y_off / 128 + h > c_off / 128 || c_off / 128 + h / 2 > col_h {
+        return None;
+    }
+    let per_col = if ten { 96 } else { 128 };
+    let cols = w.div_ceil(per_col) as u64;
+    if cols * col_h as u64 * 128 > buffer.size() as u64 {
+        return None;
+    }
+    let r = |d: DisplayRect| Rect::new(d.x, d.y, d.w, d.h);
+    let (src, dst) = (r(v.src), r(v.dst));
+    let x_ok = if ten {
+        src.x.is_multiple_of(12)
+    } else {
+        even(src.x)
+    };
+    let src_ok = !src.is_empty()
+        && x_ok
+        && even(src.y)
+        && even(src.w)
+        && even(src.h)
+        && src.right() <= w
+        && src.bottom() <= h;
+    if !src_ok || dst.w < 4 || dst.h < 4 || dst.right() > 4096 || dst.bottom() > 4096 {
+        return None;
+    }
+    Some(crate::drivers::display::VideoPicture {
+        buffer,
+        format: v.format,
+        bt709: v.flags & dabi::VIDEO_BT709 != 0,
+        argb: false,
+        sand: if ten { 10 } else { 8 },
+        above: false,
+        alpha: 255,
+        width: w,
+        height: h,
+        offsets: [y_off, c_off, 0],
+        pitches: [col_h, col_h, 0],
         src,
         dst,
     })
@@ -304,6 +372,7 @@ fn argb_picture(
         format: dabi::VIDEO_ARGB,
         bt709: false,
         argb: true,
+        sand: 0,
         above: v.flags & dabi::VIDEO_ABOVE != 0,
         alpha: 255 - fade as u8,
         width: w,

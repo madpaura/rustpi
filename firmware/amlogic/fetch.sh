@@ -6,7 +6,7 @@ set -eu
 
 cd "$(dirname "$0")"
 
-# Upstream linux-firmware, the tag firmware/rpi3 pins too. From the project's GitLab repository:
+# Upstream linux-firmware, the tag firmware/rpi pins too. From the project's GitLab repository:
 # kernel.org's web interface answers a script with a "not a bot" page instead of the file.
 LINUX_FIRMWARE=20261124
 

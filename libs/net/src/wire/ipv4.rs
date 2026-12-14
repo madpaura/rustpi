@@ -20,6 +20,10 @@ pub struct Header {
     pub id: u16,
     /// More-fragments flag set or a non-zero fragment offset: part of a fragmented datagram.
     pub fragment: bool,
+    /// The more-fragments flag.
+    pub more: bool,
+    /// Where this piece goes in the datagram, in bytes.
+    pub offset: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,8 @@ pub fn parse(b: &[u8]) -> Result<(Header, &[u8]), Error> {
         ttl: b[8],
         id: be16(b, 4),
         fragment: frag & FLAG_MF != 0 || frag & 0x1fff != 0,
+        more: frag & FLAG_MF != 0,
+        offset: (frag & 0x1fff) as usize * 8,
     };
     Ok((h, &b[ihl..total]))
 }

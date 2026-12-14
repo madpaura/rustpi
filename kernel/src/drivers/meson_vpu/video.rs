@@ -415,6 +415,7 @@ impl TestPicture {
             format: vibe_abi::display::VIDEO_NV12,
             bt709: v.colour == Colour::Bt709,
             argb: false,
+            sand: 0,
             above: false,
             alpha: 255,
             width: bench::W,

@@ -45,6 +45,38 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
             put(a[2], a[3], &ops::statfs(&p)?)
         }
         sys::FS_SYNC => fs::sync_all().map(|_| 0),
+        sys::FS_EJECT => {
+            let p = path(a[0], a[1])?;
+            fs::media::eject(fs::UserPath::parse(&p)?.comps()).map(|_| 0)
+        }
+        sys::FS_FORMAT => {
+            let p = path(a[0], a[1])?;
+            let kind = match a[2] {
+                vfs::FORMAT_FAT => vibe_fat::format::Kind::Fat,
+                vfs::FORMAT_EXFAT => vibe_fat::format::Kind::ExFat,
+                _ => return Err(Error::INVALID),
+            };
+            if a[4] > 64 {
+                return Err(Error::INVALID);
+            }
+            let label = String::from_utf8(copy_vec_from_user(a[3] as usize, a[4] as usize, 64)?)
+                .map_err(|_| Error::INVALID)?;
+            fs::media::format(fs::UserPath::parse(&p)?.comps(), kind, &label).map(|_| 0)
+        }
+        sys::FS_MEDIA_WATCH => {
+            let p = proc::current();
+            if a[0] == 0 {
+                if !p.with_handles(|t| t.has_room(1)) {
+                    return Err(Error::LIMIT);
+                }
+                p.add_handle(fs::media::MediaWatch::new(), rights::BASIC | rights::READ)
+                    .map(u64::from)
+            } else {
+                let h = u32::try_from(a[0]).map_err(|_| Error::BAD_HANDLE)?;
+                p.get::<fs::media::MediaWatch>(h, rights::READ)?.clear();
+                Ok(0)
+            }
+        }
         sys::FS_WAIT_DATA => {
             let deadline = (a[0] != vibe_abi::DEADLINE_INFINITE)
                 .then(|| crate::time::Instant::from_nanos(a[0]));

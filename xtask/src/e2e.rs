@@ -304,7 +304,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         .find(|(k, _)| k == "--only")
         .map(|(_, v)| v.clone());
     let quiet = own.iter().any(|(k, _)| k == "--quiet");
-    let phases: [(&str, &str, &str, Phase); 9] = [
+    let phases: [(&str, &str, &str, Phase); 10] = [
         ("kernel", "gfxdemo", "gfxdemo: ready", run),
         ("user", "ugfx", "ugfx: ready", crate::e2e_user::run),
         (
@@ -321,6 +321,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         ),
         ("apps", "wmlog", "compositor: ready", crate::e2e_apps::run),
         ("files", "wmlog", "compositor: ready", crate::e2e_files::run),
+        ("media", "wmlog", "compositor: ready", crate::e2e_media::run),
         (
             "editor",
             "wmlog",
@@ -338,7 +339,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         && o != "ssh"
     {
         return Err(format!(
-            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display, net, netui, agent or ssh, not '{o}'"
+            "--only takes kernel, user, desktop, terminal, apps, files, media, editor, settings, display, net, netui, agent or ssh, not '{o}'"
         ));
     }
     let out: PathBuf = crate::root().join("target").join("e2e");
@@ -356,6 +357,12 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         if name == "files" {
             // The file manager works on a scratch data disk, checked from the host after.
             common.disk = Some(crate::e2e_files::prepare_disk(&out)?);
+        }
+        if name == "media" {
+            // A FAT32 USB stick (no data disk: nothing may take the stick as /data).
+            common.usb_disk = Some(crate::e2e_media::prepare_stick(&out)?);
+            common.disk = None;
+            common.no_disk = true;
         }
         if name == "editor" {
             // The editor too, and it hands a file over from the file manager.
@@ -443,6 +450,9 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         }
         if name == "editor" {
             crate::e2e_editor::check_disk(&out, &mut r)?;
+        }
+        if name == "media" {
+            crate::e2e_media::check_stick(&out, &mut r)?;
         }
         if name == "agent" {
             crate::e2e_agent::check_disk(&out, &mut r)?;

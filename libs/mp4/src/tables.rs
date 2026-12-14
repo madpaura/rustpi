@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::boxes::{Cursor, FourCc, children, find};
-use crate::{Codec, Error, Limits, Movie, Sample, Track, aac, avc};
+use crate::{Codec, Error, Limits, Movie, Sample, Track, aac, avc, hevc};
 
 pub(crate) fn movie(moov: &[u8], limits: &Limits) -> Result<Movie, Error> {
     let mvhd = find(moov, b"mvhd")?.ok_or(Error::Malformed("no movie header"))?;
@@ -93,7 +93,7 @@ fn track(trak: &[u8], movie_timescale: u32, limits: &Limits) -> Result<Track, Er
     })
 }
 
-/// The first sample description: H.264 or AAC, else its type.
+/// The first sample description: H.264, H.265 or AAC, else its type.
 fn sample_entry(stbl: &[u8]) -> Result<Codec, Error> {
     let stsd = find(stbl, b"stsd")?.ok_or(Error::Malformed("no sample description"))?;
     let mut c = Cursor::new(stsd, "stsd");
@@ -117,6 +117,18 @@ fn sample_entry(stbl: &[u8]) -> Result<Codec, Error> {
             cfg.width = w;
             cfg.height = h;
             Ok(Codec::Avc(cfg))
+        }
+        b"hvc1" | b"hev1" => {
+            let mut c = Cursor::new(body, "visual sample entry");
+            c.skip(24)?;
+            let (w, h) = (c.u16()?, c.u16()?);
+            c.skip(50)?;
+            let hvcc = find(c.rest(), b"hvcC")?.ok_or(Error::Malformed("no hvcC"))?;
+            let mut cfg = hevc::HevcConfig::parse(hvcc)?;
+            cfg.in_band = &kind.0 == b"hev1";
+            cfg.width = w;
+            cfg.height = h;
+            Ok(Codec::Hevc(cfg))
         }
         b"mp4a" => {
             // AudioSampleEntry: 28 bytes (QuickTime sound description versions 1 and 2 have

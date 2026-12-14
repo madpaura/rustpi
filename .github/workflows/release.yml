@@ -6,8 +6,8 @@
 # - Run it by hand (Actions -> Release -> Run workflow): builds the images and keeps them as the
 #   run's artifact, publishes nothing.
 #
-# One image per Pi model (`rustpi-X.Y.Z-rpi3b.img.gz` today; other boards get their own file
-# later). Everything the build needs is in the repository (the Pi's firmware: firmware/rpi3),
+# One image per Pi model: `rustpi-X.Y.Z-rpi3b.img.gz` (Pi 3 B, and the B+ with experimental
+# drivers) and `rustpi-X.Y.Z-rpi4b.img.gz` (Pi 4 B). Everything the build needs is in the repository (the Pi's firmware: firmware/rpi),
 # so nothing is downloaded but the Rust toolchain. The image's HTTPS trust store comes from the
 # runner's CA bundle (Ubuntu's /etc/ssl/certs/ca-certificates.crt).
 name: Release
@@ -50,7 +50,7 @@ jobs:
           rustc --version
 
       - name: Firmware files
-        working-directory: firmware/rpi3
+        working-directory: firmware/rpi
         run: sha256sum -c SHA256SUMS
 
       - name: Raspberry Pi 3 B image
@@ -59,6 +59,13 @@ jobs:
           mkdir -p out
           name="rustpi-${{ steps.version.outputs.version }}-rpi3b.img.gz"
           cp target/vibeos/release/rustpi-rpi3b.img.gz "out/$name"
+          (cd out && sha256sum "$name" > "$name.sha256" && cat "$name.sha256")
+
+      - name: Raspberry Pi 4 B image
+        run: |
+          cargo xtask rpi4-image
+          name="rustpi-${{ steps.version.outputs.version }}-rpi4b.img.gz"
+          cp target/vibeos/release/rustpi-rpi4b.img.gz "out/$name"
           (cd out && sha256sum "$name" > "$name.sha256" && cat "$name.sha256")
 
       - uses: actions/upload-artifact@v4
@@ -79,8 +86,12 @@ jobs:
           else
             gh release create "$TAG" out/* \
               --title "RustPi $VERSION" \
-              --notes "RustPi $VERSION (based on vibeOS 0.1.0) for the Raspberry Pi 3 Model B.
+              --notes "RustPi $VERSION (based on vibeOS 0.1.0) for the Raspberry Pi 3 Model B and the Raspberry Pi 4 Model B.
 
-          Download \`rustpi-$VERSION-rpi3b.img.gz\`, check it against the \`.sha256\` file, and write it to a microSD card (Raspberry Pi Imager, balenaEtcher, or \`cargo xtask rpi3-flash /dev/sdX\` from a clone). The first boot grows the data partition to fill the card. See the README for details." \
+          Download \`rustpi-$VERSION-rpi3b.img.gz\` (Pi 3) or \`rustpi-$VERSION-rpi4b.img.gz\` (Pi 4), check it against its \`.sha256\` file, and write it to a microSD card (Raspberry Pi Imager, balenaEtcher, or \`cargo xtask rpi3-flash /dev/sdX --image FILE\` from a clone). The first boot grows the data partition to fill the card. See the README for details.
+
+          New: the Raspberry Pi 4, H.265 decoding on it, and USB disks (FAT32/exFAT, mounted under /media, Eject and Format in Files). Experimental: SuperSpeed hubs and the Pi 4's extra UARTs, I2C and SPI buses (tested on QEMU, not yet on a board).
+
+          The Video app and \`hevcdec\` link GPL-2.0-or-later code (H.265 on the Pi 4, \`libs/hevc-rpi\`; the licence's text is \`/licenses/GPL-2.0.txt\` in the image); the rest is MIT. Sources: this release's tag." \
               --generate-notes
           fi

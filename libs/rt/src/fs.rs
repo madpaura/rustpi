@@ -86,6 +86,17 @@ pub mod raw {
         let (a, l) = p(&path);
         call(nr::FS_RMDIR, [a, l, 0, 0, 0, 0]).map(drop)
     }
+    pub fn format(path: &str, kind: u64, label: &str) -> Result<()> {
+        let path = abs(path);
+        let (a, l) = p(&path);
+        let (b, m) = p(label);
+        call(nr::FS_FORMAT, [a, l, kind, b, m, 0]).map(drop)
+    }
+    pub fn eject(path: &str) -> Result<()> {
+        let path = abs(path);
+        let (a, l) = p(&path);
+        call(nr::FS_EJECT, [a, l, 0, 0, 0, 0]).map(drop)
+    }
     pub fn rename(from: &str, to: &str) -> Result<()> {
         let (from, to) = (abs(from), abs(to));
         let ((a, l), (b, m)) = (p(&from), p(&to));
@@ -674,6 +685,89 @@ pub fn statfs(path: &str) -> Result<FsStats> {
 /// Commits every filesystem (blocks until durable).
 pub fn sync() -> Result<()> {
     raw::sync()
+}
+
+/// Where removable volumes are mounted (one directory each).
+pub const MEDIA: &str = "/media";
+
+/// Writes out and unmounts every volume of the removable disk mounted at `path`
+/// (`/media/NAME`), so it can be pulled out. `BUSY` while a file on it is open, `NOT_FOUND`
+/// if `path` is not a removable volume.
+pub fn eject(path: &str) -> Result<()> {
+    raw::eject(path)
+}
+
+/// The filesystem [`format`] makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatKind {
+    /// FAT32 (FAT16/FAT12 on small volumes): every computer, camera and TV reads it; files up
+    /// to 4 GiB.
+    Fat,
+    /// exFAT: large files, what bigger cards and sticks come with.
+    ExFat,
+}
+
+/// Erases the removable volume mounted at `path` (`/media/NAME`) and makes a new, empty one
+/// named `label`, mounted again as `/media/LABEL`. `BUSY` while a file on it is open,
+/// `UNSUPPORTED` when its disk also holds the data volume, `INVALID` for a label the kind
+/// cannot hold.
+pub fn format(path: &str, kind: FormatKind, label: &str) -> Result<()> {
+    let k = match kind {
+        FormatKind::Fat => vfs::FORMAT_FAT,
+        FormatKind::ExFat => vfs::FORMAT_EXFAT,
+    };
+    raw::format(path, k, label)
+}
+
+/// Whether `label` can name a volume of `kind` (the rule [`format`] applies): FAT, up to 11
+/// ASCII letters, digits, spaces and ``!#$%&'()-@^_`{}~`` (stored upper case); exFAT, up to 11
+/// UTF-16 units without control characters or `"*/:<>?\|`. Neither starts with a space.
+pub fn format_label_ok(kind: FormatKind, label: &str) -> bool {
+    let l = label.trim_end();
+    if l.is_empty() || l.starts_with(' ') {
+        return false;
+    }
+    match kind {
+        FormatKind::Fat => {
+            l.len() <= 11
+                && l.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b == b' ' || b"!#$%&'()-@^_`{}~".contains(&b)
+                })
+        }
+        FormatKind::ExFat => {
+            l.encode_utf16().count() <= 11
+                && !l
+                    .chars()
+                    .any(|c| (c as u32) < 0x20 || c == '\u{7f}' || "\"*/:<>?\\|".contains(c))
+        }
+    }
+}
+
+/// Tells when removable volumes come and go (`FS_MEDIA_WATCH`): wait for `SIGNALED` on it,
+/// then [`MediaWatch::clear`] before listing [`MEDIA`] (a change after the listing signals
+/// it again).
+pub struct MediaWatch(Handle);
+
+impl MediaWatch {
+    pub fn new() -> Result<MediaWatch> {
+        let h = sys::syscall(nr::FS_MEDIA_WATCH, [0; 6]);
+        if h < 0 {
+            return Err(Error(-h));
+        }
+        // SAFETY: a fresh handle the kernel just gave this process; owned here only.
+        Ok(MediaWatch(unsafe { Handle::from_raw(h as u32) }))
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let r = sys::syscall(nr::FS_MEDIA_WATCH, [self.0.raw() as u64, 0, 0, 0, 0, 0]);
+        if r < 0 { Err(Error(-r)) } else { Ok(()) }
+    }
+}
+
+impl AsHandle for MediaWatch {
+    fn as_handle(&self) -> &Handle {
+        &self.0
+    }
 }
 
 /// Maps a whole file read-only for the rest of the process and returns its bytes: zero-copy

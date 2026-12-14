@@ -50,25 +50,49 @@ impl Engine {
         self.events.push_back((client, ev));
     }
 
-    /// Changes window `i`'s video; the old and new areas are drawn again (the hole moves).
-    pub(crate) fn set_win_video(&mut self, i: usize, v: Option<crate::window::WinVideo>) {
-        let old = self.wins[i].video;
-        if old == v {
-            return;
+    /// Shows `(index, area, crop)` as window `i`'s video `slot`, or hides that slot (`None`);
+    /// the old and new areas are drawn again (the hole moves). A slot keeps its interim place
+    /// and the memory of its earlier place across pictures.
+    pub(crate) fn set_win_video(&mut self, i: usize, slot: u8, v: Option<(u8, Rect, Rect)>) {
+        let look = self.look;
+        let content = self.wins[i].content_rect(&look);
+        let w = &mut self.wins[i];
+        let at = w.videos.iter().position(|x| x.slot == slot);
+        let old = at.map(|k| (w.videos[k], w.video_area(&w.videos[k], &look)));
+        match (at, v) {
+            (Some(k), Some((index, area, crop))) => {
+                let x = &mut w.videos[k];
+                x.index = index;
+                x.area = area;
+                x.crop = crop;
+            }
+            (None, Some((index, area, crop))) => {
+                let k = w.videos.iter().position(|x| x.slot > slot).unwrap_or(w.videos.len());
+                w.videos.insert(k, crate::window::WinVideo { slot, index, area, crop, refit: None, before: None });
+            }
+            (Some(k), None) => {
+                w.videos.remove(k);
+            }
+            (None, None) => return,
         }
-        let content = self.wins[i].content_rect(&self.look);
-        let moved = old.map(|o| o.area) != v.map(|n| n.area);
-        let shown = self.wins[i].video_area();
-        self.wins[i].video = v;
-        if v.is_none() {
-            self.wins[i].video_refit = None;
-            self.wins[i].video_before = None;
-        }
-        if moved && self.wins[i].drawn() {
-            let now = self.wins[i].video_area();
-            for a in [old.map(|o| o.area), v.map(|n| n.area), shown, now].into_iter().flatten() {
+        let new = w.videos.iter().find(|x| x.slot == slot).map(|x| (*x, w.video_area(x, &look)));
+        let moved = old.map(|(o, s)| (o.area, s)) != new.map(|(n, s)| (n.area, s));
+        if moved && w.drawn() {
+            let rects: Vec<Rect> = [old.map(|o| o.0.area), old.map(|o| o.1), new.map(|n| n.0.area), new.map(|n| n.1)]
+                .into_iter()
+                .flatten()
+                .collect();
+            for a in rects {
                 self.damage.add(a.translate(content.x, content.y));
             }
+        }
+    }
+
+    /// Forgets all of window `i`'s videos (their areas are drawn again).
+    pub(crate) fn stop_win_videos(&mut self, i: usize) {
+        let slots: Vec<u8> = self.wins[i].videos.iter().map(|v| v.slot).collect();
+        for s in slots {
+            self.set_win_video(i, s, None);
         }
     }
 
@@ -446,16 +470,22 @@ impl Engine {
         let now = self.now;
         let look = self.look;
         let w = &mut self.wins[i];
-        // A video keeps its place in the new size until the client has drawn at it: the area
-        // it had at that size before, else the picture letterboxed in the whole content.
-        if let Some(v) = w.video {
-            let old = (w.content_size(&look), w.video_area().unwrap_or(v.area));
-            let new = crate::window::content_of(target, decor_for(mode, &look)).size();
-            w.video_refit = Some(match w.video_before {
+        // Videos keep their places in the new size until the client has drawn at it: the area
+        // each had at that size before, else a single video letterboxed in the whole content
+        // (a player), several scaled with the window (a camera wall).
+        let cs = w.content_size(&look);
+        let new = crate::window::content_of(target, decor_for(mode, &look)).size();
+        let single = w.videos.len() == 1;
+        for k in 0..w.videos.len() {
+            let v = w.videos[k];
+            let old = (cs, w.video_area(&v, &look));
+            let refit = match v.before {
                 Some((size, area)) if size == new => area,
-                _ => crate::window::letterbox(v.crop, new),
-            });
-            w.video_before = Some(old);
+                _ if single => crate::window::letterbox(v.crop, new),
+                _ => crate::window::scale_area(old.1, v.crop, cs, new),
+            };
+            w.videos[k].refit = Some(refit);
+            w.videos[k].before = Some(old);
         }
         w.mode = mode;
         w.title_dirty = true;

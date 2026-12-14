@@ -14,7 +14,9 @@
 pub mod console;
 pub mod disk;
 pub mod fairlock;
+pub mod fat;
 pub mod initrd;
+pub mod media;
 pub mod ops;
 pub mod secrets;
 pub mod writeback;
@@ -661,5 +663,6 @@ pub fn init() {
         Err(e) => warn!("fs: invalid system image: {}", e),
     }
     console::init();
+    media::init();
     disk::mount_data();
 }

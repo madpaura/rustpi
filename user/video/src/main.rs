@@ -35,6 +35,7 @@ extern crate alloc;
 
 mod decoder;
 mod gpumem;
+mod hevc;
 mod hw;
 mod measure;
 mod overlay;
@@ -42,6 +43,7 @@ mod player;
 mod sound;
 mod stress;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -88,6 +90,12 @@ impl From<DialogMsg> for Msg {
         Msg::Dialog(m)
     }
 }
+
+/// Zero copy: how long a replaced picture's buffer stays out of the decoder's hands (the
+/// compositor may be drawing a frame when the new picture arrives: up to ~80 ms during a
+/// resize drag, measured; then the display takes it at its next refresh). How many are kept
+/// at most is the decoder's to say (`State::held_max`: its buffers must still do).
+const HOLD_MS: u64 = 120;
 
 /// `Msg::Measure` steps.
 const MEASURE_RESUME: u32 = 1;
@@ -140,10 +148,12 @@ struct Player {
     /// The decode threads, pictures and sound (joined when they are replaced and when the
     /// window closes: they give the hardware back on their way out).
     threads: Vec<thread::JoinHandle<()>>,
-    /// The picture on screen, and (zero copy) the one before it: its buffer may still be read
-    /// until the display takes the new one.
+    /// The picture on screen, and (zero copy) the ones it replaced, oldest first, with when:
+    /// the display may still be showing them until it has taken the new one, so a buffer goes
+    /// back to the decoder only [`HOLD_MS`] later. Pictures shown in a burst (catching up
+    /// after a slow moment) are only milliseconds apart: counting them is not enough.
     current: Option<Frame>,
-    previous: Option<Frame>,
+    previous: VecDeque<(Frame, Instant)>,
     /// Show the next picture at once (a start, a seek).
     first: bool,
     /// The desktop's sound output and volume (`None` until the compositor reports them).
@@ -212,7 +222,7 @@ impl Player {
             shared: None,
             threads: Vec::new(),
             current: None,
-            previous: None,
+            previous: VecDeque::new(),
             first: true,
             video_area: None,
             sound: None,
@@ -311,7 +321,7 @@ impl Player {
             self.cx.video_stop();
         }
         self.current = None;
-        self.previous = None;
+        self.previous.clear();
         self.first = true;
         let Some(res) = self
             .resource
@@ -504,14 +514,19 @@ impl Player {
                     m.shown(f.pts, lateness);
                 }
                 self.first = false;
-                if let Some(p) = self.previous.take() {
-                    s.release(&p);
-                }
                 let old = self.current.replace(f);
                 if self.current.as_ref().is_some_and(|f| f.buffer.is_some()) {
-                    self.previous = old;
+                    self.previous.extend(old.map(|o| (o, Instant::now())));
                 } else if let Some(o) = old {
                     s.release(&o);
+                }
+            }
+            while let Some((_, at)) = self.previous.front() {
+                if self.previous.len() <= s.held_max && at.elapsed() < Duration::from_millis(HOLD_MS) {
+                    break;
+                }
+                if let Some((p, _)) = self.previous.pop_front() {
+                    s.release(&p);
                 }
             }
             next_pts = s.frames.front().map(|f| f.pts);
@@ -520,8 +535,7 @@ impl Player {
             drop(s);
             shared.notify();
             for b in new_buffers {
-                self.cx
-                    .video_buffer_format(b.index, b.vmo, b.layout, b.format);
+                self.cx.video_buffer(b.index, b.vmo, b.layout);
             }
             if fresh {
                 let t = Instant::now();

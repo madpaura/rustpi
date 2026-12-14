@@ -40,10 +40,26 @@ static UART: Once<Uart> = Once::new();
 /// then does not use it.
 pub fn takes_uart() -> bool {
     bootargs::value("bt").is_some_and(|v| v == "on")
-        && dtb::get()
-            .find_available("brcm,bcm2835-gpio")
-            .next()
-            .is_some()
+        && bcm2835_gpio::node(dtb::get()).is_some()
+}
+
+/// Bring-up attempts before Bluetooth is left off until the next boot.
+const BRING_UP_TRIES: u32 = 3;
+
+/// Power-cycles the chip (BT_ON low, then high) so it starts from reset at its boot speed.
+/// Always ends with it high: a firmware that refuses the first request may take the second.
+fn power_cycle() {
+    let off = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, false);
+    sched::sleep(Duration::from_millis(10));
+    let on = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, true);
+    sched::sleep(Duration::from_millis(100));
+    match (off, on, bcm2835_mbox::expander_gpio(EXPANDER_BT_ON)) {
+        (Ok(()), Ok(()), Ok(true)) => {}
+        (off, on, state) => info!(
+            "bt: BT_ON power cycle: off {:?}, on {:?}, now high {:?}",
+            off, on, state
+        ),
+    }
 }
 
 /// Late-init stage `bluetooth`: starts the thread.
@@ -83,8 +99,11 @@ fn thread() {
     };
     // The console's pins let go; TXD0/RXD0 to the chip on GPIO 32/33 (ALT3, pull-up on RXD), as
     // Linux's uart0_gpio32, and its 32 kHz sleep clock GPCLK2 on GPIO 43 (ALT0, gpclk2_gpio43:
-    // the chip does not run without it). Only the 3B+ also wires CTS0/RTS0 (GPIO 30/31).
-    let flow_control = is_b_plus();
+    // the chip does not run without it). Only the 3B+ and the Pi 4 also wire CTS0/RTS0 (GPIO
+    // 30/31). On the Pi 4 GPIO 43 is the boot EEPROM's SPI chip select (`SPIFLASH_CE_N`): left
+    // alone (its chip has the clock it needs).
+    let flow_control = is_cyw43455();
+    let pi4 = is_pi4();
     // Inputs, not reserved: with the PL011 on the chip, GPIO 14/15 are free (the mini UART for
     // programs, `UART_OPEN`, or plain GPIO).
     bcm2835_gpio::set_output(14, false);
@@ -92,40 +111,48 @@ fn thread() {
     bcm2835_gpio::set_function(32..=33, Function::Alt3);
     bcm2835_gpio::set_pull(32..=32, Pull::None);
     bcm2835_gpio::set_pull(33..=33, Pull::Up);
-    bcm2835_gpio::set_function(43..=43, Function::Alt0);
-    bcm2835_gpio::set_pull(43..=43, Pull::None);
+    if !pi4 {
+        bcm2835_gpio::set_function(43..=43, Function::Alt0);
+        bcm2835_gpio::set_pull(43..=43, Pull::None);
+    }
     if flow_control {
         bcm2835_gpio::set_function(30..=31, Function::Alt3);
         bcm2835_gpio::set_pull(30..=30, Pull::Up);
         bcm2835_gpio::set_pull(31..=31, Pull::None);
     }
-    // Power-cycle the chip (BT_ON low, then high) so it starts from reset at its boot speed.
-    // Always end with it high: a firmware that refuses the first request may take the second.
-    let off = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, false);
-    sched::sleep(Duration::from_millis(10));
-    let on = bcm2835_mbox::set_expander_gpio(EXPANDER_BT_ON, true);
-    sched::sleep(Duration::from_millis(100));
-    match (off, on, bcm2835_mbox::expander_gpio(EXPANDER_BT_ON)) {
-        (Ok(()), Ok(()), Ok(true)) => {}
-        (off, on, state) => info!(
-            "bt: BT_ON power cycle: off {:?}, on {:?}, now high {:?}",
-            off, on, state
-        ),
-    }
     let clock = bcm2835_clk::uart_clock_hz().unwrap_or(48_000_000);
     let u = UART.call_once(|| Uart::new(regs, clock, flow_control));
-    u.configure(BOOT_BAUD);
-    if irq::register_spec(spec, bt_irq, 0).is_err() {
+    // Shared: the Pi 4's other PL011s (UART2..5, `bcm2711_pl011`) use the same line.
+    if irq::register_shared(spec, bt_irq, 0).is_err() {
         warn!("bt: UART interrupt {} already taken", spec.intid);
         return;
     }
-    let mut h = Hci::new(u);
+    // The chip sometimes stops answering during bring-up (on the Pi 4, once, right after its
+    // patch, while the WiFi half of the same chip was starting): start again from a power
+    // cycle, a few times, as the WiFi driver does.
     let t = Instant::now();
-    if let Err(e) = h.bring_up() {
-        warn!("bt: {}", e);
-        warn!("bt: UART: {}", u.describe());
-        return;
-    }
+    let mut attempt = 0;
+    let h = loop {
+        attempt += 1;
+        power_cycle();
+        u.configure(BOOT_BAUD);
+        let mut h = Hci::new(u);
+        match h.bring_up() {
+            Ok(()) => break h,
+            Err(e) => {
+                warn!("bt: {}", e);
+                warn!("bt: UART: {}", u.describe());
+                if attempt >= BRING_UP_TRIES {
+                    return;
+                }
+                warn!(
+                    "bt: starting again (attempt {} of {})",
+                    attempt + 1,
+                    BRING_UP_TRIES
+                );
+            }
+        }
+    };
     info!("bt: ready in {} ms", (Instant::now() - t).as_millis());
     let _ = SHARED.call_once(Shared::default);
     host::Host::new(h).run()
@@ -228,4 +255,16 @@ pub(super) fn is_b_plus() -> bool {
     crate::dtb::get()
         .root()
         .is_some_and(|r| r.is_compatible("raspberrypi,3-model-b-plus"))
+}
+
+/// The Raspberry Pi 4 Model B (the same CYW43455 as the B+, flow control wired): experimental.
+pub(super) fn is_pi4() -> bool {
+    crate::dtb::get()
+        .root()
+        .is_some_and(|r| r.is_compatible("raspberrypi,4-model-b"))
+}
+
+/// A board whose Bluetooth is the CYW43455 (BCM4345C0 patch, CTS/RTS wired).
+pub(super) fn is_cyw43455() -> bool {
+    is_b_plus() || is_pi4()
 }

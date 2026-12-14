@@ -224,6 +224,34 @@ ktest!(
 );
 
 ktest!(
+    fn buddy_alloc_below_stays_under_the_limit() {
+        const ORDER: usize = 6;
+        const PAGES: usize = 1 << ORDER;
+        let region = frame::alloc_order(ORDER).expect("256 KiB region");
+        let mut meta = alloc::vec![0u8; PAGES];
+        let base = region.pfn();
+        // SAFETY: the region and metadata are owned by this test for the allocator's lifetime.
+        let mut b = unsafe { Buddy::new(base, base + PAGES, meta.as_mut_ptr()) };
+        b.add_range(base, base + PAGES);
+        // Free: 4 pages at 8, 8 at 16, 4 at 40 (the rest held).
+        let all = b.alloc(ORDER).unwrap();
+        b.free_pages(all + 40, 4);
+        b.free_pages(all + 16, 8);
+        b.free_pages(all + 8, 4);
+        // Nothing of order 3 ends by page 20; the block at 16 does by 24.
+        assert_eq!(b.alloc_order_below(3, base + 20), None);
+        assert_eq!(b.alloc_order_below(3, base + 24), Some(base + 16));
+        // 3 pages under page 12: the block at 8, its fourth page given back.
+        assert_eq!(b.alloc_pages_below(3, base + 12), Some(base + 8));
+        assert_eq!(b.alloc_pages_below(1, base + 12), Some(base + 11));
+        assert_eq!(b.alloc_pages_below(1, base + 12), None);
+        // Without a tight limit, the lowest block left.
+        assert_eq!(b.alloc_pages_below(4, base + PAGES), Some(base + 40));
+        frame::free_order(region, ORDER);
+    }
+);
+
+ktest!(
     fn direct_map_leaves_no_map_out() {
         use crate::mm::direct_map_plan_for_test as plan;
         const M: usize = 1 << 20;

@@ -199,6 +199,7 @@ pub fn run(shared: Arc<Shared>, dec: Decoder, mut src: FileSource, movie: &Movie
             ),
         });
         s.hide_on_seek = true;
+        s.held_max = 1;
         s.clock_from_first = true;
     }
     if let Some(why) = video::check::refusal(avc.profile, avc.profile_name(), width, height) {
@@ -405,7 +406,6 @@ fn buffers(
                     (l.offsets[1], l.pitches[1]),
                     l.height >= 720,
                 ),
-                format: vibe_proto::VIDEO_NV12,
             });
         } else {
             let map = vmo

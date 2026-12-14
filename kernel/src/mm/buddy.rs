@@ -12,6 +12,9 @@ pub const MAX_ORDER: usize = 14;
 const NOT_FREE: u8 = 0xff;
 /// Blocks per list [`Buddy::alloc_lowest`] looks at.
 pub const LOWEST_SCAN: usize = 64;
+/// Blocks of each list [`Buddy::alloc_order_below`] looks at: enough to find low memory among
+/// the free blocks of a few GiB, short enough for a walk with IRQs masked.
+pub const BELOW_SCAN: usize = 4096;
 const NIL: usize = usize::MAX;
 
 #[repr(C)]
@@ -228,6 +231,47 @@ impl Buddy {
             self.push(pfn + (1 << k), k);
         }
         self.free_pages -= 1 << order;
+        Some(pfn)
+    }
+
+    /// Allocates a block of `order` pages that ends at or below page `limit` (exclusive), the
+    /// lowest one found: memory a DMA master with a limited window can reach (the BCM2711's
+    /// VideoCore: the first GiB). Walks at most [`BELOW_SCAN`] blocks of each list (IRQs are
+    /// masked meanwhile); these allocations are rare (drivers' rings and buffers).
+    pub fn alloc_order_below(&mut self, order: usize, limit: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (k, &head) in self.heads.iter().enumerate().skip(order) {
+            let mut p = head;
+            let mut seen = 0;
+            while p != NIL && seen < BELOW_SCAN {
+                seen += 1;
+                if p + (1 << order) <= limit && best.is_none_or(|(b, _)| p < b) {
+                    best = Some((p, k));
+                }
+                // SAFETY: `p` is on the free list of `k`, so its node is valid.
+                p = unsafe { Self::node(p).read() }.next;
+            }
+        }
+        let (pfn, mut k) = best?;
+        self.unlink(pfn, k);
+        while k > order {
+            k -= 1;
+            self.push(pfn + (1 << k), k);
+        }
+        self.free_pages -= 1 << order;
+        Some(pfn)
+    }
+
+    /// [`Buddy::alloc_pages`] below page `limit` (see [`Buddy::alloc_order_below`]).
+    pub fn alloc_pages_below(&mut self, n: usize, limit: usize) -> Option<usize> {
+        if n == 0 {
+            return None;
+        }
+        let order = order_for(n);
+        let pfn = self.alloc_order_below(order, limit)?;
+        if (1 << order) > n {
+            self.free_range(pfn + n, pfn + (1 << order));
+        }
         Some(pfn)
     }
 

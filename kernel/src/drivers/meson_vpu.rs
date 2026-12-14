@@ -1537,6 +1537,7 @@ mod tests {
             format: vibe_abi::display::VIDEO_NV12,
             bt709: true,
             argb: false,
+            sand: 0,
             above: false,
             alpha: 255,
             width: 32,

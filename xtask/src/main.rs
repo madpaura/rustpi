@@ -14,6 +14,7 @@ mod e2e_display;
 mod e2e_display_fixed;
 mod e2e_editor;
 mod e2e_files;
+mod e2e_media;
 mod e2e_net;
 mod e2e_netui;
 mod e2e_remote;
@@ -34,6 +35,7 @@ mod qemu;
 mod qmp;
 mod relay;
 mod rpi3;
+mod rpi4;
 mod rpi3card;
 mod screenshot;
 mod ssh;
@@ -95,9 +97,15 @@ commands:
                         `--port N`, `--bind ADDR`)
   rpi3-jtag CMD         a Raspberry Pi 3 over JTAG (FT232H + OpenOCD): probe, reset, boot (load and
                         start the kernel in RAM, print its log), log, gdb; `rpi3-jtag --help`
+  rpi4-image            the Raspberry Pi 4 Model B card image (experimental): rustpi-rpi4b.img(.gz), the
+                        Pi 3's layout with the Pi 4's firmware; `--dev`, `--jtag`, `-o FILE` as
+                        rpi3-image; write it with `rpi3-flash /dev/sdX --image FILE`
+  rpi4-jtag CMD         the same for a Raspberry Pi 4 (BCM2711; xtask/jtag/rpi4-ft232h.cfg, 1 MHz), and
+                        `rpi4-jtag card BOOTDIR`: the JTAG stub's files onto a Raspberry Pi OS card's
+                        boot partition, next to its own (vibeos-card.sh switches between them)
   rpi3-image            build a complete Raspberry Pi 3 Model B SD card image (release profile;
                         `--dev` for the dev one): target/vibeos/<profile>/rustpi-rpi3b.img and .img.gz
-                        (boot partition with the firmware from firmware/rpi3, data partition that
+                        (boot partition with the firmware from firmware/rpi, data partition that
                         fills the card at first boot); `-o FILE` to write it elsewhere, `--firmware
                         DIR` for other boot firmware files, `--jtag` to keep the JTAG pins on
                         (`rpi3-jtag log`/`gdb` on a card boot), `--remote-input` for `xtask input`,
@@ -330,7 +338,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--board" => {
                 let v = val("--board")?;
                 o.board =
-                    Board::parse(&v).ok_or_else(|| format!("bad --board {v} (virt or rpi3)"))?;
+                    Board::parse(&v).ok_or_else(|| format!("bad --board {v} (virt, rpi3 or rpi4)"))?;
             }
             "--firmware" => o.firmware = Some(val("--firmware")?),
             "--gic" => o.gic = val("--gic")?.parse().map_err(|_| "bad --gic")?,
@@ -460,7 +468,7 @@ pub(crate) fn set_git_version(cmd: &mut Command, root: &Path) {
 /// Builds the kernel and returns the path of the bootable image.
 fn build(o: &Opts) -> Result<PathBuf, String> {
     let root = root();
-    if o.board == Board::Rpi3 {
+    if matches!(o.board, Board::Rpi3 | Board::Rpi4) {
         userland::WIFI_FIRMWARE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -618,7 +626,7 @@ fn image_cmd(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> QemuConfig {
-    let accel = if o.tcg || o.board == Board::Rpi3 {
+    let accel = if o.tcg || matches!(o.board, Board::Rpi3 | Board::Rpi4) {
         Accel::Tcg
     } else {
         Accel::detect()
@@ -634,7 +642,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
     }
     extra.extend(o.extra.iter().cloned());
     let kernel_dir = kernel.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let cmdline = if o.board == Board::Rpi3 {
+    let cmdline = if matches!(o.board, Board::Rpi3 | Board::Rpi4) {
         let a = format!("{append} net=off");
         cmdline(o, a.trim())
     } else {
@@ -666,11 +674,15 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         accel,
         smp: if o.board == Board::Rpi3 {
             rpi3::CPUS
+        } else if o.board == Board::Rpi4 {
+            rpi4::CPUS
         } else {
             o.smp
         },
         mem_mb: if o.board == Board::Rpi3 {
             rpi3::MEM_MB
+        } else if o.board == Board::Rpi4 {
+            rpi4::MEM_MB
         } else {
             o.mem_mb
         },
@@ -694,8 +706,13 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         bus: o.bus,
         rng: !o.no_rng,
         board: o.board,
-        dtb: (o.board == Board::Rpi3).then(|| {
-            rpi3::write_dtb(&kernel_dir).unwrap_or_else(|e| {
+        dtb: match o.board {
+            Board::Rpi3 => Some(rpi3::write_dtb(&kernel_dir)),
+            Board::Rpi4 => Some(rpi4::write_dtb(&kernel_dir)),
+            Board::Virt => None,
+        }
+        .map(|r| {
+            r.unwrap_or_else(|e| {
                 eprintln!("xtask: {e}");
                 std::process::exit(1)
             })
@@ -711,7 +728,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
                     std::process::exit(1)
                 })
             }),
-        sd_card: (o.board == Board::Rpi3).then(|| {
+        sd_card: matches!(o.board, Board::Rpi3 | Board::Rpi4).then(|| {
             let p = root().join("target").join("vibeos").join("rpi3-card.img");
             rpi3::card_image(&p).unwrap_or_else(|e| {
                 eprintln!("xtask: {e}");
@@ -869,9 +886,79 @@ fn rpi3_image_cmd(args: &[String]) -> Result<PathBuf, String> {
 /// fetches over TFTP to boot from the network, and the `dnsmasq` command that serves them (proxy
 /// DHCP: the router keeps handing out addresses; dnsmasq only tells the Pi where to boot from).
 fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
+    netboot_cmd(args, Board::Rpi3)
+}
+
+/// `cargo xtask rpi4-image [--dev] [--jtag] [-o FILE] [build options]`: the Raspberry Pi 4 card
+/// image (experimental), `target/vibeos/<profile>/rustpi-rpi4b.img` and `.img.gz`; written to a
+/// card with `rpi3-flash DEVICE --image FILE` or an imager.
+fn rpi4_image_cmd(args: &[String]) -> Result<PathBuf, String> {
+    let mut dev = false;
+    let mut jtag = false;
+    let mut out = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dev" => dev = true,
+            "--jtag" => jtag = true,
+            "-o" | "--output" => {
+                out = Some(PathBuf::from(it.next().ok_or("-o needs a file name")?));
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let mut o = parse(&rest)?;
+    o.board = Board::Rpi4;
+    o.release = !dev;
+    let kernel = build(&o)?;
+    let system = userland::image_path(&root(), o.release);
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let cmd = cmdline(&o, &rpi4::card_cmdline());
+    let boot_fw = o
+        .firmware
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+    let img = rpi4::card_image(&read(&kernel)?, &read(&system)?, &cmd, &boot_fw, jtag)?;
+    let out = out.unwrap_or_else(|| {
+        root()
+            .join("target")
+            .join("vibeos")
+            .join(if o.release { "release" } else { "debug" })
+            .join("rustpi-rpi4b.img")
+    });
+    let gz = rpi3card::write(&out, &img)?;
+    match rpi3card::host_check(&out, &img)? {
+        Some(note) => eprintln!("xtask: boot partition checked: {note}"),
+        None => eprintln!("xtask: no fsck.fat on this host: boot partition not checked"),
+    }
+    eprintln!(
+        "xtask: Raspberry Pi 4 SD card image {} ({} MiB), compressed {}",
+        out.display(),
+        img.len() >> 20,
+        gz.display()
+    );
+    eprintln!("xtask: command line \"{cmd}\"{}", if jtag { ", JTAG pins on" } else { "" });
+    eprintln!(
+        "xtask: next: `cargo xtask rpi3-flash /dev/sdX --image {}` (Linux), or write the .img.gz with Raspberry Pi Imager / balenaEtcher",
+        out.display()
+    );
+    Ok(out)
+}
+
+/// `cargo xtask rpi4-netboot [-d DIR] [--serial HEX8] [--interface IF] [--dev] [build options]`:
+/// the same for a Raspberry Pi 4, whose bootloader (EEPROM) boots from the network when its
+/// `BOOT_ORDER` includes it (docs/rpi4-port.md).
+fn rpi4_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
+    netboot_cmd(args, Board::Rpi4)
+}
+
+fn netboot_cmd(args: &[String], board: Board) -> Result<ExitCode, String> {
     let mut dev = false;
     let mut dir = None;
     let mut iface = None;
+    let mut serial = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -879,27 +966,36 @@ fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
             "--dev" => dev = true,
             "-d" | "--dir" => dir = Some(PathBuf::from(it.next().ok_or("-d needs a directory")?)),
             "--interface" => iface = Some(it.next().ok_or("--interface needs a name")?.clone()),
+            "--serial" if board == Board::Rpi4 => {
+                serial = Some(it.next().ok_or("--serial needs the board's serial number")?.clone())
+            }
             _ => rest.push(a.clone()),
         }
     }
     let mut o = parse(&rest)?;
-    o.board = Board::Rpi3;
+    o.board = board;
     o.release = !dev;
     let kernel = build(&o)?;
     let system = userland::image_path(&root(), o.release);
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
     // No SD card when booting from the network: `/data` is a USB stick's data partition (the
     // card image on a stick), else a whole stick formatted as vibe-fs.
-    let cmd = cmdline(&o, &rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda"));
-    let boot_fw = o
-        .firmware
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+    let base = rpi3card::CMDLINE.replace("data=mmc0p2,sda2", "data=sda2,sda");
+    let cmd = cmdline(&o, &base);
     let dir = dir.unwrap_or_else(|| {
-        root().join("target").join("vibeos").join(if o.release { "release" } else { "debug" }).join("tftp")
+        let name = if board == Board::Rpi4 { "tftp-rpi4" } else { "tftp" };
+        root().join("target").join("vibeos").join(if o.release { "release" } else { "debug" }).join(name)
     });
-    rpi3card::netboot_dir(&dir, &read(&kernel)?, &read(&system)?, &cmd, &boot_fw)?;
+    if board == Board::Rpi4 {
+        rpi4::netboot_dir(&dir, &read(&kernel)?, &read(&system)?, &cmd, serial.as_deref())?;
+    } else {
+        let boot_fw = o
+            .firmware
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| rpi3card::firmware_dir(&root()).join("boot"));
+        rpi3card::netboot_dir(&dir, &read(&kernel)?, &read(&system)?, &cmd, &boot_fw)?;
+    }
     let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
     eprintln!("xtask: network boot files in {} (command line \"{cmd}\")", dir.display());
     // The interface of the default route and its network, for the proxy DHCP range.
@@ -926,6 +1022,28 @@ fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
             Some(std::net::Ipv4Addr::from(u32::from(ip) & mask))
         })
         .ok_or_else(|| format!("{iface} has no IPv4 address"))?;
+    if board == Board::Rpi4 {
+        // The Pi 4's EEPROM can name the TFTP server (TFTP_IP): the router's DHCP gives the
+        // address, nothing has to answer its broadcasts (which some routers keep off WiFi).
+        let ip = addr
+            .split_whitespace()
+            .skip_while(|w| *w != "inet")
+            .nth(1)
+            .and_then(|c| c.split_once('/'))
+            .map(|(a, _)| a.to_string())
+            .unwrap_or_default();
+        eprintln!(
+            "xtask: with TFTP_IP={ip} in the Pi 4's EEPROM, serve them over TFTP alone (root for port 69; \
+             Ctrl-C stops it):"
+        );
+        let user = std::env::var("USER").unwrap_or_else(|_| String::from("nobody"));
+        println!(
+            "sudo dnsmasq --no-daemon --port=0 --interface={iface} --bind-dynamic --user={user} \\\n  \
+             --enable-tftp --tftp-single-port --tftp-root={}",
+            dir.display()
+        );
+        eprintln!("xtask: without TFTP_IP, proxy DHCP answers the Pi's broadcasts instead:");
+    }
     eprintln!("xtask: serve them (root needed for DHCP and TFTP ports; Ctrl-C stops it):");
     // dnsmasq then runs as this user: the files are under the home directory, which its own
     // unprivileged user may not be able to read.
@@ -936,11 +1054,18 @@ fn rpi3_netboot_cmd(args: &[String]) -> Result<ExitCode, String> {
          --enable-tftp --tftp-single-port --tftp-root={}",
         dir.display()
     );
-    eprintln!(
-        "xtask: the Pi boots from it with no SD card once its USB/network boot bit is set \
-         (`rpi3-image --program-usb-boot`, permanent) or with a bootcode-only card \
-         (`rpi3-image --bootcode-only`); a B+ needs neither. Its Ethernet must be on {iface}'s network."
-    );
+    if board == Board::Rpi4 {
+        eprintln!(
+            "xtask: the Pi 4 boots from it when its EEPROM BOOT_ORDER tries the network \
+             (docs/rpi4-port.md); its Ethernet must be on {iface}'s network."
+        );
+    } else {
+        eprintln!(
+            "xtask: the Pi boots from it with no SD card once its USB/network boot bit is set \
+             (`rpi3-image --program-usb-boot`, permanent) or with a bootcode-only card \
+             (`rpi3-image --bootcode-only`); a B+ needs neither. Its Ethernet must be on {iface}'s network."
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1227,6 +1352,9 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     let mut o = o.clone();
     if o.board == Board::Rpi3 {
         check_rpi3(&o)?;
+        o.no_disk = true;
+    }
+    if o.board == Board::Rpi4 {
         o.no_disk = true;
     }
     if !o.tz_given
@@ -1658,8 +1786,11 @@ fn main() -> ExitCode {
         "bpi-m5-image" => Some(bpi_m5_image(&args[1..])),
         "rpi3-image" => Some(rpi3_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
         "rpi3-netboot" => Some(rpi3_netboot_cmd(&args[1..])),
+        "rpi4-netboot" => Some(rpi4_netboot_cmd(&args[1..])),
+        "rpi4-image" => Some(rpi4_image_cmd(&args[1..]).map(|_| ExitCode::SUCCESS)),
         "rpi3-flash" => Some(rpi3_flash_cmd(&args[1..])),
         "rpi3-jtag" => Some(jtag::main(&args[1..])),
+        "rpi4-jtag" => Some(jtag::main_rpi4(&args[1..])),
         "capture" => Some(capture::main(&args[1..])),
         "input" => Some(input::main(&args[1..])),
         _ => None,

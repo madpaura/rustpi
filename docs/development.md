@@ -26,7 +26,7 @@ the Pi and each build is loaded into RAM:
 - an FT232H board wired to the Pi's GPIO JTAG pins (config: `xtask/jtag/rpi3-ft232h.cfg`), and
   OpenOCD on the PC;
 - a JTAG card: `cargo xtask rpi3-sd DIR --jtag`, copied to a card's FAT boot partition (with the
-  firmware from `firmware/rpi3/boot`). Its firmware parks core 0 in a small stub.
+  firmware from `firmware/rpi/boot`). Its firmware parks core 0 in a small stub.
 
 ```sh
 cargo xtask rpi3-jtag boot --system --cmdline "bt=on"   # build, load kernel + system image, start, follow the log
@@ -43,8 +43,8 @@ desktop and `cargo xtask capture --pi ADDR --png FILE` take screenshots (`--vide
 
 ## Firmware
 
-The Pi's closed firmware files are committed under `firmware/rpi3`, pinned; its README lists their
-sources and licences, and `firmware/rpi3/fetch.sh` downloads new versions. Test a firmware update
+The Pi's closed firmware files are committed under `firmware/rpi`, pinned; its README lists their
+sources and licences, and `firmware/rpi/fetch.sh` downloads new versions. Test a firmware update
 on the board (display, WiFi, Bluetooth, video with sound) before committing it.
 
 ## Releases
