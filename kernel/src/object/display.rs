@@ -33,7 +33,7 @@ use crate::drivers::input::{self, InputEvent, InputQueue};
 use crate::drivers::observer::Observer;
 use crate::info;
 use crate::mm::{PAGE_SIZE, PhysAddr};
-use crate::sync::{Mutex, Once, SpinLock};
+use crate::sync::{Mutex, SpinLock};
 
 /// Rights of the handle init receives.
 pub const RIGHTS: u32 = rights::BASIC | rights::READ | rights::WRITE | rights::MAP | rights::MANAGE;
@@ -73,23 +73,47 @@ pub struct Display {
     observing: AtomicBool,
 }
 
-static DISPLAY: Once<Arc<Display>> = Once::new();
+/// One object per display, created on first use.
+static DISPLAYS: SpinLock<[Option<Arc<Display>>; display::MAX_DISPLAYS]> =
+    SpinLock::new([const { None }; display::MAX_DISPLAYS]);
 
-/// The display object, created on first use (`None` on a headless machine).
+/// The primary display's object, created on first use (`None` on a headless machine).
 pub fn get() -> Option<Arc<Display>> {
-    let dev = display::get()?;
-    let d = DISPLAY.call_once(|| {
-        let d = Display::new(dev);
-        d.observe(true);
-        d
-    });
-    Some(d.clone())
+    get_nth(0)
+}
+
+/// Display `i`'s object (`drivers::display::get_nth`), created on first use.
+pub fn get_nth(i: usize) -> Option<Arc<Display>> {
+    let dev = display::get_nth(i)?;
+    if let Some(d) = DISPLAYS.lock()[i].clone() {
+        return Some(d);
+    }
+    // Made outside the lock (it allocates); a racing caller's object wins, ours is dropped
+    // before it ever observes the device.
+    let d = Display::new(dev);
+    let mut t = DISPLAYS.lock();
+    if let Some(won) = t[i].clone() {
+        return Some(won);
+    }
+    t[i] = Some(d.clone());
+    drop(t);
+    d.observe(true);
+    Some(d)
 }
 
 /// Process teardown hook: if `pid` controlled the display, stop cursor tracking and hide the
 /// cursor (the last frame stays on screen).
 pub fn process_exited(pid: u64) {
-    let Some(d) = DISPLAY.get() else { return };
+    let all: alloc::vec::Vec<Arc<Display>> = DISPLAYS.lock().iter().flatten().cloned().collect();
+    for d in all {
+        d.controller_exited(pid);
+    }
+}
+
+impl Display {
+    /// [`process_exited`] for this display.
+    fn controller_exited(&self, pid: u64) {
+    let d = self;
     if pid == 0 || d.controller.load(Ordering::Acquire) != pid {
         return;
     }
@@ -110,6 +134,7 @@ pub fn process_exited(pid: u64) {
             "display: controller pid {} exited: cursor hidden, tracking off",
             pid
         );
+    }
     }
 }
 

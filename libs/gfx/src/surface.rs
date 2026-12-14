@@ -207,6 +207,22 @@ impl<'a> Canvas<'a> {
         Some(Canvas { px, stride, origin: Point::ZERO, bounds, clip: bounds })
     }
 
+    /// A canvas over external memory whose local coordinates start at `(x, y)`: local `(x, y)`
+    /// is the buffer's first pixel. A screen placed at `(x, y)` of a larger desktop is drawn in
+    /// desktop coordinates this way; anything outside it is clipped.
+    pub fn new_at(
+        px: &'a mut [u32],
+        width: i32,
+        height: i32,
+        stride: usize,
+        x: i32,
+        y: i32,
+    ) -> Option<Canvas<'a>> {
+        let mut c = Self::new(px, width, height, stride)?;
+        c.origin = Point::new(-x, -y);
+        Some(c)
+    }
+
     /// The drawable area in local coordinates (what [`Canvas::set_clip`] can at most restore).
     pub fn bounds(&self) -> Rect {
         self.bounds.translate(-self.origin.x, -self.origin.y)
@@ -433,6 +449,21 @@ mod tests {
         let s = Surface::new(-5, i32::MAX);
         assert_eq!(s.width(), 0);
         assert_eq!(s.height(), MAX_DIM);
+    }
+
+    #[test]
+    fn canvas_at_an_offset() {
+        // A 4x2 screen placed at (10, 5) of a desktop: desktop coordinates, clipped to it.
+        let mut mem = [0u32; 8];
+        let mut c = Canvas::new_at(&mut mem, 4, 2, 4, 10, 5).unwrap();
+        assert_eq!(c.bounds(), Rect::new(10, 5, 4, 2));
+        c.fill_rect(Rect::new(0, 0, 100, 100), Color::WHITE);
+        c.fill_rect(Rect::new(11, 6, 1, 1), Color::RED);
+        // Left of the screen: nothing.
+        c.fill_rect(Rect::new(0, 0, 10, 10), Color::BLUE);
+        assert_eq!(mem[0], 0xFFFF_FFFF);
+        assert_eq!(mem[5], Color::RED.0);
+        assert!(mem.iter().all(|&p| p != Color::BLUE.0));
     }
 
     #[test]

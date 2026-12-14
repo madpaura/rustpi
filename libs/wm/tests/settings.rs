@@ -172,6 +172,9 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             accent: 0,
             gpu_anim: true,
             gpu_anim_available: false,
+            mirror: false,
+            screen_side: vibe_proto::SCREEN_RIGHT,
+            screens: 1,
         }
     );
 

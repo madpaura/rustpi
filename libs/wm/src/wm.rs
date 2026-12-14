@@ -164,24 +164,27 @@ impl Engine {
         self.dirty_panel();
     }
 
-    /// Frame for a non-normal mode.
+    /// Frame for a non-normal mode, on the screen the window is on.
     pub(crate) fn mode_frame(&self, id: u32, mode: Mode) -> Rect {
-        let work = self.work_area();
+        let out = self.idx(id).map_or(self.outputs[0], |i| self.output_of(self.wins[i].frame));
+        let work = self.work_area_on(out);
         match mode {
             Mode::Maximized => work,
             Mode::TiledLeft => Rect::new(work.x, work.y, work.w / 2, work.h),
             Mode::TiledRight => Rect::new(work.x + work.w / 2, work.y, work.w - work.w / 2, work.h),
-            Mode::Fullscreen => Rect::new(0, 0, self.screen.w, self.screen.h),
+            Mode::Fullscreen => out,
             Mode::Normal => self.idx(id).map_or(work, |i| self.wins[i].restore),
         }
     }
 
-    /// Keeps a normal frame reachable: title bar below the top, part of it on screen.
+    /// Keeps a normal frame reachable: title bar below the top of its screen's work area, part
+    /// of it on the desktop.
     pub(crate) fn constrain(&self, f: Rect) -> Rect {
-        let work = self.work_area();
+        let work = self.work_area_on(self.output_of(f));
         let title = self.look.title_h;
         let keep = self.look.px(KEEP_VISIBLE);
-        let x = f.x.clamp(keep - f.w, self.screen.w - keep);
+        let d = self.desktop;
+        let x = f.x.clamp(d.x + keep - f.w, d.right() - keep);
         let y = f.y.clamp(work.y, (work.bottom() - title).max(work.y));
         Rect::new(x, y, f.w, f.h)
     }
@@ -191,7 +194,7 @@ impl Engine {
     /// and put at its top left. A smaller screen never leaves a window cut off.
     pub(crate) fn fit_frame(&self, i: usize) -> Rect {
         let w = &self.wins[i];
-        let work = self.work_area();
+        let work = self.work_area_on(self.output_of(w.frame));
         let mut f = w.frame;
         if w.resizable && (f.w > work.w || f.h > work.h) {
             let d = decor_for(Mode::Normal, &self.look);

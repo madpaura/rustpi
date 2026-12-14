@@ -48,6 +48,8 @@ struct Scene<'a> {
     switcher: &'a Switcher,
     snap: Option<Rect>,
     cursor: Option<(&'a CursorImage, Point)>,
+    /// The screen being drawn, in desktop coordinates (the target canvas's bounds).
+    screen: Rect,
 }
 
 /// Paints a window's frame and content (no shadow) with its frame's top-left at `at`.
@@ -188,11 +190,40 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
     draw_body(c, w, w.frame.origin(), ctx.look, (ctx.corner, ctx.corner_r), clip, w.geo.is_none());
 }
 
+/// The wallpaper under `r`, on the screen being drawn (`s.screen`): the primary screen's picture,
+/// placed at that screen's top-left. Where a larger screen goes past it, the picture's last
+/// row and column are repeated (each screen getting its own picture is still to do).
+fn wallpaper(c: &mut Canvas<'_>, s: &Scene<'_>, r: Rect) {
+    let o = s.screen.origin();
+    let w = s.wallpaper.size();
+    let local = r.translate(-o.x, -o.y);
+    let inside = local.intersect(&Rect::new(0, 0, w.w, w.h));
+    if !inside.is_empty() {
+        c.blit(&s.wallpaper.view(), inside, inside.origin().offset(o.x, o.y), BlitMode::Copy);
+    }
+    if inside == local || w.w == 0 || w.h == 0 {
+        return;
+    }
+    // Past the picture: stretch its edge pixels.
+    let view = s.wallpaper.view();
+    for y in local.y..local.bottom() {
+        let sy = y.clamp(0, w.h - 1);
+        for x in local.x..local.right() {
+            if inside.contains(Point::new(x, y)) {
+                continue;
+            }
+            let sx = x.clamp(0, w.w - 1);
+            let px = view.pixel(sx, sy).unwrap_or(0xff00_0000);
+            c.fill_rect(Rect::new(x + o.x, y + o.y, 1, 1), vibe_gfx::Color(px));
+        }
+    }
+}
+
 /// Paints `r` starting from window index `start` (`None`: from the wallpaper up).
 fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: Option<usize>) {
     c.set_clip(r);
     if start.is_none() {
-        c.blit(&s.wallpaper.view(), r, r.origin(), BlitMode::Copy);
+        wallpaper(c, s, r);
     }
     for w in &s.wins[start.unwrap_or(0)..] {
         if !w.drawn() {
@@ -467,6 +498,7 @@ impl Engine {
             switcher: &self.switcher,
             snap: self.snap.map(|(_, r)| r),
             cursor,
+            screen: target.bounds(),
         };
         let mut ctx = Ctx {
             look: &self.look,

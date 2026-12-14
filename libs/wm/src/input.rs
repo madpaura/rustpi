@@ -265,10 +265,10 @@ impl Engine {
 
     // ---- pointer --------------------------------------------------------------------------
 
-    /// Absolute pointer motion to screen pixel `(x, y)` (clamped to the screen).
+    /// Absolute pointer motion to desktop pixel `(x, y)` (kept on a screen).
     pub fn pointer_motion(&mut self, now: u64, x: i32, y: i32) {
         self.now = self.now.max(now);
-        let p = Point::new(x.clamp(0, self.screen.w - 1), y.clamp(0, self.screen.h - 1));
+        let p = self.onto_outputs(x, y);
         if p == self.pointer {
             return;
         }
@@ -590,15 +590,18 @@ impl Engine {
             self.wins[i].frame = nf;
             self.damage_win(i);
         }
-        // Edge snapping preview.
-        let work = self.work_area();
+        // Edge snapping preview, at the edges of the screen under the pointer; a side another
+        // screen continues past is crossed, not snapped to.
+        let out = self.output_at(p);
+        let work = self.work_area_on(out);
+        let beyond = |x: i32| self.outputs.iter().any(|o| o.contains(Point::new(x, p.y)));
         let snap = if !self.wins[i].resizable {
             None
         } else if p.y <= work.y + 1 {
             Some(Mode::Maximized)
-        } else if p.x <= 1 {
+        } else if p.x <= out.x + 1 && !beyond(out.x - 1) {
             Some(Mode::TiledLeft)
-        } else if p.x >= self.screen.w - 2 {
+        } else if p.x >= out.right() - 2 && !beyond(out.right()) {
             Some(Mode::TiledRight)
         } else {
             None
@@ -624,7 +627,7 @@ impl Engine {
             r += dx;
         }
         if edges & Edges::TOP != 0 {
-            t = (t + dy).max(self.work_area().y);
+            t = (t + dy).max(self.work_area_on(self.output_of(f0)).y);
         }
         if edges & Edges::BOTTOM != 0 {
             b += dy;
