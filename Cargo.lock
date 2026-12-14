@@ -658,14 +658,14 @@ version = "0.9.0"
 
 [[package]]
 name = "vibe-vdec"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "vibe-crypto",
 ]
 
 [[package]]
 name = "vibe-vpu"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "vibe-wm"
