@@ -386,6 +386,11 @@ pub mod sys {
     /// `input_info(h, out: *mut InputQueueInfo, len) -> size`. Needs `READ`. Errors:
     /// `BUFFER_TOO_SMALL`.
     pub const INPUT_INFO: u64 = 112;
+    /// `display_output(h, index) -> handle`. Display `index` (0: the primary one, then a second
+    /// HDMI port or more virtio-gpu scanouts, in a fixed order) as a new handle with `h`'s
+    /// rights; `h` is any display handle. A compositor walks the indices until `NOT_FOUND` to
+    /// find every screen. Errors: `NOT_FOUND`, `WRONG_TYPE` (`h` not a display), `LIMIT`.
+    pub const DISPLAY_OUTPUT: u64 = 113;
 
     // ---- wall clock -------------------------------------------------------------------------
     /// `clock_wall() -> ns`. Wall-clock time (UTC) in nanoseconds since the Unix epoch, from

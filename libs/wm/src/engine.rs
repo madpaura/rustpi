@@ -87,6 +87,11 @@ pub struct Engine {
     pub(crate) anim_planes: bool,
     pub(crate) anim_capable: bool,
     pub(crate) gpu_anim: bool,
+    /// [`Config::mirror`], [`Config::screen_side`] and how many screens the host has
+    /// ([`Engine::set_screens_connected`]).
+    pub(crate) mirror: bool,
+    pub(crate) screen_side: u8,
+    pub(crate) screens: u8,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -115,6 +120,12 @@ pub struct Engine {
     pub(crate) cursors: CursorSet,
     /// Cursor size at 100 % ([`Config::cursor_size`]).
     pub(crate) cursor_base: i32,
+    /// The screens, in desktop coordinates: `[0]` the primary one (top-left at the origin,
+    /// `screen` pixels: the panel, dock and launcher live there), then the others where the
+    /// host placed them ([`Engine::set_outputs`]).
+    pub(crate) outputs: Vec<Rect>,
+    /// Their bounding box: where windows may go.
+    pub(crate) desktop: Rect,
     /// The mode the display booted in.
     pub(crate) boot_screen: Size,
     /// [`Config::fixed_resolution`].
@@ -249,6 +260,8 @@ impl Engine {
         kbd.repeat_interval = cfg.repeat_interval_ms;
         let mut e = Engine {
             screen,
+            outputs: alloc::vec![Rect::new(0, 0, screen.w, screen.h)],
+            desktop: Rect::new(0, 0, screen.w, screen.h),
             frame_interval: cfg.frame_interval_ms.max(1) as u64,
             reduce_motion: cfg.reduce_motion,
             sw_cursor: cfg.software_cursor,
@@ -256,6 +269,9 @@ impl Engine {
             anim_planes: false,
             anim_capable: false,
             gpu_anim: cfg.gpu_anim,
+            mirror: cfg.mirror,
+            screen_side: cfg.screen_side.min(vibe_proto::SCREEN_BELOW),
+            screens: 1,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -343,9 +359,86 @@ impl Engine {
     // -----------------------------------------------------------------------------------------
     // Configuration
 
-    /// Screen size.
+    /// Screen size (the primary screen's, with several).
     pub fn screen_size(&self) -> Size {
         self.screen
+    }
+
+    /// How the user wants several screens: mirrored, else where the others sit
+    /// ([`vibe_proto::SCREEN_RIGHT`] ...).
+    pub fn screen_arrangement(&self) -> (bool, u8) {
+        (self.mirror, self.screen_side)
+    }
+
+    /// How many screens the host drives (Settings shows the arrangement with more than one).
+    pub fn set_screens_connected(&mut self, n: u8) {
+        if n.max(1) != self.screens {
+            self.screens = n.max(1);
+            self.broadcast_settings();
+        }
+    }
+
+    /// The screens in desktop coordinates: `[0]` the primary one, then the others.
+    pub fn outputs(&self) -> &[Rect] {
+        &self.outputs
+    }
+
+    /// The desktop: the bounding box of every screen.
+    pub fn desktop(&self) -> Rect {
+        self.desktop
+    }
+
+    /// Places more screens beside the primary one (`others`, desktop coordinates, the primary
+    /// being `(0, 0)` and [`Engine::screen_size`]); empty: the primary alone. A screen that is
+    /// empty or overlaps one already placed is left out. Windows are re-fitted onto the screens
+    /// they are on (or the nearest one) and everything is repainted.
+    pub fn set_outputs(&mut self, others: &[Rect]) {
+        let mut outs = alloc::vec![Rect::new(0, 0, self.screen.w, self.screen.h)];
+        for r in others {
+            if !r.is_empty() && !outs.iter().any(|o| o.intersects(r)) {
+                outs.push(*r);
+            }
+        }
+        if outs == self.outputs {
+            return;
+        }
+        self.outputs = outs;
+        self.desktop = self.outputs.iter().fold(Rect::EMPTY, |a, r| a.union(r));
+        self.refit_windows();
+        self.pointer = self.onto_outputs(self.pointer.x, self.pointer.y);
+        self.damage_all();
+    }
+
+    /// The screen containing `p`, else the nearest one.
+    pub(crate) fn output_at(&self, p: Point) -> Rect {
+        let d2 = |o: &Rect| {
+            let dx = (o.x - p.x).max(p.x - (o.right() - 1)).max(0) as i64;
+            let dy = (o.y - p.y).max(p.y - (o.bottom() - 1)).max(0) as i64;
+            dx * dx + dy * dy
+        };
+        self.outputs
+            .iter()
+            .copied()
+            .min_by_key(d2)
+            .unwrap_or(Rect::new(0, 0, self.screen.w, self.screen.h))
+    }
+
+    /// The screen a frame is on: the one holding its centre (else the nearest).
+    pub(crate) fn output_of(&self, f: Rect) -> Rect {
+        self.output_at(Point::new(f.x + f.w / 2, f.y + f.h / 2))
+    }
+
+    /// Where windows maximize on screen `out`: the primary's [`Engine::work_area`], another
+    /// screen whole (the panel and dock are on the primary).
+    pub(crate) fn work_area_on(&self, out: Rect) -> Rect {
+        if out == self.outputs[0] { self.work_area() } else { out }
+    }
+
+    /// `(x, y)` moved onto the nearest screen (screens of different sizes leave corners of the
+    /// desktop that no screen shows: the pointer never goes there).
+    pub(crate) fn onto_outputs(&self, x: i32, y: i32) -> Point {
+        let o = self.output_at(Point::new(x, y));
+        Point::new(x.clamp(o.x, o.right() - 1), y.clamp(o.y, o.bottom() - 1))
     }
 
     /// The area windows maximize into (the screen minus the panel; Bay: minus the top bar and
@@ -492,6 +585,23 @@ impl Engine {
         self.popup.open = false;
         self.calendar.open = false;
         self.switcher.open = false;
+        // The primary screen changed size: the others stay where the host put them (it places
+        // them again with `set_outputs` when the arrangement changes).
+        self.outputs[0] = Rect::new(0, 0, size.w, size.h);
+        let others: Vec<Rect> = self.outputs[1..].iter().copied().filter(|o| !o.intersects(&self.outputs[0])).collect();
+        self.outputs.truncate(1);
+        self.outputs.extend(others);
+        self.desktop = self.outputs.iter().fold(Rect::EMPTY, |a, r| a.union(r));
+        self.refit_windows();
+        self.relayout_panel();
+        self.pointer = self.onto_outputs(self.pointer.x, self.pointer.y);
+        self.damage_all();
+        self.broadcast_settings();
+    }
+
+    /// After the screens changed: maximized, tiled and fullscreen windows fill their screen's
+    /// area again, the others are kept on a screen.
+    fn refit_windows(&mut self) {
         for i in 0..self.wins.len() {
             let mode = self.wins[i].mode;
             let id = self.wins[i].id;
@@ -506,10 +616,6 @@ impl Engine {
             }
             self.configure(i, false);
         }
-        self.relayout_panel();
-        self.pointer = Point::new(self.pointer.x.min(size.w - 1), self.pointer.y.min(size.h - 1));
-        self.damage_all();
-        self.broadcast_settings();
     }
 
     /// True if the dark theme is active.
@@ -708,6 +814,9 @@ impl Engine {
             accent: self.accent,
             gpu_anim: self.gpu_anim,
             gpu_anim_available: self.anim_capable,
+            mirror: self.mirror,
+            screen_side: self.screen_side,
+            screens: self.screens,
         }
     }
 
@@ -803,6 +912,27 @@ impl Engine {
                 if c {
                     self.gpu_anim = *v;
                     self.apply_anim_planes();
+                    self.broadcast_settings();
+                }
+                c
+            }
+            // The host arranges the screens again (`Engine::screen_arrangement`) when it sees
+            // these among the setting changes.
+            Setting::Mirror(v) => {
+                let c = *v != self.mirror;
+                if c {
+                    self.mirror = *v;
+                    self.broadcast_settings();
+                }
+                c
+            }
+            Setting::ScreenSide(v) => {
+                if *v > vibe_proto::SCREEN_BELOW {
+                    return false;
+                }
+                let c = *v != self.screen_side;
+                if c {
+                    self.screen_side = *v;
                     self.broadcast_settings();
                 }
                 c
@@ -1005,6 +1135,14 @@ impl Engine {
     /// these rectangles). Sends [`Event::FrameDone`] to windows that committed since the last
     /// frame. Returns an empty region (touching no pixel) when nothing changed.
     pub fn render(&mut self, now: u64, target: &mut Canvas<'_>) -> Region {
+        self.render_outputs(now, core::slice::from_mut(target))
+    }
+
+    /// [`Engine::render`] for several screens: `targets` are canvases over each screen's
+    /// framebuffer in desktop coordinates (`vibe_gfx::Canvas::new_at` at the screen's place in
+    /// [`Engine::outputs`]); each gets the damage that falls on it. Returns the damage in
+    /// desktop coordinates (split it per screen for the presents).
+    pub fn render_outputs(&mut self, now: u64, targets: &mut [Canvas<'_>]) -> Region {
         self.now = self.now.max(now);
         self.step_anims();
         self.step_wallpaper(self.now);
@@ -1016,8 +1154,12 @@ impl Engine {
         }
         self.prepare();
         let mut damage = core::mem::take(&mut self.damage);
-        damage.clip_to(&Rect::new(0, 0, self.screen.w, self.screen.h));
-        self.compose(target, &damage);
+        damage.clip_to(&self.desktop);
+        for t in targets.iter_mut() {
+            let mut d = damage.clone();
+            d.clip_to(&t.bounds());
+            self.compose(t, &d);
+        }
         self.stats.frames += 1;
         self.stats.pixels += damage.area();
         let now = self.now;
@@ -1028,8 +1170,6 @@ impl Engine {
                 self.send(c, Event::FrameDone { window: id, time_ms: now });
             }
         }
-        // Frames stay on the interval grid: one that is late by less than an interval counts
-        // from when it was due, so host timer slack does not add up into a lower frame rate.
         let due = self.last_frame.map(|t| t + self.frame_interval);
         self.last_frame = Some(match due {
             Some(d) if now >= d && now < d + self.frame_interval => d,
@@ -1057,19 +1197,19 @@ impl Engine {
         }
         self.prepare();
         let mut all = Region::new();
-        all.add(Rect::new(0, 0, self.screen.w, self.screen.h));
+        all.add(self.desktop);
         self.compose(target, &all);
     }
 
     /// Marks the whole screen for repainting (e.g. the framebuffer was lost).
     pub fn damage_all(&mut self) {
-        self.damage.add(Rect::new(0, 0, self.screen.w, self.screen.h));
+        self.damage.add(self.desktop);
     }
 
     /// Marks `r` for repainting: the host draws a video there itself (one the display left
     /// without a plane), over the window's freshly drawn (transparent) video area.
     pub fn damage_rect(&mut self, r: Rect) {
-        let r = r.intersect(&Rect::new(0, 0, self.screen.w, self.screen.h));
+        let r = r.intersect(&self.desktop);
         if !r.is_empty() {
             self.damage.add(r);
         }

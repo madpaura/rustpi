@@ -114,6 +114,9 @@ fn events() -> Vec<Event> {
                 accent: 5,
                 gpu_anim: false,
                 gpu_anim_available: true,
+                mirror: true,
+                screen_side: crate::SCREEN_BELOW,
+                screens: 2,
             },
         },
     ]
@@ -300,7 +303,7 @@ fn settings_messages() {
     Request::GetSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [16]);
     // Unknown setting tag, bad bool, over-long layout name.
-    assert_eq!(Request::decode(&[17, 15, 0], &[]), Err(DecodeError::BadValue));
+    assert_eq!(Request::decode(&[17, 17, 0], &[]), Err(DecodeError::BadValue));
     assert_eq!(Request::decode(&[17, 0, 2], &[]), Err(DecodeError::BadValue));
     let long = Request::SetSetting { setting: Setting::Layout("x".repeat(MAX_LAYOUT_NAME + 1)) };
     assert_eq!(long.encode(&mut b, &mut h), Err(EncodeError::TooLong));
@@ -353,6 +356,9 @@ fn settings_messages() {
             accent: 2,
             gpu_anim: false,
             gpu_anim_available: false,
+            mirror: false,
+            screen_side: crate::SCREEN_RIGHT,
+            screens: 1,
         }
     );
     // Settings events are not about a window.
@@ -400,8 +406,9 @@ fn display_settings() {
     let snd = Settings { sound_output: SOUND_HDMI, volume: 55, ..s.clone() };
     Event::FullSettings { settings: snd.clone() }.encode(&mut b, &mut h).unwrap();
     // Then the wallpaper: its name (u16 length + bytes) and the interval (u16); then the
-    // window style (u8), the dock's pins (u16 length + bytes) and the accent (u8).
-    let tail = 2 + snd.wallpaper.len() + 2 + 1 + 2 + snd.dock_pins.len() + 1 + 2;
+    // window style (u8), the dock's pins (u16 length + bytes) and the accent (u8); the display
+    // animation's two bools; the screens: mirror (bool), side and count (u8 each).
+    let tail = 2 + snd.wallpaper.len() + 2 + 1 + 2 + snd.dock_pins.len() + 1 + 2 + 3;
     assert_eq!(b[b.len() - tail - 2..b.len() - tail], [2, 55]);
     assert_eq!(b[b.len() - tail..b.len() - tail + 2], (snd.wallpaper.len() as u16).to_le_bytes());
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: snd }));
@@ -425,15 +432,24 @@ fn display_settings() {
     let ws = Settings { window_style: WINDOW_BAY, ..s.clone() };
     Event::FullSettings { settings: ws.clone() }.encode(&mut b, &mut h).unwrap();
     let pins = 2 + ws.dock_pins.len();
-    assert_eq!(b[b.len() - pins - 4], WINDOW_BAY);
+    assert_eq!(b[b.len() - pins - 7], WINDOW_BAY);
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: ws }));
     // Accent: tag 13, the last byte of FullSettings.
     Request::SetSetting { setting: Setting::Accent(4) }.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [17, 13, 4]);
     let ac = Settings { accent: 7, ..s.clone() };
     Event::FullSettings { settings: ac.clone() }.encode(&mut b, &mut h).unwrap();
-    assert_eq!(b[b.len() - 3], 7);
+    assert_eq!(b[b.len() - 6], 7);
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: ac }));
+    // Screens: tags 15 and 16; mirror, side and count are the last three bytes.
+    Request::SetSetting { setting: Setting::Mirror(true) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 15, 1]);
+    Request::SetSetting { setting: Setting::ScreenSide(SCREEN_ABOVE) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 16, 2]);
+    let sc = Settings { mirror: true, screen_side: SCREEN_LEFT, screens: 2, ..s.clone() };
+    Event::FullSettings { settings: sc.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b[b.len() - 3..], [1, SCREEN_LEFT, 2]);
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: sc }));
     let long = Setting::Wallpaper("x".repeat(MAX_WALLPAPER_NAME + 1));
     assert_eq!(Request::SetSetting { setting: long }.encode(&mut b, &mut h), Err(EncodeError::TooLong));
     // Too many modes: refused both ways.

@@ -73,6 +73,8 @@ pub enum Msg {
     Accent(CanvasEvent),
     Motion(bool),
     GpuAnim(bool),
+    Mirror(bool),
+    ScreenSide(usize),
     WindowStyle(usize),
     Layout(usize),
     Typed,
@@ -327,6 +329,11 @@ impl SettingsApp {
         if let Some(k) = self.modes.iter().position(|m| *m == res) {
             ui.set_selected(self.ids.resolution, Some(k));
         }
+        // Several screens: mirrored or where the others sit (the side means nothing mirrored).
+        ui.set_visible(self.ids.screens_card, s.screens > 1);
+        ui.set_checked(self.ids.mirror, s.mirror);
+        ui.set_selected(self.ids.screen_side, Some((s.screen_side as usize).min(3)));
+        ui.set_enabled(self.ids.screen_side, !s.mirror);
         // Scales that would leave less than the minimum logical screen are disabled.
         let allowed = pages::SCALES.map(|p| vibe_proto::scale_allowed(res, p));
         ui.set_items_enabled(self.ids.scale, &allowed);
@@ -614,6 +621,12 @@ impl App for SettingsApp {
             Msg::AboutLogo(_) => {}
             Msg::Motion(on) => self.set(Setting::ReduceMotion(on)),
             Msg::GpuAnim(on) => self.set(Setting::GpuAnim(on)),
+            Msg::Mirror(on) => self.set(Setting::Mirror(on)),
+            Msg::ScreenSide(i) => {
+                if i <= vibe_proto::SCREEN_BELOW as usize && i as u8 != self.settings.screen_side {
+                    self.set(Setting::ScreenSide(i as u8));
+                }
+            }
             Msg::WindowStyle(i) => {
                 if i <= vibe_proto::WINDOW_BAY as usize && i as u8 != self.settings.window_style {
                     self.set(Setting::WindowStyle(i as u8));

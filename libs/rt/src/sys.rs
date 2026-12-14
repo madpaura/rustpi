@@ -395,6 +395,19 @@ pub fn display_framebuffer(h: u32, cache: u32) -> Result<u32> {
     .map(|v| v as u32)
 }
 
+pub fn display_output(h: u32, index: u32) -> Result<u32> {
+    ret(raw(
+        sys::DISPLAY_OUTPUT,
+        h as u64,
+        index as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
 pub fn display_present(h: u32, rects: &[vibe_abi::DisplayRect]) -> Result<u64> {
     ret(raw(
         sys::DISPLAY_PRESENT,

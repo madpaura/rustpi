@@ -250,7 +250,25 @@ only on context switch between user threads.
 - Displays (`kernel/src/drivers/display.rs`): virtio-gpu, else a firmware `simple-framebuffer` node, else
   QEMU `ramfb` (through `fw_cfg`), else headless; `display=virtio|simplefb|ramfb|none` forces one. The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
-  firmware one has a fixed mode.
+  firmware one has a fixed mode. **Several screens** (up to `display::MAX_DISPLAYS`, 4): the first is the
+  display, the others `display::register_extra`; each is its own `Display` object, reached from any display
+  handle by `DISPLAY_OUTPUT` (113: handle, index -> a handle with the same rights; `NOT_FOUND` past the last;
+  `vibe_rt::display::Display::output`). virtio-gpu gives one per enabled scanout (`gpuoutputs=N` forces the
+  first N; `cargo xtask run --outputs N`, screenshot scripts' `shothead N FILE`); the Pi 4's second HDMI port
+  is a second HVS instance (`bcm2835_hvs::register_second`: the firmware's display 1, its own channel,
+  PixelValve, list slots, EDID and timing, no video planes; `max_framebuffers=2` in the card's config.txt;
+  `hdmi1=off`; experimental, not yet seen on a board, its scanout charged to the first screen's video budget).
+  The compositor (`Screen` in `user/compositor`) extends the desktop over them (the engine's
+  `Engine::set_outputs`: rectangles in desktop coordinates, the primary at the origin; panel, dock and
+  launcher on the primary; windows maximize on the screen they are on; the pointer never leaves the screens;
+  the shared edge does not snap; `render_outputs` draws each screen through `Canvas::new_at`) or mirrors
+  the primary onto them (scaled to fit, nearest pixel), as the desktop settings say (`Settings::mirror`,
+  `Settings::screen_side`: right/left/above/below; keys `mirror_screens`, `screen_side`; Settings -> Display
+  shows them with more than one screen, `Settings::screens`). With several screens the kernel does not track
+  the cursor: the compositor moves it and shows it on the screen under the pointer. The wallpaper is the
+  primary's picture, its edge pixels stretched where another screen is larger; videos show on the primary's
+  planes only. 4K: the EDID table has 2560x1440 and 3840x2160 at 30 and 60 Hz; the Pi 4's first port does 4K60
+  (`hdmi_enable_4kp60=1`), its second 340 MHz (4K30).
 - Two boot paths, one kernel entry (arm64 `Image` protocol: MMU off, `x0` = DTB, EL1 or EL2): QEMU
   `-kernel`/`-initrd` (default), or UEFI (`--uefi`): EDK2 runs `EFI/BOOT/BOOTAA64.EFI` from the GPT disk
   image, which loads `vibeos/kernel` + `vibeos/system.img` from the ESP and passes everything (bootargs from
@@ -785,7 +803,7 @@ userspace).
 cargo xtask build            # build kernel (+ userland + image when they exist)
 cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN,
                              # --res 1920x1200, --scale 150, --mouse: a relative mouse as well,
-                             # moved by screenshot scripts' `rmove DX DY`,
+                             # moved by screenshot scripts' `rmove DX DY`, --outputs 2: two screens,
                              # --no-net, --hostfwd tcp::8080-:80)
 cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail

@@ -168,6 +168,7 @@ options:
                         the default virtio disk. Implies the xHCI; add --usb for USB input too
   --mouse               a relative mouse next to the tablet (as on the Pi: the kernel moves the
                         hardware cursor from its moves); screenshot scripts move it with `rmove`
+  --outputs N           virtio-gpu with N screens (1..4; `gpuoutputs=N`): a multi-screen desktop
   --res WxH             screen resolution: the virtio-gpu boots in this mode (default
                         1280x800) and it wins over a resolution saved in the desktop
                         preferences (`res=`)
@@ -235,6 +236,8 @@ struct Opts {
     tz_given: bool,
     /// virtio-gpu boot mode (`--res`).
     screen: (u32, u32),
+    /// virtio-gpu heads (`--outputs N`, 1..=4).
+    outputs: u32,
     /// A relative mouse next to the tablet (`--mouse`).
     mouse: bool,
     gpu: Gpu,
@@ -286,6 +289,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         desktop: Vec::new(),
         tz_given: false,
         screen: qemu::SCREEN,
+        outputs: 1,
         mouse: false,
         gpu: Gpu::Virtio,
         uefi: false,
@@ -389,6 +393,17 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 screenshot::KEY_PACE_MS.store(40, Ordering::Relaxed);
             }
             "--usb-disk" => o.usb_disk = Some(val("--usb-disk")?),
+            "--outputs" => {
+                let v = val("--outputs")?;
+                o.outputs = v
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=4).contains(n))
+                    .ok_or_else(|| format!("bad --outputs {v} (1 to 4)"))?;
+                if o.outputs > 1 {
+                    o.desktop.push(format!("gpuoutputs={}", o.outputs));
+                }
+            }
             "--res" => {
                 let v = val("--res")?;
                 o.screen = parse_res(&v).ok_or_else(|| format!("bad --res {v} (WIDTHxHEIGHT)"))?;
@@ -695,6 +710,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
             })
             .collect(),
         screen: o.screen,
+        outputs: o.outputs,
         mouse: o.mouse,
         gpu: o.gpu,
         uefi,

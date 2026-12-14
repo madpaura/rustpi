@@ -294,6 +294,10 @@ pub struct Config {
     pub accent: u8,
     /// Window animations on the display where it can ([`vibe_proto::Settings::gpu_anim`]).
     pub gpu_anim: bool,
+    /// Several screens show the same picture ([`vibe_proto::Settings::mirror`]).
+    pub mirror: bool,
+    /// Where the other screens sit ([`vibe_proto::Settings::screen_side`]).
+    pub screen_side: u8,
 }
 
 /// The network as the Bay top bar shows it ([`Engine::set_network`]).
@@ -357,6 +361,8 @@ impl Default for Config {
             dock_pins: alloc::string::String::from(vibe_proto::DEFAULT_DOCK_PINS),
             accent: 0,
             gpu_anim: true,
+            mirror: false,
+            screen_side: vibe_proto::SCREEN_RIGHT,
         }
     }
 }

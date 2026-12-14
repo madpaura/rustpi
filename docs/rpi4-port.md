@@ -326,7 +326,15 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
   below a limit, or bounce buffers. Cross-cutting.
 - **P1 S** Watchdog, reset and power-off (`brcm,bcm2711-pm`, the Pi 3's block).
 - **P2 S** CPU clock governor and the under-voltage warning (firmware mailbox, as on the Pi 3).
-- **P3 M** 8 GB boards: RAM above 4 GB, 32-bit DMA devices.
+- **P3 M (built blind)** 8 GB boards: RAM above 4 GB, 32-bit DMA devices. Audited: RAM comes from
+  the device tree's ranges, every device with an address limit allocates below it (`mm::dma`, the
+  lowest window: 1 GB on the Pi 4) and everything else may live anywhere; the whole QEMU suite passes
+  with 8 GiB (`--mem 8192`). Not yet seen on an 8 GB board.
+- **P3 M (built blind)** Dual HDMI and 4K: the second port as a second HVS instance
+  (`bcm2835_hvs::register_second`, `max_framebuffers=2`, `hdmi1=off`), the desktop extended or
+  mirrored (CLAUDE.md, "Several screens"); 2560x1440 and 3840x2160 at 30/60 Hz in the EDID table,
+  `hdmi_enable_4kp60=1` (port 0), port 1 capped at 340 MHz (4K30). Board checks to do: a monitor on
+  each port (log lines `hvs: display 1 on HDMI 1`), 4K60 on port 0, the video budget at 1440p and 4K.
 
 ### 3. Debugging and testing
 - **P0 done** JTAG (above).
@@ -395,4 +403,4 @@ P2: parity with the Pi 3. P3: beyond the Pi 3. Sizes: S days, M about a week, L 
 | M1 (done) | Desktop with keyboard and mouse | framebuffer, PCIe + xHCI, SD card, RNG, GPIO |
 | M2 (Ethernet, WiFi: done) | Network and a release | Ethernet, header parity, LEDs, card image (experimental) |
 | M3 (WiFi, Bluetooth, codecs, HVS5, sound: up) | Pi 3 parity | WiFi, Bluetooth, sound, video, HVS5 |
-| M4 | Beyond | 8 GB, USB 3, dual HDMI, extra buses |
+| M4 (USB 3, extra buses: up; 8 GB, dual HDMI: built, not seen) | Beyond | 8 GB, USB 3, dual HDMI, extra buses |

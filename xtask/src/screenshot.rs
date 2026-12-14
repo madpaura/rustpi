@@ -39,6 +39,7 @@ any --res / --scale; the PNG has the screen's current size, also after a mode sw
   wait TEXT       wait (10 s max) until the serial console prints TEXT after the previous
                   wait's match (quote it to include ';')
   shot FILE       take an extra screenshot now (PNG; .ppm for PPM)
+  shothead N FILE the same, of virtio-gpu head N (with --outputs: 1 is the second screen)
 
 Examples:
   cargo xtask screenshot target/desk.png
@@ -131,6 +132,7 @@ fn crate_value_opt(a: &str) -> bool {
             | "--theme"
             | "--tz"
             | "--res"
+            | "--outputs"
             | "--scale"
             | "--gpu"
             | "--bus"
@@ -408,6 +410,21 @@ impl Session {
         Ok(())
     }
 
+    /// `screendump` of head `head` of the virtio-gpu (`--outputs`: its device id is `gpu0`).
+    pub fn screendump_head(&mut self, head: u32, path: &Path) -> Result<(), String> {
+        let abs = std::env::current_dir().map_err(|e| e.to_string())?.join(path);
+        let _ = std::fs::remove_file(&abs);
+        let a = format!(
+            "{{\"filename\":{},\"format\":\"png\",\"device\":\"gpu0\",\"head\":{head}}}",
+            quote(&abs.display().to_string())
+        );
+        self.qmp("screendump", Some(&a))?;
+        if !abs.exists() {
+            return Err(format!("screendump did not create {}", abs.display()));
+        }
+        Ok(())
+    }
+
     /// `screendump` of the primary console; `.ppm` paths are written as PPM, others as PNG.
     pub fn screendump(&mut self, path: &Path) -> Result<(), String> {
         let abs = if path.is_absolute() {
@@ -495,6 +512,12 @@ impl Session {
                     self.wait_serial(&arg, Duration::from_secs(10))?;
                 }
                 "shot" => self.screendump(Path::new(&arg))?,
+                "shothead" => {
+                    let (n, file) = arg
+                        .split_once(' ')
+                        .ok_or("shothead N FILE")?;
+                    self.screendump_head(num(n)?, Path::new(file.trim()))?;
+                }
                 other => return Err(format!("unknown script command '{other}'")),
             }
         }

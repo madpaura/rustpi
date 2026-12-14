@@ -39,6 +39,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::DISPLAY_SET_MODE => display_set_mode(hv(a[0])?, a[1], a[2]),
         sys::DISPLAY_MODES => display_modes(hv(a[0])?, a[1], a[2]),
         sys::DISPLAY_VIDEO => display_video(hv(a[0])?, a[1], a[2]),
+        sys::DISPLAY_OUTPUT => display_output(hv(a[0])?, a[1]),
         sys::INPUT_READ => input_read(hv(a[0])?, a[1], a[2]),
         sys::INPUT_DEVICES => input_devices(hv(a[0])?, a[1], a[2]),
         sys::INPUT_INFO => input_info(hv(a[0])?, a[1], a[2]),
@@ -89,6 +90,18 @@ fn display_framebuffer(h: u32, cache: u64) -> SysResult {
     let vmo = d.framebuffer_vmo(cache)?;
     let r = FB_RIGHTS | (e.rights & rights::WRITE);
     p.add_handle(vmo, r).map(u64::from)
+}
+
+fn display_output(h: u32, index: u64) -> SysResult {
+    let p = proc::current();
+    let e = p.handle(h)?;
+    crate::object::downcast::<Display>(e.obj.clone()).ok_or(Error::WRONG_TYPE)?;
+    let i = usize::try_from(index).map_err(|_| Error::NOT_FOUND)?;
+    let d = crate::object::display::get_nth(i).ok_or(Error::NOT_FOUND)?;
+    if !p.with_handles(|t| t.has_room(1)) {
+        return Err(Error::LIMIT);
+    }
+    p.add_handle(d, e.rights).map(u64::from)
 }
 
 fn display_present(h: u32, rects: u64, n: u64) -> SysResult {
