@@ -41,6 +41,26 @@ fn client_msgs(n: &mut Net) -> Vec<(u8, Vec<u8>)> {
 }
 
 fn reply(n: &mut Net, req: &[u8], k: u8, lease: u32) {
+    reply_as(n, req, k, lease, Form::Broadcast);
+}
+
+/// How the server addresses its reply (RFC 2131 4.1 leaves it some choice).
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    /// 255.255.255.255 to ff:ff:ff:ff:ff:ff (honours our BROADCAST flag).
+    Broadcast,
+    /// To the offered address and the client's MAC (ignores the flag).
+    Unicast,
+    /// To the subnet's broadcast address (10.0.2.255), Ethernet broadcast.
+    SubnetBroadcast,
+}
+
+fn reply_as(n: &mut Net, req: &[u8], k: u8, lease: u32, form: Form) {
+    let (dst_ip, dst_mac) = match form {
+        Form::Broadcast => (Ipv4Addr::BROADCAST, MacAddr::BROADCAST),
+        Form::Unicast => (OFFERED, mac(1)),
+        Form::SubnetBroadcast => (Ipv4Addr::new(10, 0, 2, 255), MacAddr::BROADCAST),
+    };
     let msg = dhcp::server_reply(
         req,
         k,
@@ -55,11 +75,11 @@ fn reply(n: &mut Net, req: &[u8], k: u8, lease: u32) {
     let mut f = vec![0u8; eth::HEADER_LEN + ipv4::HEADER_LEN + udp::HEADER_LEN];
     f.extend_from_slice(&msg);
     let o = eth::HEADER_LEN + ipv4::HEADER_LEN;
-    udp::emit(&mut f[o..], SERVER, Ipv4Addr::BROADCAST, 67, 68, msg.len());
+    udp::emit(&mut f[o..], SERVER, dst_ip, 67, 68, msg.len());
     ipv4::emit(
         &mut f[eth::HEADER_LEN..],
         SERVER,
-        Ipv4Addr::BROADCAST,
+        dst_ip,
         ipv4::PROTO_UDP,
         64,
         1,
@@ -67,11 +87,289 @@ fn reply(n: &mut Net, req: &[u8], k: u8, lease: u32) {
     );
     eth::emit(
         &mut f,
-        MacAddr::BROADCAST,
+        dst_mac,
         MacAddr([0x52, 0x55, 10, 0, 2, 2]),
         eth::TYPE_IPV4,
     );
     n.inject(0, f);
+}
+
+/// Option `code` of a DHCP message.
+fn option(m: &[u8], code: u8) -> Option<Vec<u8>> {
+    let mut o = &m[240..];
+    while let Some(&c) = o.first() {
+        match c {
+            0 => {
+                o = &o[1..];
+                continue;
+            }
+            255 => return None,
+            _ => {}
+        }
+        let len = *o.get(1)? as usize;
+        let v = o.get(2..2 + len)?;
+        if c == code {
+            return Some(v.to_vec());
+        }
+        o = &o[2 + len..];
+    }
+    None
+}
+
+fn xid(m: &[u8]) -> u32 {
+    u32::from_be_bytes([m[4], m[5], m[6], m[7]])
+}
+
+/// A stack whose link is down from the start (the Banana Pi: the PHY negotiates for ~15 s).
+fn late_link_net(seed: u64) -> Net {
+    let mut n = Net::new(1, seed);
+    let now = n.now;
+    n.s(0).set_link(false, now);
+    n.s(0).configure_static(None, None, &[]).unwrap();
+    n.s(0).start_dhcp(now);
+    n.s(0).set_dhcp_trace(true);
+    n.stop_on_foreign = true;
+    n
+}
+
+/// Runs `d` with the link down: nothing may be sent, no deadline may wake us.
+fn link_down_for(n: &mut Net, d: u64) {
+    assert_eq!(n.s(0).next_deadline(), None, "a deadline while the link is down");
+    n.run_for(d);
+    assert!(
+        client_msgs(n).is_empty(),
+        "a DHCP message went out without a link"
+    );
+}
+
+/// The board's sequence: link down at boot, up 15 s later, then the server answers in `form`.
+/// The lease must arrive right after link-up (no back-off carried over).
+fn late_link_then(form: Form, seed: u64) {
+    let mut n = late_link_net(seed);
+    link_down_for(&mut n, 15 * S);
+    let up = n.now;
+    n.s(0).set_link(true, up);
+    let ok = n.run_until(10 * S, |n| {
+        for (k, m) in client_msgs(n) {
+            match k {
+                kind::DISCOVER => reply_as(n, &m, kind::OFFER, 3600, form),
+                kind::REQUEST => reply_as(n, &m, kind::ACK, 3600, form),
+                _ => {}
+            }
+        }
+        n.s(0).addr().is_some()
+    });
+    assert!(ok, "{form:?}: no lease");
+    assert!(n.now - up < 10 * MS, "{form:?}: bound {} ms after link-up", (n.now - up) / MS);
+    assert_eq!(n.s(0).addr(), Some((OFFERED, 24)));
+    // The trace saw both replies taken, with how they were addressed.
+    let mut notes = Vec::new();
+    n.s(0).take_dhcp_notes(&mut notes);
+    let taken: Vec<_> = notes
+        .iter()
+        .filter_map(|x| match x {
+            dhcp::Note::Received {
+                kind, rx, dropped: None, ..
+            } => Some((*kind, rx.dst, rx.eth_broadcast)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(taken.len(), 2, "{form:?}: {notes:?}");
+    assert_eq!(taken[0].0, kind::OFFER);
+    assert_eq!(taken[1].0, kind::ACK);
+    let text: Vec<String> = notes.iter().map(|x| x.to_string()).collect();
+    assert!(text.iter().any(|t| t.contains("sent DISCOVER #1")), "{text:?}");
+    assert!(text.iter().any(|t| t.contains("-> bound")), "{text:?}");
+}
+
+#[test]
+fn late_link_broadcast_replies() {
+    late_link_then(Form::Broadcast, 11);
+}
+
+#[test]
+fn late_link_unicast_replies() {
+    late_link_then(Form::Unicast, 12);
+}
+
+#[test]
+fn late_link_subnet_broadcast_replies() {
+    late_link_then(Form::SubnetBroadcast, 13);
+}
+
+#[test]
+fn link_up_starts_over_with_a_new_transaction() {
+    // The link reads up at first (QEMU, or a driver that reports late), DISCOVERs go
+    // unanswered, the link drops at 1 s and comes back 15 s later.
+    let mut n = dhcp_net(14);
+    let mut early = Vec::new();
+    n.run_until(8 * S, |n| {
+        for (k, m) in client_msgs(n) {
+            if k == kind::DISCOVER {
+                early.push(m);
+            }
+        }
+        early.len() == 2
+    });
+    assert_eq!(early.len(), 2);
+    let now = n.now;
+    n.s(0).set_link(false, now);
+    link_down_for(&mut n, 15 * S);
+    let up = n.now;
+    n.s(0).set_link(true, up);
+    let mut first = None;
+    n.run_until(S, |n| {
+        if let Some((k, m)) = client_msgs(n).into_iter().next() {
+            first = Some((n.now, k, m));
+        }
+        first.is_some()
+    });
+    let (t, k, m) = first.expect("nothing sent after link-up");
+    assert_eq!(k, kind::DISCOVER);
+    assert_eq!(t, up, "DISCOVER {} ms after link-up", (t - up) / MS);
+    assert_ne!(xid(&m), xid(&early[0]), "the old transaction was kept");
+    assert_eq!(u16::from_be_bytes([m[8], m[9]]), 0, "secs carried over");
+    // A late reply to the old transaction is not taken.
+    reply(&mut n, &early[1], kind::OFFER, 3600);
+    assert_eq!(n.s(0).info().dhcp, Some(dhcp::State::Selecting));
+    // The back-off starts again: the next DISCOVER a second (±250 ms) later.
+    let mut next = None;
+    n.run_until(10 * S, |n| {
+        if !client_msgs(n).is_empty() {
+            next = Some(n.now);
+        }
+        next.is_some()
+    });
+    let gap = next.unwrap() - up;
+    assert!(
+        (750 * MS..=1250 * MS).contains(&gap),
+        "retransmission after {} ms",
+        gap / MS
+    );
+    // And the current transaction completes.
+    assert!(serve(&mut n, 3600, 10 * S));
+}
+
+#[test]
+fn retransmissions_follow_rfc2131() {
+    let mut n = dhcp_net(15);
+    let t0 = n.now;
+    let mut at = Vec::new();
+    n.run_until(400 * S, |n| {
+        for (k, _) in client_msgs(n) {
+            assert_eq!(k, kind::DISCOVER);
+            at.push(n.now);
+        }
+        at.len() == 20
+    });
+    // A second apart while settling (the first 10 s) ...
+    let settling = at.iter().filter(|&&t| t < t0 + dhcp::SETTLE).count();
+    assert!((8..=14).contains(&settling), "{settling} messages while settling");
+    let gaps: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]) / MS).collect();
+    assert!(gaps[..settling - 1].iter().all(|g| (750..=1250).contains(g)), "{gaps:?}");
+    // ... then RFC 2131: 4 s doubling to 64 s, each ±1 s (the first of these is the delay
+    // set by the last message sent while settling).
+    let rfc = &gaps[settling..];
+    let want = [4000u64, 8000, 16000, 32000, 64000, 64000];
+    for (g, w) in rfc.iter().zip(want) {
+        assert!(*g >= w - 1000 && *g <= w + 1000, "gaps {gaps:?}");
+    }
+    // Randomised: not all exactly on the base.
+    assert!(rfc.iter().zip(want).any(|(g, w)| *g != w), "{gaps:?}");
+}
+
+/// Binds, then flaps the link: the lease is confirmed by INIT-REBOOT. Returns the REQUEST.
+fn flap(n: &mut Net) -> Vec<u8> {
+    assert!(serve(n, 3600, S));
+    let now = n.now;
+    n.s(0).set_link(false, now);
+    link_down_for(n, 3 * S);
+    // The address stays while the link is down (connections survive a short flap).
+    assert_eq!(n.s(0).addr(), Some((OFFERED, 24)));
+    let up = n.now;
+    n.s(0).set_link(true, up);
+    let mut req = None;
+    n.run_until(S, |n| {
+        if let Some((k, m)) = client_msgs(n).into_iter().next() {
+            req = Some((n.now, k, m));
+        }
+        req.is_some()
+    });
+    let (t, k, m) = req.expect("nothing after link-up");
+    assert_eq!(t, up);
+    assert_eq!(k, kind::REQUEST);
+    assert_eq!(option(&m, 50), Some(OFFERED.0.to_vec()), "requested address");
+    assert_eq!(option(&m, 54), None, "INIT-REBOOT carries no server id");
+    assert_eq!(&m[12..16], &[0, 0, 0, 0], "ciaddr");
+    assert_eq!(m[10] & 0x80, 0x80, "BROADCAST flag");
+    assert_eq!(n.s(0).info().dhcp, Some(dhcp::State::Requesting));
+    m
+}
+
+#[test]
+fn link_flap_confirms_the_lease() {
+    let mut n = dhcp_net(16);
+    let m = flap(&mut n);
+    reply_as(&mut n, &m, kind::ACK, 3600, Form::Unicast);
+    assert_eq!(n.s(0).info().dhcp, Some(dhcp::State::Bound));
+    assert_eq!(n.s(0).addr(), Some((OFFERED, 24)));
+}
+
+#[test]
+fn link_flap_nak_starts_over() {
+    let mut n = dhcp_net(17);
+    let m = flap(&mut n);
+    reply(&mut n, &m, kind::NAK, 3600);
+    assert_eq!(n.s(0).addr(), None, "a NAK must drop the address");
+    assert!(serve(&mut n, 3600, 10 * S));
+}
+
+#[test]
+fn link_flap_without_answer_keeps_the_lease() {
+    let mut n = dhcp_net(18);
+    n.s(0).set_dhcp_trace(true);
+    flap(&mut n);
+    let t0 = n.now;
+    let mut requests = 1;
+    n.run_until(120 * S, |n| {
+        requests += client_msgs(n).len();
+        n.s(0).info().dhcp == Some(dhcp::State::Bound)
+    });
+    assert_eq!(n.s(0).info().dhcp, Some(dhcp::State::Bound));
+    // A REQUEST a second while settling (10 s), three more on the RFC back-off (4 s, 8 s),
+    // then the lease is kept 16 s after the last: about 38 s after link-up.
+    assert!((11..=16).contains(&requests), "{requests} REQUESTs");
+    let mut notes = Vec::new();
+    n.s(0).take_dhcp_notes(&mut notes);
+    let kept = notes
+        .iter()
+        .find_map(|x| match x {
+            dhcp::Note::State { at, why, .. } if why.contains("keeping the lease") => Some(*at),
+            _ => None,
+        })
+        .expect("no note about keeping the lease");
+    assert!(
+        (30 * S..46 * S).contains(&(kept - t0)),
+        "kept after {} s",
+        (kept - t0) / S
+    );
+    assert_eq!(n.s(0).addr(), Some((OFFERED, 24)));
+    // Back to the lease's own timers: next deadline is T1.
+    assert!(n.s(0).next_deadline().unwrap() > n.now + 1000 * S);
+}
+
+#[test]
+fn trace_is_off_by_default_and_bounded() {
+    let mut n = dhcp_net(19);
+    n.stop_on_foreign = false;
+    n.run_for(100 * S);
+    let mut notes = Vec::new();
+    assert_eq!(n.s(0).take_dhcp_notes(&mut notes), 0);
+    assert!(notes.is_empty());
+    n.s(0).set_dhcp_trace(true);
+    n.run_for(6000 * S);
+    let lost = n.s(0).take_dhcp_notes(&mut notes);
+    assert!(notes.len() <= 64 && lost > 0, "{} kept, {lost} lost", notes.len());
 }
 
 /// Answers DISCOVER with OFFER and REQUEST with ACK (or `on_request`).
@@ -123,12 +421,9 @@ fn lost_packets_are_retried_with_backoff() {
         ignored.len() == 3
     });
     assert_eq!(ignored.len(), 3);
-    // Backoff 1 s, 2 s (+ < 250 ms jitter).
+    // A second apart (±250 ms) while the link settles.
     let gaps: Vec<u64> = ignored.windows(2).map(|w| (w[1] - w[0]) / MS).collect();
-    assert!(
-        gaps[0] >= 1000 && gaps[0] < 1300 && gaps[1] >= 2000 && gaps[1] < 2300,
-        "{gaps:?}"
-    );
+    assert!(gaps.iter().all(|g| (750..=1250).contains(g)), "{gaps:?}");
     // Ignore the first REQUEST too.
     let mut skipped = false;
     let ok = n.run_until(60 * S, |n| {
@@ -230,4 +525,43 @@ fn garbage_replies_are_ignored() {
     }
     assert!(n.s(0).addr().is_none());
     assert!(serve(&mut n, 3600, 10 * S));
+}
+
+/// The Banana Pi bench as measured: link down at boot, up 15 s later; for 5.5 s after that the
+/// network passes nothing in either direction; then the router answers DISCOVER at once but
+/// ignores the first REQUEST after its OFFER (seen once), and replies by broadcast with the
+/// BROADCAST flag echoed. The lease must come within about 1.5 s of the network passing frames.
+#[test]
+fn board_sequence_dead_window_then_lease() {
+    let mut n = late_link_net(20);
+    link_down_for(&mut n, 15 * S);
+    let up = n.now;
+    n.s(0).set_link(true, up);
+    let dead = 5_500 * MS;
+    let mut sent_dead = 0;
+    let mut skipped = false;
+    let ok = n.run_until(30 * S, |n| {
+        for (k, m) in client_msgs(n) {
+            if n.now < up + dead {
+                sent_dead += 1;
+                continue;
+            }
+            match k {
+                kind::DISCOVER => reply(n, &m, kind::OFFER, 43200),
+                kind::REQUEST if !skipped => skipped = true,
+                kind::REQUEST => reply(n, &m, kind::ACK, 43200),
+                _ => {}
+            }
+        }
+        n.s(0).addr().is_some()
+    });
+    assert!(ok);
+    let took = n.now - up;
+    assert!(
+        took < dead + 2_600 * MS,
+        "bound {} ms after link-up ({} messages lost while dead)",
+        took / MS,
+        sent_dead
+    );
+    assert!((4..=8).contains(&sent_dead), "{sent_dead} messages into the dead window");
 }

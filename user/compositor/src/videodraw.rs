@@ -8,7 +8,8 @@
 //! current picture: nearest-neighbour scaling, limited-range BT.601/BT.709 to RGB, the client's
 //! translucent controls (premultiplied) kept over it. A picture is `VC_BUFFER` memory, which
 //! this process sees uncached: each source row used is copied once into a cached row buffer
-//! (wide sequential reads) before its pixels are picked.
+//! (wide sequential reads) before its pixels are picked. (The Amlogic boards' NV12 pictures
+//! are ordinary cached memory and take the same path.)
 
 use alloc::vec::Vec;
 
@@ -114,6 +115,16 @@ pub fn draw(
                 src(0, sy, cx, ry);
                 src(1, sy / 2, cx / 2, ru);
                 src(2, sy / 2, cx / 2, rv_row);
+            } else if b.format == vibe_proto::VIDEO_NV12 {
+                // Y, then one plane of Cb, Cr pairs: the pairs from the one holding `cx`.
+                src(0, sy, cx, ry);
+                seg.clear();
+                seg.resize(2 * half, 0);
+                src(1, sy / 2, cx & !1, &mut seg[..]);
+                for (j, (u, v)) in ru.iter_mut().zip(rv_row.iter_mut()).enumerate() {
+                    *u = seg[2 * j];
+                    *v = seg[2 * j + 1];
+                }
             } else {
                 let sand = Sand {
                     base,

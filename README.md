@@ -226,19 +226,20 @@ loaded by U-Boot):
 | `/data` mounted, first program running | 0.84 s |
 | Desktop on screen | **1.6 s** |
 | USB keyboard and mouse (behind the on-board hub) | 2.7 s |
-| Ethernet link, address by DHCP | 15.8 s, 26.2 s on the bench's two-pair cable: the PHY tries gigabit for 14 s before it settles on 100 Mbit/s |
+| Ethernet link, address by DHCP | 16.7 s, 24.5 s on the bench's two-pair cable: the PHY tries gigabit for 14 s before it settles on 100 Mbit/s |
 
 ### Hardware support
 
 | Area | Support |
 |---|---|
 | CPU | 4 × Cortex-A55, PSCI SMP, GICv2, the Amlogic UART as the serial console |
-| Display | the HDMI picture U-Boot set up (a fixed mode: plug the screen in before power-on), software cursor |
+| Display | the SoC's video output unit, taking over the HDMI picture U-Boot set up (a fixed mode: plug the screen in before power-on): tear-free page flips on the vertical-sync interrupt, frames started just before it; one scaled video plane under the desktop; software cursor |
+| Video | H.264 on the SoC's hardware decoder (with Amlogic's microcode), pictures shown on the video plane with no copy: 1080p30 films in the Video app without a late picture, about 1 % of a CPU; no sound yet, pictures 256 pixels wide or less do not decode |
 | USB | a new xHCI driver on the SoC's DWC3 controller, at USB 2 speeds: the on-board hub, keyboards and mice behind it; USB sticks, external hubs and hot plugging are proven on QEMU's xHCI and not yet tried on the board |
 | Wired network | the on-board Ethernet (DesignWare GMAC, RTL8211F PHY): DHCP, DNS, NTP, HTTP and HTTPS downloads; seen at 100 Mbit/s, gigabit not yet |
 | Storage | SD card: the persistent `/data` volume on the card's second partition, sized to the card at first boot; the on-board eMMC is found and read (it is only written if it carries a vibeOS data partition) |
 | Clock and entropy | NTP (no RTC driver), the SoC's hardware random number generator |
-| Not yet | WiFi and Bluetooth (the M2 Pro's RTL8821CU), sound, hardware video decoding, the header's GPIO and buses, USB 3 speed, live resolution switching |
+| Not yet | WiFi and Bluetooth (the M2 Pro's RTL8821CU), sound, the header's GPIO and buses, USB 3 speed, live resolution switching |
 
 As on the Pi, the real board found what no emulator could: an SD controller that hangs the bus
 unless its clock register is the first one written after a reset, and a PHY that quietly gives
@@ -308,7 +309,8 @@ few seconds more). There is no login.
 - **Bluetooth keyboard or mouse:** Settings → Bluetooth (with the USB keyboard and mouse), Scan,
   Pair. Paired devices reconnect by themselves.
 - **Videos and sound:** the Video app plays H.264 `.mp4` files up to 1080p with AAC sound, on the
-  Pi's hardware decoder. Copy them to `/data`, for example over SSH:
+  Pi's hardware decoder (on the Banana Pi: its own decoder, without sound yet). Copy them to
+  `/data`, for example over SSH:
   `ssh vibe@PI-ADDRESS 'cat > /data/movie.mp4' < movie.mp4`. Settings → Sound picks the headphone
   jack or HDMI.
 - **SSH:** Settings → Remote Login (public-key login: paste your `ssh-ed25519` key there).
@@ -554,4 +556,6 @@ MIT. The GPL's text: [libs/hevc-rpi/LICENSE-GPL-2.0](libs/hevc-rpi/LICENSE-GPL-2
 `/licenses/GPL-2.0.txt` in the system image. The fonts baked into the image, Lato and Source
 Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`). The Raspberry Pi 3's
 firmware files in `firmware/rpi` (boot, WiFi, Bluetooth) are Broadcom's, Cypress's and Raspberry
-Pi's, under their own licences (see [firmware/rpi/README.md](firmware/rpi/README.md)).
+Pi's, under their own licences (see [firmware/rpi/README.md](firmware/rpi/README.md)). The video
+decoder microcode in `firmware/amlogic` is Amlogic's, under its own licence (see
+[firmware/amlogic/README.md](firmware/amlogic/README.md)).

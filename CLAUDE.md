@@ -10,10 +10,11 @@ fix one of them in the same change.
 ## Hard rules
 
 1. **Zero third-party crates.** Kernel, libraries, userland and `xtask` depend only on `core`, `alloc`
-   (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code. The one
-   exception is data, not code: the Raspberry Pi 3's and Pi 4's closed firmware files (GPU boot,
-   WiFi, Bluetooth) committed unmodified under `firmware/rpi/`, pinned, with their licences
-   (`firmware/rpi/README.md`); nothing links against them.
+   (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code. The
+   exceptions are data, not code: closed firmware files the hardware cannot work without,
+   committed unmodified, pinned, with their licences, each set explained in its `README.md`:
+   the Raspberry Pi 3's and Pi 4's (GPU boot, WiFi, Bluetooth) under `firmware/rpi/`, and the
+   Amlogic video decoder's H.264 microcode under `firmware/amlogic/`. Nothing links against them.
 2. **Stable Rust only.** No nightly features, no `build-std`. Toolchain is pinned in `rust-toolchain.toml`.
 3. **Light and fast.** Prefer simple data structures and few allocations. No busy-waiting: idle CPUs sleep
    in `wfi`. No polling loops for I/O: everything is interrupt/event driven. Boot to desktop target: < 1 s.
@@ -58,6 +59,23 @@ libs/gmac/     vibe-gmac     Synopsys DesignWare GMAC 3.70a with Amlogic's glue 
                              register values, normal descriptors, ring bookkeeping, clause-22 and PHY set-up and
                              link decoding, tested against a simulated DMA and PHY; the kernel's `drivers/dwmac/`
                              drives the Banana Pi's wired Ethernet with it
+libs/vpu/      vibe-vpu      Amlogic G12A/SM1 video output unit (pure library): register map, canvas entries, OSD
+                             and encoder decoding, the hand-over check (adopt U-Boot's picture or refuse, naming
+                             the register and value), the OSD colour matrix, the page-flip state machine and
+                             vertical-sync statistics, the video plane VD1 (`video`: NV12 canvases, the scaler,
+                             the register lists in Linux's order, the registers saved and restored, the plane's
+                             state machine, the `vpu=video` test pictures and stages); host-tested against the
+                             BPI-M2 Pro's measured registers.
+                             The kernel's `drivers/meson_vpu.rs` is the Banana Pi's display with it
+libs/vdec/     vibe-vdec     Amlogic G12A/SM1 hardware video decoder, H.264 on VDEC_1 (pure library): register map,
+                             the firmware file's shape, canvas words and buffer sizes, the session as a non-blocking
+                             state machine over an `Io` trait (power-up, firmware DMA, parser packets, the firmware's
+                             commands, picture bookkeeping and recycling, drain, stop) and the blocking API a kernel
+                             object wraps (`driver`); H.264 streams generated from scratch with known pictures
+                             (`synth`: I_PCM and skipped macroblocks) and the decode check the board runs (`check`);
+                             feature `sim`: a simulated decoder with an independent reader of the generated syntax;
+                             a flush that keeps the picture buffers (`stop_keeping`/`open_with`).
+                             The kernel's `drivers/meson_vdec/` is the Banana Pi's decoder with it
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
                              `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
@@ -146,9 +164,11 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              `GROUP NAME VALUE UNIT` line per result, or `--progress` tab-separated records for a
                              program; the `benchmark` app, launcher "Benchmark", runs it and shows it live);
                              every crate here is built and installed
-                             as /bin/<name> in the system image; `video` plays H.264 MP4 on the Pi's hardware
-                             decoder with its AAC sound (or a WAV file), the pictures timed by the sound's clock
-                             (launcher "Video", capability `media`), and H.265 MP4 (Main, Main 10) on the Pi 4's
+                             as /bin/<name> in the system image; `video` plays H.264 MP4 on the machine's hardware
+                             decoder: the Pi's with its AAC sound (or a WAV file), the pictures timed by the
+                             sound's clock; the Amlogic boards' (`vibe_rt::vdec`, no sound there) timed by the
+                             monotonic clock (launcher "Video", capability `media`; its pure half is a library,
+                             `cargo test -p video`); and H.265 MP4 (Main, Main 10) on the Pi 4's
                              HEVC block (`user/video/src/hevc.rs`: the session's DPB slots over a growing pool of
                              SAND buffers shown on video planes; the app links vibe-hevc-rpi, so `/bin/video` is
                              GPL-2.0-or-later as a whole)
@@ -159,9 +179,12 @@ firmware/rpi/                the Raspberry Pis' firmware files (see rule 1): boo
                              the WiFi driver reads the chip's cores from its enumeration ROM and boots the B's
                              Cortex-M3 43430 or the B+'s Cortex-R4 43455; `drivers/usb/lan78xx.rs` the B+'s Ethernet;
                              the Bluetooth patch by board; `hwinfo` `board.support`)
+firmware/amlogic/            the Amlogic video decoder's H.264 microcode (see rule 1), for the S905X3 boards:
+                             xtask puts it into their system images at /lib/firmware/meson/vdec/, where the
+                             kernel's decoder driver loads it when a session opens
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `fat`, `usb`, `mmc`, `gmac`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `fat`, `usb`, `mmc`, `gmac`, `vpu`, `vdec`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`, `hevc-rpi`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -178,9 +201,11 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              the network — Settings -> Network (each a resource handle reduced to
                              that one right); `services` asks init to apply service settings now —
                              Settings -> Remote Login (a write-only duplicate of init's
-                             service-control channel, `vibe_rt::initctl`); `media` opens the VideoCore's media
-                             services (hardware video decode, audio, JPEG) and the Pi 4's H.265 block — the
-                             Video, Hardware encoder, H.265 check and Settings entries (a resource handle with `MEDIA`); `secrets` uses the
+                             service-control channel, `vibe_rt::initctl`); `media` opens the media hardware
+                             (the Pi's VideoCore services: hardware video decode, audio, JPEG; the Pi 4's
+                             H.265 block; the Amlogic boards' video decoder, `VDEC_OPEN`) — the Video,
+                             Hardware encoder, H.265 check and Settings entries (a resource handle with
+                             `MEDIA`); `secrets` uses the
                              protected secret store — the Agent entry only (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
                              program it starts, `vibe_rt::secret::take_for_launch`))
@@ -211,6 +236,10 @@ only on context switch between user threads.
   with U-Boot's own device tree; console, entropy (`drivers/meson_rng.rs`, clock gates `meson_clk.rs`),
   USB, the SD slot and eMMC and wired Ethernet so far. Facts with their sources and what the board showed:
   `docs/bpi-m5-port.md`, `docs/bpi-m5-usb.md`, `docs/bpi-m5-net-mmc.md`; user guide: `docs/bpi-m5.md`. The same image runs the BPI-M2 Pro (same SoC and USB wiring).
+  A block's power domain is never isolated while it may have memory transactions in flight: the
+  video decoder's stop waits for its DMA and closes its request port at the memory controller
+  (DMC_REQ_CTRL, `drivers/meson_dmc.rs`) first; isolating with a transaction in flight hung the
+  whole SoC (`docs/bpi-m5-display-video.md`, "The freeze").
 - USB host controllers (`kernel/src/drivers/usb/mod.rs` picks one per machine: a host-mode DWC2 in the
   tree, else the DWC3, else a PCI xHCI): the Pi's DWC2; xHCI (`usb/xhci/`) on PCI (QEMU `qemu-xhci`,
   `cargo xtask run --usb [--usb-disk FILE]`: hub, keyboard, tablet, optional mouse and stick in place of
@@ -242,15 +271,61 @@ only on context switch between user threads.
   U-Boot left, and reads the PHY once a second for link changes: the one deliberate timer in a driver
   (the PHY's interrupt goes through a GPIO interrupt controller nothing drives). Receive and transmit
   are interrupt driven like virtio-net's. The speed is always the one the PHY reports (it gives up
-  gigabit by itself on a cable that cannot carry it, after more than 10 s). `dwmac=off|promisc`.
+  gigabit by itself on a cable that cannot carry it, after more than 10 s). `dwmac=off|promisc`, bench options as a list `dwmac=fast,slow,noeee,flap` (10/100 only, 10 only, EEE off,
+  autonegotiation restarted once 10 s after the first link-up); link reports (MAC/DMA/MMC/glue/PHY) at link-up, +5 s, +30 s.
 - PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
   firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
   (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every
   virtio device works on either transport (`virtio/transport.rs`: virtio-mmio or modern virtio-pci).
-- Displays (`kernel/src/drivers/display.rs`): virtio-gpu, else a firmware `simple-framebuffer` node, else
-  QEMU `ramfb` (through `fw_cfg`), else headless; `display=virtio|simplefb|ramfb|none` forces one. The
+- Displays (`kernel/src/drivers/display.rs`): virtio-gpu, else on the Amlogic boards the VPU
+  (`drivers/meson_vpu.rs` on `vibe-vpu`: U-Boot's picture adopted without touching the mode, only after
+  the registers it left are checked; clients draw into a cacheable shadow, presents are copied to one of
+  two scan-out buffers and shown by rewriting the plane's canvas entry in the vertical-sync interrupt,
+  which is on only while a flip is in flight; no hardware cursor, fixed mode; on any mismatch it declines
+  and the next kind shows the picture; one video plane, VD1 (`meson_vpu/video.rs`: an NV12 picture in
+  physically contiguous memory, cropped and scaled into a rectangle under the desktop, BT.709 or BT.601
+  limited range; changes made in the same interrupt, a new picture at the same geometry is two canvas
+  entries; the registers it touches read once before and written back as found when it is removed;
+  canvas entries 0x50/0x51, never 0x80..=0xFF, the decoder's; nothing read-modified-written in the
+  interrupt, where OSD1's enable bit reads 0; while it shows, OSD1's premultiplied pixels go through
+  the OSD blend core marked premultiplied and its alpha divide, then a straight postblend:
+  `vibe_vpu::video::Blend`, the vendor kernel's path); `vpu=off|test|video|blend|w0|keepmatrix|late`
+  (`video`, `blend`: bench self-tests before the desktop; experiment-only blend modes `straight`,
+  `postpremult`/`premult`, `divide`, `core` (the default), `coredin`, `coreplain`); it alone
+  sets `display::FLAG_VSYNC` with the measured rate, and the compositor then starts frames just before
+  the sync instead of right after a completion: `vibe_wm::pacing`), else a firmware
+  `simple-framebuffer` node, else QEMU `ramfb` (through `fw_cfg`), else headless;
+  `display=virtio|meson|simplefb|ramfb|none` forces one (`meson` still falls back to `simplefb`). The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
   firmware one has a fixed mode.
+- The Amlogic boards' H.264 decoder (`kernel/src/drivers/meson_vdec/` on `vibe-vdec`; `amlogic,sm1-vdec`, VDEC_1
+  with Amlogic's firmware from `/lib/firmware/meson/vdec/g12a_h264.bin`): the late-init stage `meson-vdec` (after
+  `proc`) reserves the media pool (`mm/media.rs`: 64 MiB of contiguous RAM below 4 GiB taken from applications at
+  boot; `vdec=off` takes nothing, `vdec=mem:N` sizes it) and registers the mailbox and parser interrupts; the
+  decoder stays powered down until a session opens (`meson_vdec::open` -> `Session`: `feed` whole NAL units with a
+  timestamp and back-pressure, `next_picture` (NV12 in the pool, luma then chroma), `release`, `drain`, `close`
+  powers it down, `restart` is a flush keeping the picture buffers; one session at a time; the `VideoDecoder`
+  object wraps it). Its pool blocks are reference counted (`media::Block`): a block a VMO holds goes back
+  to the pool only with the VMO. Canvas entries go through
+  `drivers/meson_canvas.rs`, the one owner of the table (indices 0x80..=0xFF are the decoder's). Interrupt driven;
+  the firmware DMA's busy bit and a full ring's level are the only values looked at again after a sleep. Bit-exact
+  on the board from 320 pixels wide up (x264 Baseline and High, 1280x720); pictures 256 pixels wide or less do
+  not decode, and slices with the deblocking filter off leave lines undefined (docs/bpi-m5-display-video.md,
+  "The decoder on the board"). `vdec=test` runs the board check (generated streams with known pictures, x264
+  clips with ffmpeg's hashes from `/lib/vdec-test/`), `vdec=trace` records protocol events. Nothing on QEMU or
+  the Pi (no node: silent).
+- Stall detection and the SoC watchdog (`kernel/src/stall.rs`, `drivers/meson_wdt.rs`), boot option
+  `wdt=SECONDS[,limit=S][,report=MS][,test=S]`, off by default: every CPU's own timer records a
+  heartbeat every 100 ms; while all online CPUs' are younger than `report` (500 ms) the Amlogic
+  watchdog (`amlogic,meson-gxbb-wdt`, armed for SECONDS, 1..65) is serviced, so a CPU stuck with
+  interrupts masked, in a handler or on a hung bus access resets the board by itself. The first CPU
+  that sees another stop writes a stall report (straight to the UART when the watchdog is armed):
+  per CPU the heartbeat's age, where a lock or `IrqGuard` last masked interrupts (`#[track_caller]`
+  in every build, recorded only with the option), the interrupt in progress, the thread, the last
+  MMIO accesses (physical). The same facts go to a black box in uncached RAM that survives the
+  watchdog reset for U-Boot's `md.q` (address in the boot line). `limit` ends the servicing at
+  that uptime, `test` stalls the last CPU on purpose. Without the watchdog (QEMU, the Pi): reports
+  only. Format and costs: `docs/bpi-m5-port.md` ("Watchdog and stall reports").
 - Two boot paths, one kernel entry (arm64 `Image` protocol: MMU off, `x0` = DTB, EL1 or EL2): QEMU
   `-kernel`/`-initrd` (default), or UEFI (`--uefi`): EDK2 runs `EFI/BOOT/BOOTAA64.EFI` from the GPT disk
   image, which loads `vibeos/kernel` + `vibeos/system.img` from the ESP and passes everything (bootargs from
@@ -295,11 +370,32 @@ userspace).
   plus the firmware's handle, for MMAL zero-copy buffers; freed only once the firmware let go of it.
   `DISPLAY_VIDEO` (109) shows such buffers as scaled YUV pictures on the display's video planes (the Pi's
   HVS, up to 4, under the framebuffer, which then blends with per-pixel alpha); `display::FLAG_VIDEO_PLANE`.
+  On the Amlogic boards it takes physically contiguous VMOs instead (NV12, one plane: the topmost);
+  `DisplayInfo::video_caps` gives the formats (`display::video_format_bit`: `VIDEO_I420`, the Pi 4's
+  `VIDEO_SAND8`/`VIDEO_SAND10`, `VIDEO_NV12`;
+  `VIDEO_ARGB` where the display also takes ARGB pictures over the framebuffer, `VIDEO_ABOVE`: the Pi's
+  HVS, which the compositor then animates windows on, `user/compositor/src/animplanes.rs`)
+  and the memory (`VIDEO_MEM_VC`, `VIDEO_MEM_CONTIGUOUS`); the kernel's `display::PictureMemory` is the
+  one or the other, and a display refuses the kind it does not read (`WRONG_TYPE`). The plane going on
+  and off is logged (`display: video plane on|off`).
   `HevcDecoder` (`HEVC_OPEN`/`HEVC_DECODE`, 187..=188, `kernel/src/drivers/hevc_dec.rs`; needs `MEDIA`; shared:
   any number of handles, a picture at a time on the block; `hevc=off`): the Pi 4's H.265 block. A job is a phase-1 command list (register writes
   checked by `vibe_abi::hevc::check`: a whitelist, the bitstream named by an offset into a `VC_BUFFER`,
   bounded) and `VC_BUFFER` pictures (SAND columns + motion vectors, sizes checked against the picture);
   the kernel supplies every physical address and owns the intermediate buffers; blocks until phase 2 ends.
+  `VideoDecoder` (`VDEC_OPEN`..`VDEC_CONTROL`, syscalls 189..=194, `kernel/src/object/vdec.rs`, model in
+  `vibe_abi::vdec`, userspace `vibe_rt::vdec`): an H.264 session on the Amlogic boards' decoder, needs a
+  resource with `MEDIA`, one at a time (`BUSY`; `UNSUPPORTED` without a decoder). A kernel thread per session
+  drives `meson_vdec` (interrupts and the client's requests wake it; a timer only while the decoder needs
+  one); the handle is a queue each way: `VDEC_FEED` copies an access unit with a timestamp (`WRITABLE` while
+  the queue has room), `VDEC_NEXT` takes events (`READABLE`): a buffer set (`EVENT_FORMAT`, fixed per stream
+  size), pictures (buffer index, ticket, timestamp, size, crop, error flag), the end after `CONTROL_DRAIN`,
+  an error with a reason. `VDEC_BUFFER` gives each buffer once as a read-only contiguous VMO with its NV12
+  layout (`VdecBuffer`); `VDEC_RELEASE` gives a picture back by ticket; `CONTROL_FLUSH` (a seek) restarts the
+  firmware keeping the set (the buffer on screen may be written after it: hide it). A buffer's memory returns
+  to the media pool only when the session, every VMO handle and mapping and the display have let go; closing
+  the last handle (or the process dying) powers the decoder down. Kernel self-test against the simulated
+  decoder (`object/vdec_tests.rs`).
   `GpioPin` (`GPIO_OPEN`, syscalls 166..=172, `kernel/src/object/gpio.rs` on `drivers/bcm2835_gpio.rs`): one
   of the Pi's header pins (BCM 2..=27), no right needed (open access, chosen deliberately), one owner per pin;
   pins a driver routed with `set_function` or the firmware set to an alternate function (a JTAG card's
@@ -395,7 +491,13 @@ userspace).
   dropped. The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
   Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
-  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`. Name
+  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`.
+  DHCP (`vibe_net::dhcp`): retransmissions a second apart for the first 10 s after link-up (a fresh link passed no frame
+  for 4.5 to 7 s on the Banana Pi bench), then RFC 2131's back-off (4 s doubling to 64 s, each ±1 s); nothing is sent without a
+  link; at link-up the exchange starts over at once (new transaction id, back-off reset) and a lease still running is
+  kept and confirmed by INIT-REBOOT (ACK keeps it, NAK drops it, silence keeps it); replies are taken broadcast, unicast
+  to the offered address or subnet-broadcast. `debug` logs the client's trace (`dhcp:` lines: each message sent and
+  received with xid, flags and addressing, drops with their reason, state changes with the next deadline). Name
   resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. The WiFi
   radio has a switch (`wifi::OP_POWER`, `NET_ADMIN`; returns at once, a kernel thread brings the firmware
   down/up, remembers the choice in the kernel record `sys-wifi-off` and rejoins the saved network): while off,
@@ -456,7 +558,9 @@ userspace).
 - The **compositor is a userspace process**. Clients render into shared `Vmo` surfaces and talk to the
   compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
 - **Video** (`vibe_proto` `VideoQuery`/`VideoBuffer`/`VideoShow`/`VideoStop`, `vibe_app::Context::video_*`):
-  a client registers `VC_BUFFER` pictures and shows one per frame in an area of its window, in one of up to
+  a client registers pictures (`VC_BUFFER`s on the Pi: I420, or the HEVC block's SAND; contiguous VMOs in
+  NV12 on the Amlogic boards: `VideoBuffer`'s format byte, `VideoSupport`'s `formats`,
+  `Context::video_formats`, `VideoLayout::format`) and shows one per frame in an area of its window, in one of up to
   `MAX_VIDEO_SLOTS` (9) video slots per window (`Context::video_show_in`; a player uses slot 0, a camera wall
   one per camera; buffer numbers, up to 96, are shared by the slots); the compositor
   puts the topmost videos of windows that are whole and still on the display's video planes, and in that
@@ -470,12 +574,19 @@ userspace).
   (`Window::video_resized`: its area scaled to the new size, the picture's shape kept), the part it has
   not drawn yet black. A new picture goes onto its plane at once, without waiting for a frame (only places
   wait for one): a client gives a picture's buffer back to its decoder a while after a newer one replaced
-  it (the Video app: 120 ms, at most 4 held, a pool of 11), since the display may still be showing it.
+  it (the Video app: 120 ms, at most 4 held, a pool of 11; one held with the Amlogic decoder, whose buffer
+  set leaves the window four buffers), since the display may still be showing it.
   H.265 pictures are the HEVC block's SAND columns (`VideoBuffer::format` `VIDEO_SAND8`/`VIDEO_SAND10`,
   `display::VIDEO_SAND8`/`VIDEO_SAND10`): the HVS5 scans them out as they are (format `H264`/`YCBCR_10BIT`
-  with 128-byte tiling, the column height as pitch); the compositor's fallback reads them too.
+  with 128-byte tiling, the column height as pitch); the compositor's fallback reads them too (and NV12).
   The Video app decodes into them (zero copy, no CPU per picture) and falls back to
-  converting pictures itself without a video plane. The firmware's GPU memory (64 MiB by default, 128 on
+  converting pictures itself without a video plane (on the Amlogic boards from NV12: a 720p picture costs
+  about 14 ms of drawing, half a CPU). On the Amlogic boards it registers the decoder's buffer set once
+  (`vibe_rt::vdec`), holds at most four buffers (two queued, the one on screen and the one before), hides
+  the picture during a seek (a flush may write the buffer on screen) and starts its clock at the first
+  picture after a start or a seek (no sound there); it refuses with a sentence what the board cannot play
+  (more than 1920x1088, 256 pixels wide or less, profiles other than Baseline/Main/High, no room in the
+  media pool: `video::check`). The firmware's GPU memory (64 MiB by default, 128 on
   the RustPi card: 1080p takes ~30 MiB, 720p ~16) limits the decoders: the app asks it (`GCMD`
   `get_mem reloc`) and refuses a video that would not fit, since a starved decoder blocks the
   firmware's media service until a reboot.
@@ -523,7 +634,12 @@ userspace).
   Keys: Space/K, Left/Right 5 s, J/L 10 s, Home/End, 0..9 tenths, Up/Down volume, M mute, O output,
   Ctrl+O open, `?` the list; a sign in the middle confirms play, pause, seeks and the volume. While the
   open dialog is up the picture pauses and is hidden (`Context::video_hide`: a `VideoShow` with an empty
-  area keeps the buffers), since a video plane would cover a dialog drawn in the window.
+  area keeps the buffers), since a video plane would cover a dialog drawn in the window. Measurement
+  without hands: the compositor's `perfapp=video:FILE` starts the Video entry on FILE once the desktop is
+  up, and the boot token `videomeasure[=SECOND_FILE]` makes the app decode the film once as fast as it
+  goes, play it with a pause and a seek, log pictures decoded/shown/dropped/late, the rate, the seek time
+  and CPU use (`video: measure:` lines), play SECOND_FILE the same way and quit
+  (`user/video/src/measure.rs`).
 - **Wallpaper** (`Settings::wallpaper`/`wallpaper_minutes`, keys `wallpaper`/`wallpaper_minutes` in
   desktop.conf; below the file the `wallpaper=` boot option, below that the board's own: `rustpi` on a
   Raspberry Pi, `banana` on a Banana Pi, by `vibe_brand::Identity` from the hardware report's `board.model`,
@@ -811,7 +927,9 @@ cargo xtask rpi3-image       # Raspberry Pi 3 B card image target/vibeos/release
                              # the card at first boot (only while blank and last) before it is formatted as /data
 cargo xtask rpi3-flash /dev/sdX   # build it and write it to a removable, unmounted disk (Linux; asks first)
 cargo xtask bpi-m5-sd DIR    # Banana Pi BPI-M5 (WIP): extlinux/extlinux.conf + rustpi/{Image,system.img} for a card
-                             # that already boots mainline U-Boot (docs/bpi-m5.md); U-Boot's own device tree
+                             # that already boots mainline U-Boot (docs/bpi-m5.md); U-Boot's own device tree;
+                             # `--test-films`: bench images get 720p30/1080p30 H.264 films made by the host's ffmpeg
+                             # at /lib/video-test/ (cached in target/video-test/, never committed)
 cargo xtask bpi-m5-image --bootloader FILE   # BPI-M5 card image rustpi-bpi-m5.img(.gz): the user's boot chain
                              # (Armbian .img/.img.xz, card dump or u-boot.bin.sd.bin; never in the repo) + FAT32 boot
                              # partition + a blank vibeOS data partition (type 0xda, grown and formatted at first boot)
@@ -822,7 +940,7 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
-                             # vibe-tls, vibe-flate, vibe-png, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
+                             # vibe-tls, vibe-flate, vibe-png, vibe-archive, vibe-text, vibe-vdec; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed
@@ -833,6 +951,8 @@ cargo test -p vibe-hevc --release -- --ignored       # + x265 streams (B frames,
                              # Main 10, open GOP) read element by element as ffmpeg's trace_headers reads them
 cargo test -p vibe-hevc-rpi --release -- --ignored   # + x265 streams through a whole session: every command list
                              # passes the kernel's check, references are earlier pictures, each picture output once
+cargo test -p vibe-vdec --release -- --ignored       # + the generated streams and the committed x264 clips through the
+                             # host's ffmpeg, picture for picture (make_clips with VDEC_CLIPS_OUT=DIR writes the clips)
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
 cargo test -p vibe-tls --release -- --ignored --test-threads 1   # + openssl s_server on 127.0.0.1 (each suite and

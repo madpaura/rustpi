@@ -82,6 +82,8 @@ pub struct Engine {
     pub(crate) sw_cursor: bool,
     /// The display has a video plane (set by the host).
     pub(crate) video_plane: bool,
+    /// The picture formats it takes (`vibe_proto::video_format_bit`).
+    pub(crate) video_formats: u32,
     /// Windows animate on the display's planes: the host can ([`Engine::set_anim_planes`]) and
     /// the user wants it ([`vibe_proto::Settings::gpu_anim`]). See [`Engine::anim_planes`].
     pub(crate) anim_planes: bool,
@@ -253,6 +255,7 @@ impl Engine {
             reduce_motion: cfg.reduce_motion,
             sw_cursor: cfg.software_cursor,
             video_plane: false,
+            video_formats: 0,
             anim_planes: false,
             anim_capable: false,
             gpu_anim: cfg.gpu_anim,
@@ -932,12 +935,31 @@ impl Engine {
     /// When the engine next needs [`Engine::tick`] or a frame (absolute monotonic ms), or
     /// `None` when idle (nothing animates, no key repeats and the clock is off): the host may
     /// sleep until the next input or client message.
+    ///
+    /// This is the earlier of [`Engine::frame_deadline`] and [`Engine::tick_deadline`]. A host
+    /// that holds a due frame back (to start it just before a vertical sync, or while a present
+    /// is in flight) arms its timer for `tick_deadline` and its own instant instead: while a
+    /// frame is due, this one is "now" and a timer armed for it would fire at once, again and
+    /// again.
     pub fn next_deadline(&self) -> Option<u64> {
+        match (self.frame_deadline(), self.tick_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// When a frame is due (absolute ms; `now` or earlier while one is due), or `None` when no
+    /// frame is wanted. [`Engine::frame_due`] is true from then on.
+    pub fn frame_deadline(&self) -> Option<u64> {
+        self.wants_frame()
+            .then(|| self.last_frame.map_or(self.now, |t| (t + self.frame_interval).max(self.now)))
+    }
+
+    /// When the engine next needs [`Engine::tick`] (absolute ms: key repeat, the wallpaper's
+    /// slideshow and fade, the clock's next minute), frames left out; `None` when nothing waits.
+    pub fn tick_deadline(&self) -> Option<u64> {
         let mut d: Option<u64> = None;
         let mut min = |t: u64| d = Some(d.map_or(t, |x: u64| x.min(t)));
-        if self.wants_frame() {
-            min(self.last_frame.map_or(self.now, |t| (t + self.frame_interval).max(self.now)));
-        }
         if let Some(t) = self.kbd.next_repeat() {
             min(t);
         }
@@ -988,6 +1010,18 @@ impl Engine {
         self.launcher.anim.is_some()
             || self.wall.fading()
             || self.wins.iter().any(|w| w.anim.is_some() || w.geo.is_some())
+    }
+
+    /// An animation is running (a window, the launcher, a wallpaper fade): the next frames may
+    /// cost far more than the last ones (a host pacing by measured cost treats them as heavy).
+    pub fn animating(&self) -> bool {
+        self.anims_active()
+    }
+
+    /// Pixels the next frame composites so far (damage from input and client commits; an
+    /// animation adds its own when the frame renders).
+    pub fn pending_damage_area(&self) -> u64 {
+        self.damage.area()
     }
 
     /// True if a frame should be rendered (damage, animation or owed frame callbacks).
@@ -1146,10 +1180,25 @@ impl Engine {
             .collect()
     }
 
-    /// Tells the engine whether the display has a video plane (answers to
-    /// [`vibe_proto::Request::VideoQuery`]; `VideoShow` is refused without one).
+    /// Tells the engine whether the display has a video plane of the Raspberry Pi's kind
+    /// (I420, and the HEVC block's SAND pictures; answers to
+    /// [`vibe_proto::Request::VideoQuery`]; `VideoShow` is refused without one). See
+    /// [`Engine::set_video_formats`] for a display that says which formats it takes.
     pub fn set_video_plane(&mut self, on: bool) {
-        self.video_plane = on;
+        // What the Raspberry Pi's planes take (SAND: the Pi 4's; the kernel refuses a picture
+        // its display cannot show).
+        let pi = vibe_proto::video_format_bit(vibe_proto::VIDEO_I420)
+            | vibe_proto::video_format_bit(vibe_proto::VIDEO_SAND8)
+            | vibe_proto::video_format_bit(vibe_proto::VIDEO_SAND10);
+        self.set_video_formats(if on { pi } else { 0 });
+    }
+
+    /// Tells the engine which picture formats the display's video plane takes
+    /// (`vibe_proto::video_format_bit`; 0: no video plane). `VideoQuery` is answered with
+    /// them, a `VideoBuffer` in another format is refused (`BadValue`).
+    pub fn set_video_formats(&mut self, formats: u32) {
+        self.video_formats = formats;
+        self.video_plane = formats != 0;
     }
 
     /// Animates windows on the display's planes (the host can show ARGB pictures over the

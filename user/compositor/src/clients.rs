@@ -64,8 +64,9 @@ impl Buffer {
     }
 }
 
-/// A picture buffer a client registered for a window's video (`VideoBuffer`): a `VC_BUFFER`
-/// VMO and its layout (checked by the kernel when shown).
+/// A picture buffer a client registered for a window's video (`VideoBuffer`): a VMO of the
+/// kind the display takes (a `VC_BUFFER` on the Raspberry Pi, physically contiguous memory on
+/// the Amlogic boards) and its layout in `format` (checked by the kernel when shown).
 pub struct VideoBuffer {
     pub window: u32,
     pub index: u8,
@@ -75,7 +76,7 @@ pub struct VideoBuffer {
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
     pub bt709: bool,
-    /// `vibe_proto::VIDEO_I420`, `VIDEO_SAND8` or `VIDEO_SAND10`.
+    /// `vibe_proto::VIDEO_I420`, `VIDEO_SAND8`, `VIDEO_SAND10` or `VIDEO_NV12`.
     pub format: u8,
     /// Mapped (read only) once the compositor draws it itself (`videodraw`).
     pub map: Option<vibe_rt::vmo::Mapping>,

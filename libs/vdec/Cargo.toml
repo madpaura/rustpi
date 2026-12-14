@@ -1,0 +1,15 @@
+[package]
+name = "vibe-vdec"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# The simulated decoder (`sim`, with the independent bitstream reader it decodes with): the
+# host tests and the kernel's self-tests drive the session against it.
+sim = []
+
+[dependencies]
+
+[dev-dependencies]
+# The firmware file's SHA-256 checked against the committed file (tests only).
+vibe-crypto = { workspace = true }

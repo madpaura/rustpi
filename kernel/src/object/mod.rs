@@ -40,6 +40,7 @@ pub mod service;
 pub mod signal;
 pub mod timer;
 pub mod vc_service;
+pub mod vdec;
 pub mod vmo;
 
 #[cfg(feature = "selftest")]

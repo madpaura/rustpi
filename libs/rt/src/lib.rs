@@ -113,6 +113,7 @@ pub mod tls;
 pub mod tty;
 pub mod led;
 pub mod uart;
+pub mod vdec;
 pub mod version;
 pub mod vmo;
 pub mod wifi;

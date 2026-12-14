@@ -30,6 +30,7 @@ mod proc;
 mod random;
 mod sched;
 mod smp;
+mod stall;
 mod sync;
 mod syscall;
 mod test;

@@ -972,3 +972,61 @@ pub fn uart_write(h: u32, buf: &[u8]) -> Result<u64> {
 pub fn uart_pending(h: u32) -> Result<u64> {
     ret(raw(sys::UART_PENDING, h as u64, 0, 0, 0, 0, 0))
 }
+
+// ---- hardware video decoder --------------------------------------------------------------------
+
+pub fn vdec_open(resource: u32, codec: u64) -> Result<u64> {
+    ret(raw(sys::VDEC_OPEN, resource as u64, codec, 0, 0, 0, 0))
+}
+
+pub fn vdec_feed(h: u32, data: &[u8], timestamp: u64) -> Result<u64> {
+    ret(raw(
+        sys::VDEC_FEED,
+        h as u64,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        timestamp,
+        0,
+        0,
+    ))
+}
+
+pub fn vdec_next(h: u32, out: &mut vibe_abi::VdecEvent) -> Result<u64> {
+    ret(raw(
+        sys::VDEC_NEXT,
+        h as u64,
+        out as *mut _ as u64,
+        core::mem::size_of::<vibe_abi::VdecEvent>() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn vdec_release(h: u32, index: u32, ticket: u32) -> Result<u64> {
+    ret(raw(
+        sys::VDEC_RELEASE,
+        h as u64,
+        index as u64,
+        ticket as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn vdec_buffer(h: u32, set: u32, index: u32, out: &mut vibe_abi::VdecBuffer) -> Result<u64> {
+    ret(raw(
+        sys::VDEC_BUFFER,
+        h as u64,
+        set as u64,
+        index as u64,
+        out as *mut _ as u64,
+        0,
+        0,
+    ))
+}
+
+pub fn vdec_control(h: u32, op: u64) -> Result<u64> {
+    ret(raw(sys::VDEC_CONTROL, h as u64, op, 0, 0, 0, 0))
+}

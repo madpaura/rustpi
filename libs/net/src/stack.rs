@@ -431,6 +431,9 @@ pub struct Stack {
     scratch: Vec<Ipv4Addr>,
     /// Latest time any call told us (stamps sockets made by calls that take no `now`).
     clock: u64,
+    /// The frame being handled was sent to the Ethernet broadcast address (DHCP trace).
+    rx_eth_broadcast: bool,
+    dhcp_trace: bool,
 }
 
 impl Stack {
@@ -468,6 +471,8 @@ impl Stack {
             counters: Counters::default(),
             scratch: Vec::new(),
             clock: now,
+            rx_eth_broadcast: false,
+            dhcp_trace: false,
         }
     }
 
@@ -528,7 +533,7 @@ impl Stack {
         self.cfg.mac = Some(mac);
         self.cfg.mtu = mtu;
         self.link_up = false;
-        self.dhcp = Some(dhcp::Client::new(mac));
+        self.dhcp = Some(self.new_dhcp_client(mac));
         true
     }
 
@@ -546,7 +551,7 @@ impl Stack {
         self.cfg.mac = Some(mac);
         self.cfg.mtu = mtu;
         self.link_up = false;
-        self.dhcp = Some(dhcp::Client::new(mac));
+        self.dhcp = Some(self.new_dhcp_client(mac));
     }
 
     /// Link state from the device (carrier).
@@ -555,13 +560,17 @@ impl Stack {
             return;
         }
         self.link_up = up;
+        if self.mode == AddrMode::Dhcp
+            && let Some(d) = &mut self.dhcp
+        {
+            if up {
+                d.link_up(now, &mut self.rng);
+            } else {
+                d.link_down(now);
+            }
+        }
         if up {
             self.arp.clear();
-            if self.mode == AddrMode::Dhcp
-                && let Some(d) = &mut self.dhcp
-            {
-                d.link_up(now, &mut self.rng);
-            }
         }
     }
 
@@ -1777,6 +1786,7 @@ impl Stack {
             self.counters.rx_ignored += 1;
             return;
         }
+        self.rx_eth_broadcast = f.dst.is_broadcast();
         match f.ethertype {
             eth::TYPE_ARP => self.arp_input(f.payload, now),
             eth::TYPE_IPV4 => self.ip_input(f.payload, false, now),
@@ -1861,10 +1871,12 @@ impl Stack {
         };
         if !for_us {
             self.counters.rx_ignored += 1;
+            self.dhcp_dropped(&h, payload, "IPv4 destination is not ours", now);
             return;
         }
         if !from_loopback && (h.src.is_loopback() || h.src.is_broadcast()) {
             self.counters.rx_dropped += 1;
+            self.dhcp_dropped(&h, payload, "IPv4 source is loopback or broadcast", now);
             return;
         }
         if h.fragment {
@@ -2002,9 +2014,53 @@ impl Stack {
         self.touched(i);
     }
 
+    /// A datagram dropped before the DHCP client saw it: noted in its trace when it looks like
+    /// a reply to the client (UDP 67 -> 68). `b` is the IPv4 payload.
+    fn dhcp_dropped(&mut self, h: &ipv4::Header, b: &[u8], why: &'static str, now: u64) {
+        if h.proto != ipv4::PROTO_UDP || b.len() < 4 || self.mode != AddrMode::Dhcp {
+            return;
+        }
+        let (sp, dp) = (
+            u16::from_be_bytes([b[0], b[1]]),
+            u16::from_be_bytes([b[2], b[3]]),
+        );
+        if sp != dhcp::SERVER_PORT || dp != dhcp::CLIENT_PORT {
+            return;
+        }
+        let rx = dhcp::Rx {
+            src: h.src,
+            dst: h.dst,
+            eth_broadcast: self.rx_eth_broadcast,
+        };
+        if let Some(d) = &mut self.dhcp {
+            d.note_dropped(rx, why, now);
+        }
+    }
+
+    /// Notes of the DHCP client's trace ([`dhcp::Client::set_trace`]); returns how many were
+    /// lost since the last call.
+    pub fn take_dhcp_notes(&mut self, out: &mut Vec<dhcp::Note>) -> u32 {
+        self.dhcp.as_mut().map_or(0, |d| d.take_notes(out))
+    }
+
+    /// Turns the DHCP client's trace on or off (it stays set across interface changes).
+    pub fn set_dhcp_trace(&mut self, on: bool) {
+        self.dhcp_trace = on;
+        if let Some(d) = &mut self.dhcp {
+            d.set_trace(on);
+        }
+    }
+
+    fn new_dhcp_client(&self, mac: MacAddr) -> dhcp::Client {
+        let mut c = dhcp::Client::new(mac);
+        c.set_trace(self.dhcp_trace);
+        c
+    }
+
     fn udp_input(&mut self, h: &ipv4::Header, b: &[u8], now: u64) {
         let Some(u) = udp::parse(b, h.src, h.dst) else {
             self.counters.rx_errors += 1;
+            self.dhcp_dropped(h, b, "bad UDP length or checksum", now);
             return;
         };
         if u.dst_port == dhcp::CLIENT_PORT
@@ -2012,7 +2068,12 @@ impl Stack {
             && self.mode == AddrMode::Dhcp
             && let Some(d) = &mut self.dhcp
         {
-            let (out, ev) = d.input(u.payload, now);
+            let rx = dhcp::Rx {
+                src: h.src,
+                dst: h.dst,
+                eth_broadcast: self.rx_eth_broadcast,
+            };
+            let (out, ev) = d.input(u.payload, rx, now, &mut self.rng);
             self.dhcp_event(ev, now);
             if let Some(o) = out {
                 self.queue_dhcp(o);

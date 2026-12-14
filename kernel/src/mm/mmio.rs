@@ -59,6 +59,7 @@ impl MmioRegion {
     #[inline]
     pub fn read8(&self, off: usize) -> u8 {
         let a = self.addr(off, 1);
+        note(a, false);
         let v: u32;
         // SAFETY: `a` is inside the mapped device window (checked above).
         unsafe {
@@ -70,6 +71,7 @@ impl MmioRegion {
     #[inline]
     pub fn write8(&self, off: usize, val: u8) {
         let a = self.addr(off, 1);
+        note(a, true);
         // SAFETY: as in `read8`.
         unsafe {
             asm!("strb {0:w}, [{1}]", in(reg) val as u32, in(reg) a, options(nostack, preserves_flags))
@@ -79,6 +81,7 @@ impl MmioRegion {
     #[inline]
     pub fn read16(&self, off: usize) -> u16 {
         let a = self.addr(off, 2);
+        note(a, false);
         let v: u32;
         // SAFETY: as in `read8`.
         unsafe {
@@ -90,6 +93,7 @@ impl MmioRegion {
     #[inline]
     pub fn write16(&self, off: usize, val: u16) {
         let a = self.addr(off, 2);
+        note(a, true);
         // SAFETY: as in `read8`.
         unsafe {
             asm!("strh {0:w}, [{1}]", in(reg) val as u32, in(reg) a, options(nostack, preserves_flags))
@@ -99,6 +103,7 @@ impl MmioRegion {
     #[inline]
     pub fn read32(&self, off: usize) -> u32 {
         let a = self.addr(off, 4);
+        note(a, false);
         let v: u32;
         // SAFETY: as in `read8`.
         unsafe {
@@ -110,6 +115,7 @@ impl MmioRegion {
     #[inline]
     pub fn write32(&self, off: usize, val: u32) {
         let a = self.addr(off, 4);
+        note(a, true);
         // SAFETY: as in `read8`.
         unsafe {
             asm!("str {0:w}, [{1}]", in(reg) val, in(reg) a, options(nostack, preserves_flags))
@@ -119,6 +125,7 @@ impl MmioRegion {
     #[inline]
     pub fn read64(&self, off: usize) -> u64 {
         let a = self.addr(off, 8);
+        note(a, false);
         let v: u64;
         // SAFETY: as in `read8`.
         unsafe { asm!("ldr {0}, [{1}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)) };
@@ -128,9 +135,19 @@ impl MmioRegion {
     #[inline]
     pub fn write64(&self, off: usize, val: u64) {
         let a = self.addr(off, 8);
+        note(a, true);
         // SAFETY: as in `read8`.
         unsafe {
             asm!("str {0}, [{1}]", in(reg) val, in(reg) a, options(nostack, preserves_flags))
         };
+    }
+}
+
+/// Stall detection (`wdt=`): the access about to be made goes into this CPU's MMIO ring, so a
+/// CPU that hangs on a bus access shows which one. One load and branch when off.
+#[inline(always)]
+fn note(a: usize, write: bool) {
+    if crate::stall::hooks() {
+        crate::stall::mmio(a, write);
     }
 }

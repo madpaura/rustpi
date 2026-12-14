@@ -1000,11 +1000,9 @@ mod video {
             w.push(POS2_ALPHA_PREMULT | mix | p.src.h << 16 | p.src.w);
             w.push(CONTEXT);
         }
-        w.push(
-            p.buffer
-                .bus
-                .wrapping_add(p.offsets[0] + p.src.y * p.pitches[0] + p.src.x * 4),
-        );
+        // Firmware memory, as `set_video` checked.
+        let bus = p.buffer.vc().map_or(0, |b| b.bus);
+        w.push(bus.wrapping_add(p.offsets[0] + p.src.y * p.pitches[0] + p.src.x * 4));
         w.push(CONTEXT);
         w.push(p.pitches[0] & 0xffff);
         if argb_lbm(p, &c, hvs5) > 0 {
@@ -1180,7 +1178,8 @@ mod video {
             w.push(POS2_ALPHA_FIXED | p.src.h << 16 | p.src.w);
             w.push(CONTEXT);
         }
-        let bus = p.buffer.bus;
+        // `set_video` takes firmware buffers only (checked there).
+        let bus = p.buffer.vc().map_or(0, |b| b.bus);
         if p.sand != 0 {
             // The first pixel shown (Linux's vc4): its column, its row, its place in the row
             // (10-bit: the 128-bit word holding it, then which of its 12 samples).
@@ -1587,12 +1586,38 @@ impl DisplayDevice for Hvs {
         true
     }
 
+    fn video_formats(&self) -> u32 {
+        use vibe_abi::display::{
+            VIDEO_ARGB, VIDEO_I420, VIDEO_SAND8, VIDEO_SAND10, video_format_bit,
+        };
+        let sand = if self.hvs5 {
+            video_format_bit(VIDEO_SAND8) | video_format_bit(VIDEO_SAND10)
+        } else {
+            0
+        };
+        video_format_bit(VIDEO_I420) | video_format_bit(VIDEO_ARGB) | sand
+    }
+
+    fn video_memory(&self) -> super::display::MemoryKind {
+        super::display::MemoryKind::Vc
+    }
+
     fn set_video(&self, mut pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
         if pics.len() > vibe_abi::display::VIDEO_PLANES_MAX {
             return Err(DisplayError::InvalidArgument);
         }
-        // SAND pictures (the Pi 4's HEVC block) are set up for the HVS5 only.
-        if !self.hvs5 && pics.iter().any(|p| p.sand != 0) {
+        // The HVS reads from firmware memory only (the syscall layer checks this too).
+        if pics.iter().any(|p| p.buffer.vc().is_none()) {
+            return Err(DisplayError::WrongMemory);
+        }
+        // I420, ARGB and, on the HVS5 only, the SAND pictures of the Pi 4's HEVC block.
+        if pics.iter().any(|p| {
+            if p.sand != 0 {
+                !self.hvs5
+            } else {
+                !p.argb && p.format != vibe_abi::display::VIDEO_I420
+            }
+        }) {
             return Err(DisplayError::InvalidArgument);
         }
         // Under the screen, then over it (each group in the caller's order): the top of the
