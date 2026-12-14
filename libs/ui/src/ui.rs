@@ -791,6 +791,16 @@ impl<M: Clone + 'static> Ui<M> {
         }
     }
 
+    /// Changes a canvas's cursor (e.g. hidden over a video while its controls are), at once if
+    /// the pointer is over it.
+    pub fn set_canvas_cursor(&mut self, id: WidgetId, shape: crate::event::CursorShape) {
+        let Some(i) = self.core.index(id) else { return };
+        if let Kind::Canvas(cw) = &mut self.core.nodes[i].kind {
+            cw.cursor = shape;
+        }
+        self.core.update_cursor();
+    }
+
     /// True if the widget exists and is visible.
     pub fn is_visible(&self, id: WidgetId) -> bool {
         self.core.index(id).is_some_and(|i| self.core.shown(i))

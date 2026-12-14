@@ -73,6 +73,9 @@ struct Shape {
     gateway: Option<Ipv4Addr>,
     dns: [Option<Ipv4Addr>; vibe_net::dhcp::MAX_DNS],
     dhcp: bool,
+    /// Every device's presence and link, not only this interface's
+    /// ([`crate::drivers::net::summary`]): status icons show each.
+    devices: u32,
 }
 
 impl Shape {
@@ -84,6 +87,7 @@ impl Shape {
             gateway: i.gateway,
             dns: i.dns,
             dhcp: i.dhcp.is_some(),
+            devices: crate::drivers::net::summary(),
         }
     }
 }

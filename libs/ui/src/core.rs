@@ -548,7 +548,7 @@ impl Core {
         }
     }
 
-    fn update_cursor(&mut self) {
+    pub(crate) fn update_cursor(&mut self) {
         let k = if self.capture != NIL { self.capture } else { self.hovered };
         let c = if k == NIL { CursorShape::Default } else { self.nodes[k as usize].kind.cursor() };
         if c != self.cursor {

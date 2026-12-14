@@ -103,7 +103,10 @@
 //! first encoding). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
-//! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), last.
+//! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), then the accent colour
+//! ([`Setting::Accent`], tag 13), then the display-animation switch ([`Setting::GpuAnim`],
+//! tag 14) and whether the display can ([`Settings::gpu_anim_available`]), last. The accent also rides on `Welcome` and `ThemeChanged`
+//! (a byte after `dark`), so every client's toolkit follows it.
 //!
 //! ## Display: resolution and UI scale
 //!
@@ -721,6 +724,13 @@ pub struct Settings {
     pub window_style: u8,
     /// The apps kept in the Bay dock, by launcher name, comma-separated (see [`dock_pins_ok`]).
     pub dock_pins: String,
+    /// The accent colour of buttons, toggles, selections and focus: an index into [`ACCENTS`].
+    pub accent: u8,
+    /// Window animations on the display's hardware (scaled by it, no CPU drawing per frame)
+    /// where it can: the user's choice.
+    pub gpu_anim: bool,
+    /// The display can animate windows itself (reported by the compositor; not a preference).
+    pub gpu_anim_available: bool,
 }
 
 /// Longest [`Settings::dock_pins`] text.
@@ -744,6 +754,10 @@ pub const WINDOW_BAY: u8 = 1;
 /// The window styles by id, indexed by [`Settings::window_style`] (the default first).
 pub const WINDOW_STYLES: [&str; 2] = ["lagoon", "bay"];
 
+/// The accent colours by id, indexed by [`Settings::accent`] (the default, vibeOS teal, first;
+/// the colours themselves are `vibe_ui::ACCENTS`, in the same order).
+pub const ACCENTS: [&str; 9] = ["teal", "blue", "purple", "pink", "red", "orange", "yellow", "green", "graphite"];
+
 /// The built-in wallpapers by id (drawn by `vibe_brand::wallpapers`), the default first:
 /// Lagoon, RustPi (the Raspberry Pi's), Ember, RustPi Banana (the Banana Pi's).
 pub const BUILTIN_WALLPAPERS: [&str; 4] = ["lagoon", "rustpi", "ember", "banana"];
@@ -756,17 +770,20 @@ pub const MAX_WALLPAPER_MINUTES: u16 = 24 * 60;
 /// The slideshow intervals the Settings app offers (0: never).
 pub const WALLPAPER_MINUTES: [u16; 6] = [0, 1, 5, 15, 30, 60];
 
-/// A wallpaper picture's file name if `name` is the path of one: `WALLPAPER_DIR/NAME.png`
-/// (any case of `.png`), one path component, no control characters, at most
-/// [`MAX_WALLPAPER_NAME`] bytes in all.
+/// A wallpaper picture's file name if `name` is the path of one: `WALLPAPER_DIR/NAME.png`,
+/// `.jpg` or `.jpeg` (any case; JPEG pictures need the Raspberry Pi's hardware decoder), one
+/// path component, no control characters, at most [`MAX_WALLPAPER_NAME`] bytes in all.
 pub fn wallpaper_picture(name: &str) -> Option<&str> {
     let file = name.strip_prefix(WALLPAPER_DIR)?.strip_prefix('/')?;
+    let ends = |ext: &str| {
+        file.len() > ext.len()
+            && file.is_char_boundary(file.len() - ext.len())
+            && file[file.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    };
     let ok = name.len() <= MAX_WALLPAPER_NAME
         && !file.contains('/')
         && !file.starts_with('.')
-        && file.len() > 4
-        && file.is_char_boundary(file.len() - 4)
-        && file[file.len() - 4..].eq_ignore_ascii_case(".png")
+        && (ends(".png") || ends(".jpg") || ends(".jpeg"))
         && !file.chars().any(char::is_control);
     ok.then_some(file)
 }
@@ -804,6 +821,9 @@ impl Default for Settings {
             wallpaper_minutes: 0,
             window_style: WINDOW_LAGOON,
             dock_pins: String::from(DEFAULT_DOCK_PINS),
+            accent: 0,
+            gpu_anim: true,
+            gpu_anim_available: false,
         }
     }
 }
@@ -825,6 +845,8 @@ impl Settings {
             Setting::WallpaperMinutes(v) => self.wallpaper_minutes = *v,
             Setting::WindowStyle(v) => self.window_style = *v,
             Setting::DockPins(v) => self.dock_pins = v.clone(),
+            Setting::Accent(v) => self.accent = *v,
+            Setting::GpuAnim(v) => self.gpu_anim = *v,
         }
     }
 
@@ -878,6 +900,10 @@ pub enum Setting {
     WindowStyle(u8),
     /// The Bay dock's pinned apps ([`Settings::dock_pins`]; invalid text is rejected).
     DockPins(String),
+    /// The accent colour: an index into [`ACCENTS`] (others are rejected).
+    Accent(u8),
+    /// Window animations on the display's hardware where it can ([`Settings::gpu_anim`]).
+    GpuAnim(bool),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1098,7 +1124,7 @@ pub const MAX_VIDEO_BUFFERS: u8 = 16;
 /// [`Request::VideoBuffer`] format: Y, then U and V at half resolution both ways.
 pub const VIDEO_I420: u8 = 1;
 /// [`Request::VideoBuffer`] format: Y, then interleaved Cb, Cr at half resolution both ways.
-pub const VIDEO_NV12: u8 = 2;
+pub const VIDEO_NV12: u8 = 5;
 /// The bit of `format` in [`Event::VideoSupport`]'s `formats`.
 pub const fn video_format_bit(format: u8) -> u32 {
     if format < 16 { 1 << format } else { 0 }
@@ -1117,6 +1143,8 @@ pub enum Event {
         screen_height: u32,
         /// True when the desktop uses the dark theme.
         dark: bool,
+        /// The desktop's accent colour ([`Settings::accent`]).
+        accent: u8,
     },
     /// The content size the window must have, plus its state. Sent after creation, on every
     /// size/state change; during interactive resize at most once per client commit.
@@ -1223,10 +1251,12 @@ pub enum Event {
         /// Text.
         text: String,
     },
-    /// The desktop switched between light and dark.
+    /// The desktop switched between light and dark, or changed its accent colour.
     ThemeChanged {
         /// True for dark.
         dark: bool,
+        /// The accent colour ([`Settings::accent`]).
+        accent: u8,
     },
     /// A request was rejected. Repeated errors get the client disconnected.
     Error {
@@ -1534,6 +1564,14 @@ impl Setting {
                 w.u8(12);
                 w.str(v, MAX_DOCK_PINS)?;
             }
+            Setting::Accent(v) => {
+                w.u8(13);
+                w.u8(*v);
+            }
+            Setting::GpuAnim(v) => {
+                w.u8(14);
+                w.bool(*v);
+            }
         }
         Ok(())
     }
@@ -1553,6 +1591,8 @@ impl Setting {
             10 => Setting::WallpaperMinutes(r.u16()?),
             11 => Setting::WindowStyle(r.u8()?),
             12 => Setting::DockPins(r.str(MAX_DOCK_PINS)?),
+            13 => Setting::Accent(r.u8()?),
+            14 => Setting::GpuAnim(r.bool()?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1870,12 +1910,13 @@ impl Event {
         handles.clear();
         let mut w = W(bytes);
         match self {
-            Event::Welcome { version, screen_width, screen_height, dark } => {
+            Event::Welcome { version, screen_width, screen_height, dark, accent } => {
                 w.u8(1);
                 w.u16(*version);
                 w.u32(*screen_width);
                 w.u32(*screen_height);
                 w.bool(*dark);
+                w.u8(*accent);
             }
             Event::Configure { window, width, height, states } => {
                 w.u8(2);
@@ -1946,9 +1987,10 @@ impl Event {
                 w.u8(13);
                 w.str(text, MAX_CLIPBOARD)?;
             }
-            Event::ThemeChanged { dark } => {
+            Event::ThemeChanged { dark, accent } => {
                 w.u8(14);
                 w.bool(*dark);
+                w.u8(*accent);
             }
             Event::Error { code, window } => {
                 w.u8(15);
@@ -1990,6 +2032,9 @@ impl Event {
                 w.u16(settings.wallpaper_minutes);
                 w.u8(settings.window_style);
                 w.str(&settings.dock_pins, MAX_DOCK_PINS)?;
+                w.u8(settings.accent);
+                w.bool(settings.gpu_anim);
+                w.bool(settings.gpu_anim_available);
             }
             Event::VideoSupport { ok, formats } => {
                 w.u8(18);
@@ -2011,6 +2056,7 @@ impl Event {
                 screen_width: r.u32()?,
                 screen_height: r.u32()?,
                 dark: r.bool()?,
+                accent: r.u8()?,
             },
             2 => Event::Configure {
                 window: r.u32()?,
@@ -2042,7 +2088,7 @@ impl Event {
             11 => Event::CloseRequested { window: r.u32()? },
             12 => Event::FrameDone { window: r.u32()?, time_ms: r.u64()? },
             13 => Event::Clipboard { text: r.str(MAX_CLIPBOARD)? },
-            14 => Event::ThemeChanged { dark: r.bool()? },
+            14 => Event::ThemeChanged { dark: r.bool()?, accent: r.u8()? },
             15 => Event::Error { code: enum_from(&ErrorCode::ALL, r.u8()?)?, window: r.u32()? },
             16 => Event::Settings {
                 settings: Settings {
@@ -2082,6 +2128,9 @@ impl Event {
                     wallpaper_minutes: r.u16()?,
                     window_style: r.u8()?,
                     dock_pins: r.str(MAX_DOCK_PINS)?,
+                    accent: r.u8()?,
+                    gpu_anim: r.bool()?,
+                    gpu_anim_available: r.bool()?,
                 },
             },
             18 => {

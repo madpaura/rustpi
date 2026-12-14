@@ -75,7 +75,7 @@ pub struct NetIds {
 const PREFER_HINTS: [&str; 3] = [
     "The wired connection whenever its cable is plugged in, WiFi otherwise.",
     "Only the wired connection, even when WiFi is connected.",
-    "Only WiFi, even when a cable is plugged in.",
+    "WiFi, even when a cable is plugged in (the cable while WiFi is off).",
 ];
 
 const DETAIL_ROWS: [&str; 4] = ["IP address", "Gateway", "DNS servers", "MAC address"];
@@ -264,6 +264,13 @@ fn bytes_text(b: u64) -> String {
 }
 
 impl NetPage {
+    /// The launcher's resource reduced to `MEDIA` (the VideoCore's JPEG decoder, for the
+    /// wallpaper page's pictures), if Settings was given that right.
+    pub fn media(&self) -> Option<vibe_rt::Handle> {
+        let rights = vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA;
+        self.resource.as_ref().and_then(|r| r.duplicate(rights).ok())
+    }
+
     pub fn new(mut ids: NetIds, cx: &Context<Msg>) -> NetPage {
         let watch = net::Watch::new().ok();
         if let Some(w) = &watch {

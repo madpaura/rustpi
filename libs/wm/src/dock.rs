@@ -203,13 +203,25 @@ impl Engine {
         if !self.popup.open {
             return;
         }
-        let rows = self.build_rows(self.popup.kind);
+        let kind = self.popup.kind;
+        let rows = self.build_rows(kind);
         if rows.len() == self.popup.rows.len() {
             self.popup.rows = rows;
             self.popup.dirty = true;
             self.damage.add(self.popup.rect);
-        } else {
-            self.close_popup();
+            return;
+        }
+        // Another shape (the WiFi menu after its switch, a cable plugged in): the top bar's
+        // menus open again in place under their icon; the others close.
+        let anchor = match kind {
+            Kind::Wifi => self.panel.item_screen(PanelHit::Net),
+            Kind::Wired => self.panel.item_screen(PanelHit::Wired),
+            Kind::Control => self.panel.item_screen(PanelHit::Control),
+            _ => None,
+        };
+        match anchor {
+            Some(a) => self.open_popup(kind, a),
+            None => self.close_popup(),
         }
     }
 
@@ -228,12 +240,74 @@ impl Engine {
             Kind::App => self.app_rows(),
             Kind::Window => self.window_rows(),
             Kind::Sound => self.sound_rows(),
+            Kind::Wifi => self.wifi_rows(),
+            Kind::Wired => self.wired_rows(),
             Kind::Dock(key) => self.dock_rows(key),
         }
     }
 
+    /// The WiFi icon's menu: the switch, then the connection (its name and signal, the
+    /// address when it carries the network), then the way to the settings.
+    fn wifi_rows(&self) -> Vec<Row> {
+        let Some(w) = &self.net.wifi else { return Vec::new() };
+        let mut rows = alloc::vec![
+            Row::item("Wi-Fi", Act::WifiPower(!w.on)).mark(Mark::Switch(w.on)),
+            Row::Sep,
+        ];
+        if !w.on {
+            rows.push(Row::item("Wi-Fi is off", Act::Nothing));
+        } else if w.connected {
+            rows.push(Row::Heading(String::from("Connected")));
+            rows.push(
+                Row::item(w.ssid.clone(), Act::NetworkSettings)
+                    .with_icon(Icon::Wifi)
+                    .mark(Mark::Text(String::from(signal_name(w.rssi)))),
+            );
+            if self.net.wireless
+                && let Some(a) = self.net.addr
+            {
+                rows.push(Row::item("Address", Act::Nothing).mark(Mark::Text(ip_text(a))));
+            } else if self.net.wired == Some(true) {
+                rows.push(Row::item("Not in use: the cable carries the network", Act::Nothing));
+            }
+        } else if w.joining {
+            rows.push(Row::item(format!("Connecting to {}…", w.ssid), Act::Nothing).with_icon(Icon::Wifi));
+        } else {
+            rows.push(Row::item("Not connected", Act::Nothing).with_icon(Icon::Wifi));
+        }
+        if self.apps.iter().any(|a| a.icon == Icon::Settings) {
+            rows.push(Row::Sep);
+            rows.push(Row::item("Wi-Fi Settings…", Act::NetworkSettings));
+        }
+        rows
+    }
+
+    /// The wired network icon's menu: the cable's state and, when it carries the network, the
+    /// address.
+    fn wired_rows(&self) -> Vec<Row> {
+        let n = &self.net;
+        let mut rows = alloc::vec![Row::Heading(String::from("Ethernet"))];
+        let state = match n.wired {
+            Some(true) => "Connected",
+            _ => "Cable unplugged",
+        };
+        rows.push(Row::item(state, Act::Nothing).with_icon(Icon::Network));
+        if n.wired == Some(true) {
+            match n.addr.filter(|_| !n.wireless) {
+                Some(a) => rows.push(Row::item("Address", Act::Nothing).mark(Mark::Text(ip_text(a)))),
+                None if n.wireless => rows.push(Row::item("Not in use: WiFi carries the network", Act::Nothing)),
+                None => rows.push(Row::item("Waiting for an address…", Act::Nothing)),
+            }
+        }
+        if self.apps.iter().any(|a| a.icon == Icon::Settings) {
+            rows.push(Row::Sep);
+            rows.push(Row::item("Network Settings…", Act::NetworkSettings));
+        }
+        rows
+    }
+
     fn control_rows(&self) -> Vec<Row> {
-        let n = self.net;
+        let n = &self.net;
         let net = match (n.present, n.up, n.addr) {
             (false, _, _) => String::from("No device"),
             (true, false, _) => String::from("Not connected"),
@@ -391,6 +465,20 @@ impl Engine {
                 self.change_setting(Setting::SoundOutput(o));
                 self.refresh_popup();
             }
+            Act::WifiPower(on) => {
+                self.actions.push_back(crate::HostAction::WifiPower { on });
+                // The switch shows the new position now; the network watch confirms it.
+                if let Some(w) = self.net.wifi.as_mut() {
+                    w.on = on;
+                    if !on {
+                        w.connected = false;
+                        w.joining = false;
+                    }
+                }
+                self.dirty_panel_item(crate::shell::PanelHit::Net);
+                self.refresh_popup();
+            }
+            Act::Nothing => {}
             Act::NextOutput => {
                 let o = (self.sound_output + 1) % (vibe_proto::SOUND_HDMI + 1);
                 self.change_setting(Setting::SoundOutput(o));
@@ -399,6 +487,13 @@ impl Engine {
             Act::Open(k) => {
                 self.close_popup();
                 self.start_app(k);
+            }
+            Act::NetworkSettings => {
+                self.close_popup();
+                if let Some(k) = self.apps.iter().position(|a| a.icon == Icon::Settings) {
+                    // Settings' sections: Appearance, Display, Sound, Network...
+                    self.start_app_with(k, &["--page", "3"]);
+                }
             }
             Act::OpenIcon(icon) => {
                 self.close_popup();
@@ -473,4 +568,19 @@ fn output_name(o: u8) -> &'static str {
         vibe_proto::SOUND_HDMI => "HDMI",
         _ => "Automatic",
     }
+}
+
+/// A signal strength in words (dBm as the radio reports it; 0: unknown).
+fn signal_name(rssi: i32) -> &'static str {
+    match rssi {
+        0 => "",
+        r if r >= -55 => "Excellent",
+        r if r >= -67 => "Good",
+        r if r >= -78 => "Fair",
+        _ => "Weak",
+    }
+}
+
+fn ip_text([a, b, c, d]: [u8; 4]) -> String {
+    format!("{a}.{b}.{c}.{d}")
 }

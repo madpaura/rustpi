@@ -84,10 +84,11 @@ fn thread() {
     // The console's pins let go; TXD0/RXD0 to the chip on GPIO 32/33 (ALT3, pull-up on RXD), as
     // Linux's uart0_gpio32, and its 32 kHz sleep clock GPCLK2 on GPIO 43 (ALT0, gpclk2_gpio43:
     // the chip does not run without it). Only the 3B+ also wires CTS0/RTS0 (GPIO 30/31).
-    let flow_control = fdt
-        .root()
-        .is_some_and(|r| r.is_compatible("raspberrypi,3-model-b-plus"));
-    bcm2835_gpio::set_function(14..=15, Function::Input);
+    let flow_control = is_b_plus();
+    // Inputs, not reserved: with the PL011 on the chip, GPIO 14/15 are free (the mini UART for
+    // programs, `UART_OPEN`, or plain GPIO).
+    bcm2835_gpio::set_output(14, false);
+    bcm2835_gpio::set_output(15, false);
     bcm2835_gpio::set_function(32..=33, Function::Alt3);
     bcm2835_gpio::set_pull(32..=32, Pull::None);
     bcm2835_gpio::set_pull(33..=33, Pull::Up);
@@ -219,4 +220,12 @@ impl Shared {
     fn take_request(&self) -> Option<Request> {
         self.inner.lock().requests.pop_front()
     }
+}
+
+/// The Raspberry Pi 3 Model B+ (its CYW43455's Bluetooth half, flow control wired):
+/// experimental.
+pub(super) fn is_b_plus() -> bool {
+    crate::dtb::get()
+        .root()
+        .is_some_and(|r| r.is_compatible("raspberrypi,3-model-b-plus"))
 }

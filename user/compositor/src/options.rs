@@ -24,6 +24,8 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 /// | `nolatch` | (measurement) on a display whose presents complete at a vertical sync, start frames at once instead of just before the sync (the old pacing, for comparisons) |
 /// | `wmlog` | log the window list (geometry, state) whenever it changes (tests) |
 /// | `debugkeys` | Ctrl+Alt+Shift+F12 crashes the compositor on purpose (restart tests) |
+/// | `gpuanim=off` | animate windows on the CPU even where the display could (`animplanes`) |
+///
 /// The board's identity (the raspberry or the banana, `vibe_brand::Identity`) is not an option:
 /// it comes from the board's model ([`identity`]); `wallpaper=rustpi|banana` names it only where
 /// the model does not (QEMU).
@@ -40,6 +42,8 @@ pub struct Options {
     pub no_latch: bool,
     pub wmlog: bool,
     pub debug_keys: bool,
+    /// `gpuanim=off`: window animations on the CPU only.
+    pub no_gpu_anim: bool,
 }
 
 impl Options {
@@ -53,6 +57,7 @@ impl Options {
                         alloc::string::String::from(v).into_boxed_str(),
                     ));
                 }
+                Some(("gpuanim", "off")) => o.no_gpu_anim = true,
                 _ => match a {
                     "swcursor" => o.sw_cursor = true,
                     "bootanim" => o.boot_anim = true,

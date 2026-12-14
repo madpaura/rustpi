@@ -73,8 +73,8 @@ pub(crate) const DOCK_RADIUS: i32 = 18;
 pub(crate) const DOCK_RESERVE: i32 = DOCK_H + 2 * DOCK_MARGIN;
 
 impl Look {
-    pub fn new(fonts: Fonts, dark: bool, style: u8, s: Scale) -> Look {
-        let ui = if dark { Theme::dark(fonts) } else { Theme::light(fonts) }.scaled(s);
+    pub fn new(fonts: Fonts, dark: bool, style: u8, accent: u8, s: Scale) -> Look {
+        let ui = if dark { Theme::dark(fonts) } else { Theme::light(fonts) }.with_accent(accent).scaled(s);
         if style == vibe_proto::WINDOW_BAY {
             return Look::new_bay(ui, dark, s);
         }

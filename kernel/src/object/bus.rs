@@ -7,6 +7,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use vibe_abi::obj;
 
+use super::SignalState;
+
 use super::{KernelObject, new_koid};
 use crate::drivers::{bcm2835_gpio as gpio, bcm2835_pwm as pwm};
 
@@ -100,5 +102,45 @@ impl KernelObject for PwmChannel {
     }
     fn koid(&self) -> u64 {
         self.koid
+    }
+}
+
+/// The mini UART's pins: TXD, RXD.
+pub const UART_PINS: [u32; 2] = [14, 15];
+
+pub struct UartPort {
+    koid: u64,
+    pub signals: SignalState,
+    /// The mini UART (port 0) or a USB serial adapter.
+    pub port: &'static dyn crate::drivers::serial::SerialPort,
+    /// GPIO 14/15 are ours (the mini UART): given back at the end.
+    pins: bool,
+}
+
+impl UartPort {
+    /// The caller has taken `port` (and, for the mini UART, its pins: `pins`); it starts it.
+    pub fn new(port: &'static dyn crate::drivers::serial::SerialPort, pins: bool) -> Arc<Self> {
+        Arc::new(Self { koid: new_koid(), signals: SignalState::new(0), port, pins })
+    }
+}
+
+impl Drop for UartPort {
+    fn drop(&mut self) {
+        self.port.stop();
+        if self.pins {
+            gpio::give_back(&UART_PINS);
+        }
+    }
+}
+
+impl KernelObject for UartPort {
+    fn obj_type(&self) -> u32 {
+        obj::UART
+    }
+    fn koid(&self) -> u64 {
+        self.koid
+    }
+    fn signals(&self) -> Option<&SignalState> {
+        Some(&self.signals)
     }
 }

@@ -79,7 +79,7 @@ fn requests() -> Vec<Request> {
 
 fn events() -> Vec<Event> {
     vec![
-        Event::Welcome { version: VERSION, screen_width: 1280, screen_height: 800, dark: true },
+        Event::Welcome { version: VERSION, screen_width: 1280, screen_height: 800, dark: true, accent: 3 },
         Event::Configure { window: 1, width: 10, height: 20, states: WindowStates(WindowStates::FOCUSED) },
         Event::PointerEnter { window: 1, x: -3, y: 4 },
         Event::PointerLeave { window: 1 },
@@ -95,7 +95,7 @@ fn events() -> Vec<Event> {
         Event::CloseRequested { window: 5 },
         Event::FrameDone { window: 5, time_ms: u64::MAX - 3 },
         Event::Clipboard { text: "hello".to_string() },
-        Event::ThemeChanged { dark: false },
+        Event::ThemeChanged { dark: false, accent: 8 },
         Event::Error { code: ErrorCode::NoBuffer, window: 9 },
         Event::Settings { settings: Settings::default() },
         Event::Settings {
@@ -123,6 +123,9 @@ fn events() -> Vec<Event> {
                 wallpaper_minutes: 15,
                 window_style: WINDOW_BAY,
                 dock_pins: String::from("Files,Terminal"),
+                accent: 5,
+                gpu_anim: false,
+                gpu_anim_available: true,
             },
         },
     ]
@@ -320,7 +323,7 @@ fn settings_messages() {
     Request::GetSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [16]);
     // Unknown setting tag, bad bool, over-long layout name.
-    assert_eq!(Request::decode(&[17, 13, 0], &[]), Err(DecodeError::BadValue));
+    assert_eq!(Request::decode(&[17, 15, 0], &[]), Err(DecodeError::BadValue));
     assert_eq!(Request::decode(&[17, 0, 2], &[]), Err(DecodeError::BadValue));
     let long = Request::SetSetting { setting: Setting::Layout("x".repeat(MAX_LAYOUT_NAME + 1)) };
     assert_eq!(long.encode(&mut b, &mut h), Err(EncodeError::TooLong));
@@ -346,6 +349,8 @@ fn settings_messages() {
         Setting::WallpaperMinutes(5),
         Setting::WindowStyle(WINDOW_BAY),
         Setting::DockPins(String::from("Files")),
+        Setting::Accent(2),
+        Setting::GpuAnim(false),
     ] {
         s.apply(&c);
     }
@@ -368,6 +373,9 @@ fn settings_messages() {
             wallpaper_minutes: 5,
             window_style: WINDOW_BAY,
             dock_pins: String::from("Files"),
+            accent: 2,
+            gpu_anim: false,
+            gpu_anim_available: false,
         }
     );
     // Settings events are not about a window.
@@ -415,8 +423,8 @@ fn display_settings() {
     let snd = Settings { sound_output: SOUND_HDMI, volume: 55, ..s.clone() };
     Event::FullSettings { settings: snd.clone() }.encode(&mut b, &mut h).unwrap();
     // Then the wallpaper: its name (u16 length + bytes) and the interval (u16); then the
-    // window style (u8).
-    let tail = 2 + snd.wallpaper.len() + 2 + 1 + 2 + snd.dock_pins.len();
+    // window style (u8), the dock's pins (u16 length + bytes) and the accent (u8).
+    let tail = 2 + snd.wallpaper.len() + 2 + 1 + 2 + snd.dock_pins.len() + 1 + 2;
     assert_eq!(b[b.len() - tail - 2..b.len() - tail], [2, 55]);
     assert_eq!(b[b.len() - tail..b.len() - tail + 2], (snd.wallpaper.len() as u16).to_le_bytes());
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: snd }));
@@ -440,8 +448,15 @@ fn display_settings() {
     let ws = Settings { window_style: WINDOW_BAY, ..s.clone() };
     Event::FullSettings { settings: ws.clone() }.encode(&mut b, &mut h).unwrap();
     let pins = 2 + ws.dock_pins.len();
-    assert_eq!(b[b.len() - pins - 1], WINDOW_BAY);
+    assert_eq!(b[b.len() - pins - 4], WINDOW_BAY);
     assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: ws }));
+    // Accent: tag 13, the last byte of FullSettings.
+    Request::SetSetting { setting: Setting::Accent(4) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 13, 4]);
+    let ac = Settings { accent: 7, ..s.clone() };
+    Event::FullSettings { settings: ac.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b[b.len() - 3], 7);
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: ac }));
     let long = Setting::Wallpaper("x".repeat(MAX_WALLPAPER_NAME + 1));
     assert_eq!(Request::SetSetting { setting: long }.encode(&mut b, &mut h), Err(EncodeError::TooLong));
     // Too many modes: refused both ways.
@@ -532,7 +547,7 @@ fn video_support_first_encoding() {
     );
     assert_eq!(Event::decode(&[18, 0], &[]), Ok(Event::VideoSupport { ok: false, formats: 0 }));
     assert_eq!(Event::decode(&[18, 1, 4, 0, 0], &[]), Err(DecodeError::Truncated));
-    assert_eq!(video_format_bit(VIDEO_NV12), 4);
+    assert_eq!(video_format_bit(VIDEO_NV12), 32);
     assert_eq!(video_format_bit(200), 0);
 }
 
@@ -546,6 +561,11 @@ fn wallpaper_names() {
     assert!(BUILTIN_WALLPAPERS.contains(&"rustpi") && BUILTIN_WALLPAPERS.contains(&"banana"));
     assert_eq!(wallpaper_picture("banana"), None);
     assert_eq!(wallpaper_picture("/data/wallpapers/a b.png"), Some("a b.png"));
+    assert_eq!(wallpaper_picture("/data/wallpapers/beach.JPG"), Some("beach.JPG"));
+    assert_eq!(wallpaper_picture("/data/wallpapers/beach.jpeg"), Some("beach.jpeg"));
+    for bad in ["/data/wallpapers/.jpg", "/data/wallpapers/.jpeg", "/data/wallpapers/x.gif", "/data/wallpapers/jpeg"] {
+        assert_eq!(wallpaper_picture(bad), None, "{bad}");
+    }
     for bad in [
         "",
         "Lagoon",
@@ -555,7 +575,7 @@ fn wallpaper_names() {
         "/data/wallpapers/",
         "/data/wallpapers/.png",
         "/data/wallpapers/.hidden.png",
-        "/data/wallpapers/x.jpg",
+        "/data/wallpapers/x.gif",
         "/data/wallpapers/sub/x.png",
         "/data/wallpapers/../etc/x.png",
         "/data/wallpapersx.png",

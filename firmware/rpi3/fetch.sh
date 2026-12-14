@@ -45,6 +45,8 @@ get "$rpi/bootcode.bin" boot/bootcode.bin
 get "$rpi/start.elf" boot/start.elf
 get "$rpi/fixup.dat" boot/fixup.dat
 get "$rpi/bcm2710-rpi-3-b.dtb" boot/bcm2710-rpi-3-b.dtb
+# The 3 B+ (experimental): the firmware picks this device tree by itself on that board.
+get "$rpi/bcm2710-rpi-3-b-plus.dtb" boot/bcm2710-rpi-3-b-plus.dtb
 get "$rpi/overlays/disable-bt.dtbo" boot/overlays/disable-bt.dtbo
 get "$rpi/LICENCE.broadcom" boot/LICENCE.broadcom
 
@@ -52,6 +54,11 @@ get "$lfw/cypress/cyfmac43430-sdio.bin?h=$LINUX_FIRMWARE" brcm/brcmfmac43430-sdi
 get "$lfw/cypress/cyfmac43430-sdio.clm_blob?h=$LINUX_FIRMWARE" brcm/brcmfmac43430-sdio.clm_blob
 get "$lfw/brcm/brcmfmac43430-sdio.raspberrypi,3-model-b.txt?h=$LINUX_FIRMWARE" \
     brcm/brcmfmac43430-sdio.raspberrypi,3-model-b.txt
+# The 3 B+'s CYW43455 (experimental): firmware, regulatory data, its calibration.
+get "$lfw/cypress/cyfmac43455-sdio.bin?h=$LINUX_FIRMWARE" brcm/brcmfmac43455-sdio.bin
+get "$lfw/cypress/cyfmac43455-sdio.clm_blob?h=$LINUX_FIRMWARE" brcm/brcmfmac43455-sdio.clm_blob
+get "$lfw/brcm/brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt?h=$LINUX_FIRMWARE" \
+    brcm/brcmfmac43455-sdio.raspberrypi,3-model-b-plus.txt
 get_licence brcm/LICENCE.cypress \
     "$lfw/LICENCE.cypress?h=$LINUX_FIRMWARE" \
     "$lfw/LICENSES/LICENCE.cypress?h=$LINUX_FIRMWARE" \
@@ -59,6 +66,7 @@ get_licence brcm/LICENCE.cypress \
     "$lfw/LICENSE.cypress?h=$LINUX_FIRMWARE"
 
 get "$bz/BCM43430A1.hcd" brcm/BCM43430A1.hcd
+get "$bz/BCM4345C0.hcd" brcm/BCM4345C0.hcd
 # Its licence is the Cypress one above: bluez-firmware's own LICENSE.cypress is a web page
 # saved from linux-firmware's LICENCE.cypress (the same text inside HTML), so it is not copied.
 
@@ -73,9 +81,12 @@ check boot/bootcode.bin 52624
 check boot/start.elf 3023104
 check boot/fixup.dat 7381
 check boot/bcm2710-rpi-3-b.dtb 34731
+check boot/bcm2710-rpi-3-b-plus.dtb 35252
 check boot/overlays/disable-bt.dtbo 1073
 check brcm/brcmfmac43430-sdio.bin 419798
 check brcm/BCM43430A1.hcd 30049
+check brcm/brcmfmac43455-sdio.bin 616233
+check brcm/BCM4345C0.hcd 63806
 
 find boot brcm -type f ! -name '*.part' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
 echo "fetch: done; SHA256SUMS written ($(wc -l < SHA256SUMS | tr -d ' ') files)"

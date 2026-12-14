@@ -462,16 +462,24 @@ impl PictureMemory {
     }
 }
 
-/// A YUV picture for the video plane, checked against its buffer and the screen.
+/// A picture for a video plane (YUV video, or the ARGB snapshot of an animating window),
+/// checked against its buffer and the screen.
 #[derive(Clone)]
 pub struct VideoPicture {
     /// The memory (kept alive while shown).
     pub buffer: PictureMemory,
-    /// `vibe_abi::display::VIDEO_I420` or `VIDEO_NV12`.
+    /// `vibe_abi::display::VIDEO_I420`, `VIDEO_NV12` or `VIDEO_ARGB`.
     pub format: u32,
     pub bt709: bool,
+    /// One premultiplied ARGB plane (`offsets[0]`, `pitches[0]`; `format` is `VIDEO_ARGB`),
+    /// else YUV.
+    pub argb: bool,
+    /// Over the framebuffer (an animating window), else under it.
+    pub above: bool,
+    /// The plane's own opacity, multiplied with its per-pixel alpha (255: as drawn).
+    pub alpha: u8,
     /// Picture size; the planes' byte offsets in the buffer and their pitches (Y, U, V for
-    /// I420; Y, CbCr and a zero entry for NV12).
+    /// I420; Y, CbCr and a zero entry for NV12; one plane for ARGB).
     pub width: u32,
     pub height: u32,
     pub offsets: [u32; 3],

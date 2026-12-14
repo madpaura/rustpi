@@ -171,7 +171,7 @@ fn top_bar_app_and_window_menus() {
 #[test]
 fn control_centre() {
     let mut r = bay();
-    r.eng.set_network(NetStatus { present: true, up: true, wireless: true, addr: Some([192, 168, 1, 5]) });
+    r.eng.set_network(NetStatus { present: true, up: true, wireless: true, addr: Some([192, 168, 1, 5]), ..NetStatus::default() });
     { let t = r.eng.top_bar_button("control"); click_at(&mut r, t); }
     assert!(r.eng.popup_rows().is_some());
     // A switch: dark appearance, the menu stays open.
@@ -190,7 +190,7 @@ fn control_centre() {
     assert!(r.actions.contains(&HostAction::SettingChanged { setting: Setting::Volume(v) }));
     // The network line follows the network, also while open.
     assert!(r.eng.popup_rows().unwrap().iter().any(|x| x.0 == "Network"));
-    r.eng.set_network(NetStatus { present: true, up: false, wireless: true, addr: None });
+    r.eng.set_network(NetStatus { present: true, up: false, wireless: true, addr: None, ..NetStatus::default() });
     assert!(r.eng.popup_rows().is_some());
     // System Settings… starts Settings and closes the menu.
     let at = row(&r, "System Settings…");
@@ -203,6 +203,78 @@ fn control_centre() {
     click_at(&mut r, at);
     assert_eq!(r.eng.window_style(), vibe_proto::WINDOW_LAGOON);
     assert_eq!(r.eng.top_bar_button("control"), Rect::EMPTY);
+}
+
+#[test]
+fn network_icons_and_menus() {
+    let mut r = bay();
+    let names = |r: &Raw| -> Vec<String> { r.eng.popup_rows().unwrap().into_iter().map(|x| x.0).collect() };
+    // No device: no icons; the layout chip sits next to the speaker.
+    assert_eq!(r.eng.top_bar_button("wifi"), Rect::EMPTY);
+    assert_eq!(r.eng.top_bar_button("wired"), Rect::EMPTY);
+    // Both devices: WiFi next to the speaker, wired left of it.
+    let wifi = |on, connected| vibe_wm::WifiState { on, connected, joining: false, ssid: "Home".into(), rssi: -50 };
+    r.eng.set_network(NetStatus {
+        present: true,
+        up: true,
+        wireless: true,
+        addr: Some([192, 168, 1, 5]),
+        wired: Some(false),
+        wifi: Some(wifi(true, true)),
+    });
+    r.wait(50);
+    let (w, e, s) = (r.eng.top_bar_button("wifi"), r.eng.top_bar_button("wired"), r.eng.top_bar_button("sound"));
+    assert!(!w.is_empty() && !e.is_empty());
+    assert!(e.right() <= w.x && w.right() <= s.x, "wired {e:?} wifi {w:?} sound {s:?}");
+    // The WiFi menu: the switch, the network, its address, the settings.
+    click_at(&mut r, w);
+    assert_eq!(names(&r), vec!["Wi-Fi", "Connected", "Home", "Address", "Wi-Fi Settings…"]);
+    // Switching off: asked of the host, shown at once, the menu stays.
+    r.actions.clear();
+    let at = row(&r, "Wi-Fi");
+    click_at(&mut r, at);
+    assert!(r.actions.contains(&HostAction::WifiPower { on: false }));
+    assert_eq!(names(&r), vec!["Wi-Fi", "Wi-Fi is off", "Wi-Fi Settings…"]);
+    // The kernel confirms; then on again.
+    r.eng.set_network(NetStatus { present: true, up: false, wireless: true, addr: None, wired: Some(false), wifi: Some(wifi(false, false)) });
+    let at = row(&r, "Wi-Fi");
+    r.actions.clear();
+    click_at(&mut r, at);
+    assert!(r.actions.contains(&HostAction::WifiPower { on: true }));
+    assert_eq!(names(&r), vec!["Wi-Fi", "Not connected", "Wi-Fi Settings…"]);
+    r.tap(KEY_ESC);
+    // The wired icon's menu follows the cable.
+    let e = r.eng.top_bar_button("wired");
+    click_at(&mut r, e);
+    assert_eq!(names(&r), vec!["Ethernet", "Cable unplugged", "Network Settings…"]);
+    r.eng.set_network(NetStatus {
+        present: true,
+        up: true,
+        wireless: false,
+        addr: Some([10, 0, 0, 7]),
+        wired: Some(true),
+        wifi: Some(wifi(true, false)),
+    });
+    assert_eq!(names(&r), vec!["Ethernet", "Connected", "Address", "Network Settings…"]);
+    // Its own icon closes it.
+    let e = r.eng.top_bar_button("wired");
+    click_at(&mut r, e);
+    assert!(r.eng.popup_rows().is_none());
+    // The WiFi radio goes away (a USB adapter unplugged): its icon too.
+    r.eng.set_network(NetStatus { present: true, up: true, wireless: false, addr: Some([10, 0, 0, 7]), wired: Some(true), wifi: None });
+    assert_eq!(r.eng.top_bar_button("wifi"), Rect::EMPTY);
+    assert!(!r.eng.top_bar_button("wired").is_empty());
+    // Its settings item: Settings at the Network page (its entry's command and grants).
+    let e = r.eng.top_bar_button("wired");
+    click_at(&mut r, e);
+    r.actions.clear();
+    let at = row(&r, "Network Settings…");
+    click_at(&mut r, at);
+    assert!(r.actions.contains(&HostAction::LaunchWith {
+        command: "/bin/settings".into(),
+        args: vec!["--page".into(), "3".into()],
+    }));
+    assert!(r.eng.popup_rows().is_none());
 }
 
 #[test]

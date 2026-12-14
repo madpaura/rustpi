@@ -442,7 +442,7 @@ impl Client {
                     self.awaiting_frame = false;
                     self.frames += 1;
                 }
-                PEvent::ThemeChanged { dark } => self.app.set_dark(dark),
+                PEvent::ThemeChanged { dark, .. } => self.app.set_dark(dark),
                 PEvent::Welcome { .. } | PEvent::Error { .. } => {}
                 ref other => {
                     let mut evs = Vec::new();
@@ -569,7 +569,7 @@ impl Sim {
         let dark = cfg.dark;
         let size = cfg.screen;
         let mut eng = Engine::new(cfg, fonts());
-        eng.set_status(Status { cpu: 12, mem_used: 310, mem_total: 1024 });
+        eng.set_status(Status { cpu: 12, mem_used: 310, mem_total: 1024, power: 0 });
         Sim {
             eng,
             fb: Surface::new(size.w, size.h),

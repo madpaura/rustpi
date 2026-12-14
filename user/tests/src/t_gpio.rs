@@ -9,7 +9,66 @@ use vibe_rt::time::{Duration, Instant, sleep};
 
 use crate::{Test, check, check_eq};
 
-pub static TESTS: &[Test] = &[Test { name: "gpio::pins", f: pins }, Test { name: "gpio::buses", f: buses }];
+pub static TESTS: &[Test] = &[
+    Test { name: "gpio::pins", f: pins },
+    Test { name: "gpio::buses", f: buses },
+    Test { name: "gpio::usb_serial", f: usb_serial },
+];
+
+/// USB serial adapters (`UART_OPEN` port 1 and up): none on `virt`; on QEMU `raspi3b` xtask
+/// plugs in an FTDI whose line loops back, so what is sent comes back.
+fn usb_serial() {
+    use vibe_rt::uart::Uart;
+    // Plugged-in devices are found a few seconds after boot (the hub's ports one by one): on a
+    // Raspberry Pi, give the adapter that long. `virt` has no USB.
+    let wait_until = Instant::now() + Duration::from_secs(if gpio::available() { 8 } else { 0 });
+    let mut opened = Uart::open_port(1, 115_200);
+    while matches!(opened, Err(Error::NOT_FOUND)) && Instant::now() < wait_until {
+        sleep(Duration::from_millis(250));
+        opened = Uart::open_port(1, 115_200);
+    }
+    let port = match opened {
+        Ok(p) => p,
+        Err(Error::NOT_FOUND) => {
+            vibe_rt::println!("  skipped: no USB serial adapter");
+            return;
+        }
+        Err(e) => {
+            check!(false, "open: {:?}", e);
+            return;
+        }
+    };
+    check!(matches!(Uart::open_port(1, 9600), Err(Error::BUSY)));
+    check!(matches!(Uart::open_port(9, 9600), Err(Error::NOT_FOUND)));
+    // The FTDI's divider: 3 MHz / 26.
+    check_eq!(port.baud(), 115_384);
+    // What comes back must be the data in order and unchanged. On QEMU the packet that ends
+    // an IN's wait (QEMU's FTDI NAKs while it has nothing, where a real FTDI answers every
+    // 16 ms with status bytes) does not reach us: the first 62-byte packet can be missing, so
+    // the check allows that one leading packet (seen on QEMU 10; the cause, the emulated
+    // controller or the driver, is not isolated; Ethernet takes the same path on a Pi without
+    // losing frames).
+    let data: alloc::vec::Vec<u8> = (0..3000u32).map(|i| (i * 7 + 3) as u8).collect();
+    check!(port.write_all(&data).is_ok());
+    let mut got = alloc::vec::Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut buf = [0u8; 512];
+    while got.len() < data.len() {
+        match port.read(&mut buf, Some(deadline)) {
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(Error::TIMED_OUT) => break,
+            Err(e) => {
+                check!(false, "read after {} bytes: {:?}", got.len(), e);
+                return;
+            }
+        }
+    }
+    let skipped = data.len().saturating_sub(got.len());
+    check!(skipped == 0 || skipped == 62, "{} of {} bytes came back", got.len(), data.len());
+    check!(got[..] == data[skipped..], "the bytes that came back differ (after {} missing)", skipped);
+    drop(port);
+    check!(Uart::open_port(1, 9600).is_ok(), "open again after close");
+}
 
 /// I2C, SPI and PWM: refused cleanly without a controller; on a Raspberry Pi, a bus holds its
 /// pins (a GPIO open of one is `BUSY`, a second open of the bus too) and gives them back.

@@ -246,7 +246,7 @@ fn irq_ready() -> bool {
     let ok = fdt
         .find_available("brcm,bcm2835-gpio")
         .next()
-        .and_then(|n| dtb::irq_spec(&fdt, &n, 0))
+        .and_then(|n| dtb::irq_spec(fdt, &n, 0))
         .is_some_and(|spec| match irq::register_spec(spec, on_irq, 0) {
             Ok(()) => {
                 info!("gpio: edge interrupt {}", spec.intid);

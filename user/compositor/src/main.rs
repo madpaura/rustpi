@@ -47,6 +47,7 @@
 
 extern crate alloc;
 
+mod animplanes;
 mod clients;
 mod input;
 mod options;
@@ -105,6 +106,10 @@ struct Sampler {
     at_ns: u64,
     /// `perfpanel`: this sample is offset.
     flip: bool,
+    /// The supply state ([`Status::power`]), read every few samples (a handful of firmware
+    /// mailbox calls), and the samples until the next read.
+    power: u8,
+    power_in: u8,
 }
 
 impl Sampler {
@@ -120,10 +125,26 @@ impl Sampler {
         self.at_ns = s.uptime_ns;
         let total = dt.saturating_mul(n as u64).max(1);
         let cpu = 100u64.saturating_sub(di.min(total) * 100 / total) as u8;
+        if self.power_in == 0 {
+            self.power_in = 5;
+            if let Ok(p) = sysinfo::power() {
+                use vibe_rt::abi::power as pw;
+                let now = pw::UNDER_VOLTAGE | pw::THROTTLED;
+                self.power = if p.throttled & now != 0 {
+                    2
+                } else if p.throttled & (pw::UNDER_VOLTAGE << pw::SINCE_BOOT) != 0 {
+                    1
+                } else {
+                    0
+                };
+            }
+        }
+        self.power_in -= 1;
         Some(Status {
             cpu,
             mem_used: s.total_ram.saturating_sub(s.free_ram) / 1024,
             mem_total: s.total_ram / 1024,
+            power: self.power,
         })
     }
 }
@@ -238,8 +259,12 @@ struct Compositor {
     /// What the display's video planes show (as last set), and how many fit.
     video: Vec<vibe_wm::VideoOut>,
     video_shown: usize,
-    /// The picture formats the display's video plane takes (`vibe_proto::video_format_bit`).
+    /// The picture formats the display's video plane takes from clients
+    /// (`vibe_proto::video_format_bit`).
     video_formats: u32,
+    /// Windows animating on the display (`gpuanim`), and what the display was last given.
+    anim: Option<animplanes::AnimPlanes>,
+    anim_last: Vec<vibe_wm::AnimPlane>,
     /// Last logged window list and launcher / switcher state (`wmlog`).
     wm_seen: (Vec<vibe_wm::WindowInfo>, bool, bool),
     /// Debug builds with `--screencast`: the capture server ([`screencast`]).
@@ -369,6 +394,8 @@ fn main() -> i32 {
         wallpaper: settings.wallpaper.clone(),
         wallpaper_minutes: settings.wallpaper_minutes,
         window_style: settings.window_style,
+        accent: settings.accent,
+        gpu_anim: settings.gpu_anim,
         dock_pins: settings.dock_pins.clone(),
         apps: if identity.is_some() {
             // The About entry opens "About RustPi" there.
@@ -487,6 +514,8 @@ fn main() -> i32 {
         video: Vec::new(),
         video_shown: 0,
         video_formats: video_formats(&info),
+        anim: None,
+        anim_last: Vec::new(),
         start_ns,
         wm_seen: (Vec::new(), false, false),
         #[cfg(feature = "screencast")]
@@ -499,6 +528,22 @@ fn main() -> i32 {
         net_item: None,
         identity,
     };
+    // JPEG wallpapers: the VideoCore's decoder, through a resource reduced to `MEDIA`.
+    c.wall.media = c.root.as_ref().and_then(|r| {
+        r.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok()
+    });
+    // Window animations on the display's planes (one that takes ARGB pictures over the
+    // framebuffer: the Pi's, not the Amlogic boards'): its memory comes through `MEDIA` too.
+    if anim_planes(&info)
+        && !c.opts.no_gpu_anim
+        && let Some(m) = c.root.as_ref().and_then(|r| {
+            r.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok()
+        })
+    {
+        c.anim = Some(animplanes::AnimPlanes::new(m));
+        c.eng.set_anim_planes(true);
+        println!("compositor: window animations can run on the display's planes (Settings -> Appearance; gpuanim=off: never)");
+    }
     c.net_changed();
     c.setup_cursor();
     c.run()
@@ -564,8 +609,13 @@ impl Compositor {
             self.periodic(now);
             self.probe_step(now_ns, now);
             self.eng.tick(now);
-            self.frame(now_ns, now);
-            self.sync_video();
+            // The video planes move with the frame that shows their windows' new places: while
+            // a frame waits (the last one not on screen yet, the frame interval, or the pacer
+            // holding it for the vertical sync), a moved window's picture would run ahead of it
+            // (a drag).
+            if self.frame(now_ns, now) {
+                self.sync_video();
+            }
             self.flush_outputs(now);
             let requested = self.arm_timer(now_ns);
             if let Err(e) = self.wait() {
@@ -724,10 +774,16 @@ impl Compositor {
 
     /// Renders and presents a frame if one is due and the previous one has completed, unless
     /// the pacer holds it back for the vertical sync (then [`Compositor::hold`] is when).
-    fn frame(&mut self, now_ns: u64, now: u64) {
+    /// Returns false while a frame waits to be drawn (the last one is not on screen yet, the
+    /// frame interval has not passed, or the pacer holds it), true once one was presented or
+    /// nothing needed drawing.
+    fn frame(&mut self, now_ns: u64, now: u64) -> bool {
         self.hold = None;
-        if self.in_flight.is_some() || !self.eng.frame_due(now) {
-            return;
+        if self.in_flight.is_some() {
+            return false;
+        }
+        if !self.eng.frame_due(now) {
+            return !self.eng.wants_frame();
         }
         // Pixels known before rendering: the damage so far and, on a flipping display, the last
         // present's (copied again into the other buffer by this present).
@@ -744,7 +800,7 @@ impl Compositor {
             && let Start::At(t) = p.start(now_ns + self.late_ema, pending)
         {
             self.hold = Some(t);
-            return;
+            return false;
         }
         let motion = (self.decoder.last_motion_ns > self.shown_motion)
             .then_some(self.decoder.last_motion_ns);
@@ -760,7 +816,7 @@ impl Compositor {
             self.fb.stride(),
         );
         let Some(mut canvas) = Canvas::new(self.fb.pixels(), w, h, stride) else {
-            return;
+            return true;
         };
         let damage = self.eng.render(now, &mut canvas);
         let t1 = Instant::now().as_nanos();
@@ -777,7 +833,7 @@ impl Compositor {
             }
         }
         if self.rects.is_empty() {
-            return;
+            return true;
         }
         if let Some(p) = &mut self.theme_probe
             && p.waiting.is_empty()
@@ -827,13 +883,15 @@ impl Compositor {
             p.render_max = p.render_max.max(t1 - t0);
             p.pixels += damage.area();
         }
+        true
     }
 
     /// Puts what the engine wants on the display's video planes, when that changed. The
     /// kernel shows the topmost it has room for (one on the Amlogic boards).
     fn sync_video(&mut self) {
         let want = self.eng.video_out(vibe_rt::abi::display::VIDEO_PLANES_MAX);
-        if want == self.video {
+        let anim = if self.anim.is_some() { self.eng.anim_planes() } else { Vec::new() };
+        if want == self.video && anim == self.anim_last {
             return;
         }
         let r =
@@ -866,6 +924,12 @@ impl Compositor {
                 })
             })
             .collect();
+        let mut planes = planes;
+        if let Some(a) = &mut self.anim {
+            let room = vibe_rt::abi::display::VIDEO_PLANES_MAX - planes.len().min(vibe_rt::abi::display::VIDEO_PLANES_MAX);
+            a.planes(&self.eng, &anim[..anim.len().min(room)], &mut planes);
+        }
+        self.anim_last = anim;
         match self.display.set_video(&planes) {
             Ok(n) => {
                 if n < planes.len() && n != self.video_shown {
@@ -1029,7 +1093,7 @@ impl Compositor {
                     } else {
                         alloc::format!("{command} {arg}")
                     };
-                    if let Some(pid) = launch(&line, hs) {
+                    if let Some(pid) = launch(&line, &[], hs) {
                         self.eng.app_launched(now, pid, &command);
                     }
                 }
@@ -1191,12 +1255,32 @@ impl Compositor {
     fn net_changed(&mut self) {
         let Some(w) = &self.net else { return };
         match w.interface() {
-            Ok(i) => self.eng.set_network(vibe_wm::NetStatus {
-                present: i.present && !i.disabled,
-                up: i.link_up && i.addr.is_some(),
-                wireless: i.wireless,
-                addr: i.addr.map(|(a, _)| a.0),
-            }),
+            Ok(i) => {
+                use vibe_rt::abi::net as nabi;
+                let f = i.raw.flags;
+                let wired = (f & nabi::FLAG_WIRED_PRESENT != 0).then_some(f & nabi::FLAG_WIRED_LINK != 0);
+                // The radio's own state (name, signal), when there is one: a cheap call.
+                let wifi = (f & nabi::FLAG_WIFI_PRESENT != 0).then(|| {
+                    use vibe_rt::abi::wifi as w;
+                    let st = vibe_rt::wifi::status().unwrap_or_default();
+                    let n = (st.ssid_len as usize).min(st.ssid.len());
+                    vibe_wm::WifiState {
+                        on: st.state != w::STATE_OFF && f & nabi::FLAG_WIFI_OFF == 0,
+                        connected: st.state == w::STATE_CONNECTED,
+                        joining: st.state == w::STATE_JOINING,
+                        ssid: alloc::string::String::from_utf8_lossy(&st.ssid[..n]).into_owned(),
+                        rssi: st.rssi,
+                    }
+                });
+                self.eng.set_network(vibe_wm::NetStatus {
+                    present: i.present && !i.disabled,
+                    up: i.link_up && i.addr.is_some(),
+                    wireless: i.wireless,
+                    addr: i.addr.map(|(a, _)| a.0),
+                    wired,
+                    wifi,
+                })
+            }
             // A watch that cannot be read would fire forever: stop following the network.
             Err(_) => self.net = None,
         }
@@ -1417,8 +1501,15 @@ impl Compositor {
                 }
                 HostAction::Launch { command } => {
                     let hs = self.grant(&command);
-                    if let Some(pid) = launch(&command, hs) {
+                    if let Some(pid) = launch(&command, &[], hs) {
                         // Its windows then belong to that launcher entry (`single` apps).
+                        self.eng.app_launched(now, pid, &command);
+                    }
+                }
+                HostAction::LaunchWith { command, args } => {
+                    // The entry's grants and identity; the engine's own arguments after it.
+                    let hs = self.grant(&command);
+                    if let Some(pid) = launch(&command, &args, hs) {
                         self.eng.app_launched(now, pid, &command);
                     }
                 }
@@ -1440,6 +1531,22 @@ impl Compositor {
                 }
                 HostAction::SetResolution { width, height } => {
                     self.switch_mode(width, height, now);
+                }
+                HostAction::WifiPower { on } => {
+                    // The root resource reduced to network administration; the kernel returns
+                    // at once (saving the choice and rejoining run in its own thread).
+                    let r = self
+                        .root
+                        .as_ref()
+                        .and_then(|root| root.duplicate(vibe_rt::wifi::ADMIN_RIGHTS).ok())
+                        .map(|res| vibe_rt::wifi::set_power(&res, on));
+                    match r {
+                        Some(Ok(())) => println!("compositor: WiFi switched {}", if on { "on" } else { "off" }),
+                        Some(Err(e)) => println!("compositor: warning: WiFi switch: {:?}", e),
+                        None => println!("compositor: warning: WiFi switch: no network right"),
+                    }
+                    // The watch reports the outcome; read it now in case nothing changes.
+                    self.net_changed();
                 }
                 HostAction::PowerOff | HostAction::Reboot => {
                     let reboot = matches!(a, HostAction::Reboot);
@@ -1713,11 +1820,11 @@ impl Compositor {
 /// Starts an app: `command` is a path followed by whitespace-separated arguments; `caps` are
 /// passed as startup handles.
 /// Starts `command`; returns its process id.
-fn launch(command: &str, caps: Vec<Handle>) -> Option<u64> {
+fn launch(command: &str, extra: &[alloc::string::String], caps: Vec<Handle>) -> Option<u64> {
     let mut it = command.split_whitespace();
     let path = it.next()?;
     let t = Instant::now().as_nanos();
-    let mut cmd = Command::new(path).args(it);
+    let mut cmd = Command::new(path).args(it).args(extra.iter().map(|s| s.as_str()));
     for h in caps {
         cmd = cmd.handle(h);
     }
@@ -1739,15 +1846,27 @@ fn launch(command: &str, caps: Vec<Handle>) -> Option<u64> {
     }
 }
 
-/// The picture formats of the display's video plane (`vibe_proto::video_format_bit`; the
-/// kernel's `display::video_format_bit` numbers are the same). A kernel that reports a plane
-/// without formats predates them: its plane takes I420.
+/// The picture formats the display's video plane takes from clients
+/// (`vibe_proto::video_format_bit`; the kernel's `display::video_format_bit` numbers are the
+/// same): the video formats only, not the ARGB the compositor's own window animations use
+/// ([`anim_planes`]). A kernel that reports a plane without formats predates them: its plane
+/// takes I420.
 fn video_formats(info: &vibe_rt::abi::DisplayInfo) -> u32 {
     if info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE == 0 {
         return 0;
     }
+    let video = vibe_proto::video_format_bit(vibe_proto::VIDEO_I420)
+        | vibe_proto::video_format_bit(vibe_proto::VIDEO_NV12);
     match info.video_caps & 0xFFFF {
         0 => vibe_proto::video_format_bit(vibe_proto::VIDEO_I420),
-        f => f,
+        f => f & video,
     }
+}
+
+/// The display shows ARGB pictures over the framebuffer (`display::VIDEO_ABOVE`): windows can
+/// animate on its planes.
+fn anim_planes(info: &vibe_rt::abi::DisplayInfo) -> bool {
+    use vibe_rt::abi::display as d;
+    info.flags & d::FLAG_VIDEO_PLANE != 0
+        && info.video_caps & d::video_format_bit(d::VIDEO_ARGB) != 0
 }

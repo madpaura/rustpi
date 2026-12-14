@@ -159,7 +159,7 @@ fn monkey(seed: u32, steps: usize, cfg: Config) -> usize {
                     let h = !s.eng.clock_24h();
                     s.eng.change_setting(vibe_proto::Setting::Clock24h(h));
                 }
-                _ => s.eng.set_status(Status { cpu: rng.below(101) as u8, mem_used: rng.below(1024) as u64, mem_total: 1024 }),
+                _ => s.eng.set_status(Status { cpu: rng.below(101) as u8, mem_used: rng.below(1024) as u64, mem_total: 1024, power: 0 }),
             },
             17 | 18 => s.advance(rng.below(120) as u64),
             19 => {

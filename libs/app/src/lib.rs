@@ -236,11 +236,16 @@ pub fn fonts() -> Result<Fonts> {
     f.ok_or(Error::NOT_FOUND)
 }
 
-/// The desktop's light or dark toolkit theme.
-pub fn theme(fonts: Fonts, dark: bool) -> Theme {
+/// The desktop's toolkit theme: light or dark, with its accent colour
+/// ([`vibe_proto::Settings::accent`]).
+pub fn theme(fonts: Fonts, dark: bool, accent: u8) -> Theme {
     if dark {
         Theme::dark(fonts)
     } else {
         Theme::light(fonts)
     }
+    .with_accent(accent)
 }
+
+// The accent names (the protocol's) and colours (the toolkit's) go together, by index.
+const _: () = assert!(vibe_proto::ACCENTS.len() == vibe_ui::ACCENTS.len());

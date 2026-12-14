@@ -256,7 +256,7 @@ pub fn board_mac() -> Option<[u8; 6]> {
 
 /// The value words of `tag` in a reply, whether or not the firmware set the tag's response bit
 /// (it does not for the GPIO expander's tags: Linux ignores the bit and so must we).
-fn find_any(msg: &[u32], tag: u32) -> Option<&[u32]> {
+pub fn find_any(msg: &[u32], tag: u32) -> Option<&[u32]> {
     let mut i = 2;
     while i + 3 <= msg.len() && msg[i] != 0 {
         let end = i.checked_add(3)?.checked_add(msg[i + 1] as usize / 4)?;

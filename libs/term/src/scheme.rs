@@ -87,6 +87,21 @@ impl Scheme {
         }
     }
 
+    /// This scheme with the desktop's accent (opaque) as the cursor and, tinted, the
+    /// selection. The ANSI colours stay: programs mean cyan when they ask for colour 6. The
+    /// preset's own accent (teal) leaves it as it is.
+    pub fn with_accent(mut self, accent: Color) -> Scheme {
+        if accent == self.cursor {
+            return self;
+        }
+        // The presets' own selections are the background this far towards teal.
+        let dark = self.bg.r() < 128;
+        self.cursor = accent;
+        self.cursor_text = if dark { self.bg.lerp(Color::BLACK, 100) } else { Color::WHITE };
+        self.selection = self.bg.lerp(accent, if dark { 80 } else { 46 });
+        self
+    }
+
     /// Palette entry `i` (0–255).
     pub fn palette(&self, i: u8) -> Color {
         match i {

@@ -76,7 +76,7 @@ pub fn get() -> Option<&'static Bsc> {
     if let Some(bsc) = b {
         let spec = {
             let fdt = dtb::get();
-            fdt.find_compatible("brcm,bcm2835-i2c").find(|n| is_bus1(&fdt, n)).and_then(|n| dtb::irq_spec(&fdt, &n, 0))
+            fdt.find_compatible("brcm,bcm2835-i2c").find(|n| is_bus1(fdt, n)).and_then(|n| dtb::irq_spec(fdt, &n, 0))
         };
         match spec.map(|s| (s.intid, irq::register_spec(s, on_irq, bsc as *const Bsc as usize))) {
             Some((n, Ok(()))) => info!("i2c: bus 1, interrupt {}", n),
@@ -96,7 +96,7 @@ fn is_bus1(fdt: &dtb::Fdt, n: &dtb::Node) -> bool {
 /// its pins then. Only a Pi's tree has this compatible.
 fn probe() -> Option<Bsc> {
     let fdt = dtb::get();
-    let node = fdt.find_compatible("brcm,bcm2835-i2c").find(|n| is_bus1(&fdt, n))?;
+    let node = fdt.find_compatible("brcm,bcm2835-i2c").find(|n| is_bus1(fdt, n))?;
     let (pa, _) = fdt.translate_reg(&node).next()?;
     let regs = mm::ioremap(pa as usize, 0x20).ok()?;
     Some(Bsc {

@@ -337,6 +337,9 @@ pub mod sys {
     /// top), each scaled by the hardware into its `dst`, all under the framebuffer, which then
     /// blends with per-pixel alpha: the pictures show where the framebuffer is transparent
     /// (premultiplied `0x00000000`). `n == 0` removes them (the framebuffer is opaque again).
+    /// ARGB pictures with `display::VIDEO_ABOVE` go over the framebuffer instead (and under the
+    /// cursor), blended with their own alpha times their fade: a compositor animates windows
+    /// with them, the display scaling and fading them each frame.
     /// Each picture is a buffer from `VC_BUFFER` (needs `READ`); the display keeps it alive
     /// while shown. The list replaces the previous one at the next frame. The hardware's line
     /// memory may not hold them all: the topmost that fit are shown, their count returned.
@@ -613,6 +616,33 @@ pub mod sys {
     /// of `bus::PWM_TICK_NS`; `period_ns == 0` stops it (the pin low).
     pub const PWM_SET: u64 = 180;
 
+    // ---- UART (`obj::UART`; see [`super::uart`]) ---------------------------------------------
+    /// `uart_open(port, 0) -> handle`. Port 0: the mini UART on GPIO 14 (TXD, header pin 8) and
+    /// 15 (RXD, pin 10), 115200 8N1. Free while Bluetooth has the full UART (the default); with
+    /// Bluetooth off those pins are the serial console (`ACCESS`). While a port is open the CPU
+    /// clock stays at its maximum (the mini UART's baud rate is divided from the core clock,
+    /// which follows it). Ports 1 and up: USB serial adapters (FTDI, CP210x, CH340/CH341,
+    /// CDC-ACM), in the order they were plugged in (`NOT_FOUND`: none with that number; calls on
+    /// an unplugged one fail with `PEER_CLOSED`, which is also signalled). `READABLE` while
+    /// received bytes wait, `WRITABLE` while the send queue has room. Errors as `I2C_OPEN`.
+    pub const UART_OPEN: u64 = 181;
+    /// `uart_config(h, baud) -> actual baud`. Needs `WRITE`. `uart::MIN_BAUD..=MAX_BAUD`.
+    pub const UART_CONFIG: u64 = 182;
+    /// `uart_read(h, buf, cap) -> n`. Needs `READ`. Received bytes (`SHOULD_WAIT`: none yet).
+    pub const UART_READ: u64 = 183;
+    /// `uart_write(h, buf, len) -> n`. Needs `WRITE`. Queues up to `len` bytes to send
+    /// (`SHOULD_WAIT`: the queue is full).
+    pub const UART_WRITE: u64 = 184;
+    /// `uart_pending(h) -> n`. Bytes queued or in the transmitter, not yet on the wire.
+    pub const UART_PENDING: u64 = 185;
+    /// `led(which, mode) -> previous mode`: the board's LED `which` (`led::ACT`, `led::PWR`) to
+    /// `mode` (`led::MODE_*`; `led::QUERY` only reads it). No right needed (as GPIO: chosen).
+    /// Errors: `NOT_FOUND` (no such LED here: QEMU `virt`), `INVALID`.
+    pub const LED: u64 = 186;
+
+    // 187 and 188 are taken on RustPi's main branch (`HEVC_OPEN`, `HEVC_DECODE`: the Pi 4's
+    // HEVC decoder), which is not merged here yet: left free, so that merge renumbers nothing.
+
     // ---- hardware video decoder (`obj::VIDEO_DECODER`; the model is [`super::vdec`]) ---------
     /// `vdec_open(resource_h, codec, flags) -> handle`. Opens a decoding session for `codec`
     /// (`vdec::CODEC_H264`; `flags` 0). Needs a resource with `rights::MEDIA`. The handle has
@@ -620,23 +650,23 @@ pub mod sys {
     /// decoder on this machine, or another codec), `BUSY` (a session is open: one at a time),
     /// `NO_MEMORY` (the media pool has no room for the session's buffers), `IO` (the firmware
     /// file is missing or the decoder did not start), `INVALID`.
-    pub const VDEC_OPEN: u64 = 181;
+    pub const VDEC_OPEN: u64 = 189;
     /// `vdec_feed(h, buf, len, timestamp) -> 0`. Needs `WRITE`. Queues one packet (whole NAL
     /// units, Annex B: an access unit, the parameter sets with the first one and after a flush)
     /// with `timestamp` (any value but `u64::MAX`), carried to the pictures decoded from it.
     /// `len <= vdec::PACKET_MAX`. Errors: `SHOULD_WAIT` (the input queue is full: wait for
     /// `WRITABLE`), `BAD_STATE` (after `CONTROL_DRAIN`, or the session stopped on an error),
     /// `NO_MEMORY`, `INVALID`.
-    pub const VDEC_FEED: u64 = 182;
+    pub const VDEC_FEED: u64 = 190;
     /// `vdec_next(h, out: *mut VdecEvent, len) -> size`. Needs `READ`. Takes the oldest event
     /// (`vdec::EVENT_*`). Errors: `SHOULD_WAIT` (none: wait for `READABLE`),
     /// `BUFFER_TOO_SMALL`.
-    pub const VDEC_NEXT: u64 = 183;
+    pub const VDEC_NEXT: u64 = 191;
     /// `vdec_release(h, index, ticket) -> 0`. Needs `WRITE`. Gives the picture of an
     /// `EVENT_PICTURE` (its buffer `index` and `ticket`) back to the decoder, which may then write
     /// that buffer again. Errors: `BAD_STATE` (not held under that ticket: released already, or
     /// a flush or the session's end took it back; harmless), `INVALID`.
-    pub const VDEC_RELEASE: u64 = 184;
+    pub const VDEC_RELEASE: u64 = 192;
     /// `vdec_buffer(h, set, index, out: *mut VdecBuffer) -> vmo_h`. Needs `READ`. Buffer
     /// `index` of buffer set `set` (announced by `EVENT_FORMAT`) as a VMO with `BASIC | READ |
     /// MAP` (never writable), and its layout into `out`. The VMO is physically contiguous
@@ -644,15 +674,23 @@ pub mod sys {
     /// reads right from the CPU once its `EVENT_PICTURE` was taken (the kernel invalidates the
     /// caches then). Errors: `NOT_FOUND` (no such set or index: an older set is gone once a new
     /// one is announced), `LIMIT`.
-    pub const VDEC_BUFFER: u64 = 185;
+    pub const VDEC_BUFFER: u64 = 193;
     /// `vdec_control(h, op) -> 0`. Needs `WRITE`. `vdec::CONTROL_DRAIN`: the end of the stream
     /// (what is queued is decoded, the pictures the decoder holds back come out, then
     /// `EVENT_END`). `vdec::CONTROL_FLUSH`: a seek (see [`super::vdec`]). Errors: `INVALID`,
     /// `BAD_STATE` (the session stopped on an error: a flush restarts it).
-    pub const VDEC_CONTROL: u64 = 186;
+    pub const VDEC_CONTROL: u64 = 194;
 
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 187;
+    pub const COUNT: u64 = 195;
+}
+
+/// UART (`sys::UART_*`).
+pub mod uart {
+    pub const MIN_BAUD: u64 = 300;
+    pub const MAX_BAUD: u64 = 1_000_000;
+    /// Receive and send queues, each.
+    pub const QUEUE: usize = 4096;
 }
 
 /// I2C, SPI and PWM (`sys::I2C_*`, `SPI_*`, `PWM_*`) on the Raspberry Pi 3's header.
@@ -781,7 +819,7 @@ pub mod vdec {
     /// `VdecEvent::flags`: the decoder flagged errors in this picture.
     pub const PICTURE_ERROR: u32 = 1;
     /// `VdecBuffer::format`: NV12 (`display::VIDEO_NV12`).
-    pub const FORMAT_NV12: u32 = 2;
+    pub const FORMAT_NV12: u32 = super::display::VIDEO_NV12;
     /// `VDEC_CONTROL` operations.
     pub const CONTROL_DRAIN: u64 = 1;
     pub const CONTROL_FLUSH: u64 = 2;
@@ -979,8 +1017,11 @@ pub mod obj {
     pub const SPI_BUS: u32 = 16;
     /// A PWM channel (`PWM_OPEN`).
     pub const PWM: u32 = 17;
-    /// A hardware video decoding session (`VDEC_OPEN`).
-    pub const VIDEO_DECODER: u32 = 18;
+    /// A serial port (`UART_OPEN`).
+    pub const UART: u32 = 18;
+    /// A hardware video decoding session (`VDEC_OPEN`). (19 is taken on RustPi's main branch:
+    /// `HEVC_DECODER`.)
+    pub const VIDEO_DECODER: u32 = 20;
 }
 
 /// Handle rights.
@@ -1164,14 +1205,18 @@ pub mod display {
     /// frame protocol, point 6); `DisplayInfo::refresh_mhz` is its real rate.
     pub const FLAG_VSYNC: u32 = 1 << 6;
     /// `DISPLAY_VIDEO`: the most planes in one list.
-    pub const VIDEO_PLANES_MAX: usize = 4;
+    pub const VIDEO_PLANES_MAX: usize = 40;
     /// `VideoPlane::format`: 8-bit Y, then U and V at half resolution both ways (I420).
     pub const VIDEO_I420: u32 = 1;
+    /// `VideoPlane::format`: 32-bit premultiplied `0xAARRGGBB` (the framebuffer's format), one
+    /// plane: `offsets[0]`, `pitches[0]` (bytes). Any position and size.
+    pub const VIDEO_ARGB: u32 = 2;
     /// `VideoPlane::format`: 8-bit Y, then one plane of interleaved Cb, Cr pairs at half
     /// resolution both ways (NV12; `offsets`/`pitches` entries 0 and 1, entry 2 zero).
-    pub const VIDEO_NV12: u32 = 2;
+    /// (3 and 4 are taken on RustPi's main branch: `VIDEO_SAND8`, `VIDEO_SAND10`.)
+    pub const VIDEO_NV12: u32 = 5;
     /// `DisplayInfo::video_caps`: format `f` is taken when bit `f` is set
-    /// (`1 << VIDEO_I420`, `1 << VIDEO_NV12`).
+    /// (`1 << VIDEO_I420`, `1 << VIDEO_ARGB`, `1 << VIDEO_NV12`).
     pub const fn video_format_bit(f: u32) -> u32 {
         if f < 16 { 1 << f } else { 0 }
     }
@@ -1181,8 +1226,15 @@ pub mod display {
     /// Amlogic boards; the display does no cache maintenance: a picture written by the CPU
     /// must be cleaned to memory by its writer).
     pub const VIDEO_MEM_CONTIGUOUS: u32 = 1 << 17;
-    /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601.
+    /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601 (I420 and NV12 only).
     pub const VIDEO_BT709: u32 = 1;
+    /// `VideoPlane::flags`: over the framebuffer (a window animating on the display), else
+    /// under it. Planes over it come after the ones under it in the list.
+    pub const VIDEO_ABOVE: u32 = 1 << 1;
+    /// `VideoPlane::flags` bits 8..16: how far the plane is faded out (0 opaque, 255 invisible);
+    /// its own alpha (ARGB) is multiplied by what is left.
+    pub const VIDEO_FADE_SHIFT: u32 = 8;
+    pub const VIDEO_FADE_MASK: u32 = 0xff << VIDEO_FADE_SHIFT;
     /// `DISPLAY_FRAMEBUFFER` cache modes. Default: normal write-back cacheable memory — what
     /// the host reads (coherent with the guest's caches on HVF/KVM, irrelevant under TCG) and
     /// by far the fastest to draw into.
@@ -1505,6 +1557,13 @@ pub mod net {
     pub const FLAG_WIRELESS: u32 = 1 << 5;
     /// The machine has both wired and wireless devices: `PREFER_*` chooses between them.
     pub const FLAG_CHOICE: u32 = 1 << 6;
+    /// Each device kind on its own, whichever carries the network (for status icons): a wired
+    /// device exists / has a link; a WiFi radio exists / is connected / is switched off.
+    pub const FLAG_WIRED_PRESENT: u32 = 1 << 10;
+    pub const FLAG_WIRED_LINK: u32 = 1 << 11;
+    pub const FLAG_WIFI_PRESENT: u32 = 1 << 12;
+    pub const FLAG_WIFI_LINK: u32 = 1 << 13;
+    pub const FLAG_WIFI_OFF: u32 = 1 << 14;
     /// `NetInfo::flags & PREFER_MASK`, `>> PREFER_SHIFT`: which device carries the network
     /// (`CONFIG_PREFER`).
     pub const PREFER_SHIFT: u32 = 8;
@@ -1785,12 +1844,34 @@ const _: () = assert!(
         && core::mem::size_of::<BtStatus>() == 40
 );
 
+/// The board's LEDs (`sys::LED`).
+pub mod led {
+    /// The green activity LED.
+    pub const ACT: u32 = 0;
+    /// The red power LED.
+    pub const PWR: u32 = 1;
+    pub const MODE_OFF: u8 = 0;
+    pub const MODE_ON: u8 = 1;
+    /// Lit while blocks move (SD card, USB storage), plus 50 ms.
+    pub const MODE_DISK: u8 = 2;
+    pub const MODE_HEARTBEAT: u8 = 3;
+    /// As the firmware left it (PWR's default).
+    pub const MODE_KEEP: u8 = 4;
+    /// `mode` argument: change nothing, return the mode.
+    pub const QUERY: u32 = 0xff;
+}
+
 pub mod wifi {
     pub const OP_SCAN: u32 = 1;
     pub const OP_JOIN: u32 = 2;
     pub const OP_LEAVE: u32 = 3;
     pub const OP_STATUS: u32 = 4;
     pub const OP_FORGET: u32 = 5;
+    /// Radio on (`len` 1) or off (`len` 0; `buf` unused). Off disconnects, powers the radio
+    /// down and is remembered across restarts (no joining at start); on powers it up and
+    /// joins the saved network in the background. Returns at once. Needs `NET_ADMIN`.
+    /// While off, `OP_SCAN` and `OP_JOIN` fail with `BAD_STATE`.
+    pub const OP_POWER: u32 = 6;
     /// `OP_JOIN` result: the network was saved.
     pub const JOINED_SAVED: u64 = 1;
     /// `WifiStatus::flags`: a network is saved (`WifiStatus::saved_ssid`).
@@ -1803,6 +1884,8 @@ pub mod wifi {
     pub const STATE_CONNECTED: u32 = 3;
     /// The last join failed or the connection was lost (`WifiStatus::reason`).
     pub const STATE_FAILED: u32 = 4;
+    /// The radio is off (`OP_POWER`).
+    pub const STATE_OFF: u32 = 5;
 
     pub const REASON_NONE: u32 = 0;
     pub const REASON_NOT_FOUND: u32 = 1;
@@ -1935,6 +2018,8 @@ pub mod info {
     /// storage, network, USB, input), UTF-8 text, one `section.key=value` per line. Copies up
     /// to `len` bytes and returns the full length.
     pub const HARDWARE: u32 = 22;
+    /// `SYS_INFO`: `PowerInfo` (the Raspberry Pi's supply and clock state; zeros elsewhere).
+    pub const POWER: u32 = 23;
 }
 
 /// Exit codes the kernel assigns.
@@ -2142,6 +2227,34 @@ pub struct SysInfo {
     /// Interrupts taken, and reschedule IPIs among them, since boot (all CPUs).
     pub irqs: u64,
     pub ipis: u64,
+}
+
+/// `info::POWER`: the Raspberry Pi firmware's view of the supply and the clock.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerInfo {
+    /// The firmware's throttled flags (`power::*`): what is happening now (low bits) and what
+    /// happened since boot (the same bits 16 higher).
+    pub throttled: u32,
+    /// The ARM clock now, in MHz (0: unknown).
+    pub arm_mhz: u32,
+    /// The ARM clock's range, in MHz, and the governor's clock changes since boot.
+    pub arm_min_mhz: u32,
+    pub arm_max_mhz: u32,
+    pub clock_changes: u64,
+    /// The SoC temperature in milli-degrees Celsius (0: unknown).
+    pub temp_mc: i32,
+    pub _pad: u32,
+}
+
+/// `PowerInfo::throttled` bits (now; `<< 16`: since boot).
+pub mod power {
+    pub const UNDER_VOLTAGE: u32 = 1 << 0;
+    pub const FREQ_CAPPED: u32 = 1 << 1;
+    pub const THROTTLED: u32 = 1 << 2;
+    pub const TEMP_LIMIT: u32 = 1 << 3;
+    /// The same events since boot.
+    pub const SINCE_BOOT: u32 = 16;
 }
 
 /// `info::MEMORY`: physical memory and the kernel's own use of it.

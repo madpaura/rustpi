@@ -109,7 +109,6 @@ enum Op {
 
 const BODY: Color = Color::hex(0x1B2426);
 const RIM: Color = Color::WHITE;
-const ACCENT: Color = Color::hex(0x2EBBAA);
 
 fn rect(p: &mut Path, x: f32, y: f32, w: f32, h: f32) {
     p.rect(x, y, w, h);
@@ -280,7 +279,7 @@ fn dilate(m: &Mask, r: i32) -> Mask {
     out
 }
 
-fn render(kind: CursorKind, size: i32, raster: &mut Rasterizer) -> CursorImage {
+fn render(kind: CursorKind, size: i32, accent: Color, raster: &mut Rasterizer) -> CursorImage {
     let (ops, (hx, hy)) = shape(kind);
     let k = size as f32 / 32.0;
     let body = body_mask(&ops, size, raster);
@@ -296,10 +295,11 @@ fn render(kind: CursorKind, size: i32, raster: &mut Rasterizer) -> CursorImage {
         c.fill_mask(&body, Point::ZERO, BODY);
         match kind {
             CursorKind::Busy => {
-                // A teal arc on the ring: reads as "working" even as a still image.
+                // An arc in the accent colour on the ring: reads as "working" even as a still
+                // image.
                 let mut p = Path::new();
                 p.arc(16.0, 16.0, 9.5, -PI / 2.0, PI / 6.0);
-                raster.stroke_path(&mut c, &p, &Transform::scale(k, k), 4.2 * k, ACCENT);
+                raster.stroke_path(&mut c, &p, &Transform::scale(k, k), 4.2 * k, accent);
             }
             CursorKind::Hand => {
                 // Hairline gaps between the fingers.
@@ -322,11 +322,14 @@ fn render(kind: CursorKind, size: i32, raster: &mut Rasterizer) -> CursorImage {
 }
 
 impl CursorSet {
-    /// Rasterizes every cursor at `size` pixels (clamped to 16..=64; 32 is the 1× size).
-    pub fn new(size: i32) -> CursorSet {
+    /// Rasterizes every cursor at `size` pixels (clamped to 16..=64; 32 is the 1× size), the
+    /// busy one's arc in accent `accent` ([`vibe_proto::ACCENTS`]; its bright variant, which
+    /// reads on the cursor's dark body in either theme).
+    pub fn new(size: i32, accent: u8) -> CursorSet {
         let size = size.clamp(16, 64);
         let mut raster = Rasterizer::new();
-        CursorSet { images: CursorKind::ALL.iter().map(|&k| render(k, size, &mut raster)).collect() }
+        let c = vibe_ui::ACCENTS.get(accent as usize).unwrap_or(&vibe_ui::ACCENTS[0]).1;
+        CursorSet { images: CursorKind::ALL.iter().map(|&k| render(k, size, c, &mut raster)).collect() }
     }
 
     /// The image of `kind`.
@@ -342,7 +345,7 @@ mod tests {
 
     #[test]
     fn every_cursor_has_ink_and_a_visible_hotspot_area() {
-        let set = CursorSet::new(32);
+        let set = CursorSet::new(32, 0);
         for &k in &CursorKind::ALL {
             let img = set.get(k);
             assert_eq!(img.pixels.len(), 32 * 32);
@@ -356,9 +359,24 @@ mod tests {
                 assert!((p >> 16) & 255 <= a && (p >> 8) & 255 <= a && p & 255 <= a);
             }
         }
-        let big = CursorSet::new(200);
+        let big = CursorSet::new(200, 0);
         assert_eq!(big.get(CursorKind::Arrow).width, 64);
         assert_eq!(CursorKind::from_shape(CursorShape::Hidden), None);
         assert_eq!(CursorKind::from_shape(CursorShape::ResizeH), Some(CursorKind::ResizeEw));
+    }
+
+    #[test]
+    fn the_busy_cursor_takes_the_accent() {
+        // Teal by default; another accent changes the busy cursor only.
+        let (teal, red) = (CursorSet::new(32, 0), CursorSet::new(32, 4));
+        let has = |img: &CursorImage, c: Color| img.pixels.contains(&c.0);
+        let red_c = vibe_ui::ACCENTS[4].1;
+        assert!(has(teal.get(CursorKind::Busy), vibe_ui::ACCENTS[0].1));
+        assert!(has(red.get(CursorKind::Busy), red_c) && !has(teal.get(CursorKind::Busy), red_c));
+        for &k in &CursorKind::ALL {
+            if k != CursorKind::Busy {
+                assert_eq!(teal.get(k).pixels, red.get(k).pixels, "{k:?}");
+            }
+        }
     }
 }

@@ -174,7 +174,7 @@ where
         i.window = win.id();
     }
     let mut ui = Ui::new(
-        crate::theme(fonts, conn.dark).scaled(k),
+        crate::theme(fonts, conn.dark, conn.accent).scaled(k),
         win.configured_size(),
     );
     let mut app = build(&mut ui, &cx);
@@ -285,10 +285,10 @@ impl<M: Clone + 'static> Looper<M> {
                     self.cx.inner.borrow_mut().focused = matches!(ev, PEvent::FocusIn { .. });
                     to_ui_events(&ev, |e| ui.dispatch(app, e, now));
                 }
-                PEvent::ThemeChanged { dark } => {
+                PEvent::ThemeChanged { dark, accent } => {
                     self.cx.inner.borrow_mut().dark = dark;
                     if let Ok(f) = crate::fonts() {
-                        ui.set_theme(crate::theme(f, dark).scaled(ui.scale()));
+                        ui.set_theme(crate::theme(f, dark, accent).scaled(ui.scale()));
                     }
                     if let Some(m) = self.cx.theme_changed(dark) {
                         self.msgs.push(m);

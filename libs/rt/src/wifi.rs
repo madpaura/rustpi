@@ -61,6 +61,12 @@ pub fn leave(res: &Handle) -> Result<()> {
     sys::wifi(res.raw(), wifi::OP_LEAVE, core::ptr::null_mut(), 0).map(|_| ())
 }
 
+/// Switches the radio on or off (remembered across restarts; on joins the saved network in
+/// the background). Returns at once: the net watch reports the change.
+pub fn set_power(res: &Handle, on: bool) -> Result<()> {
+    sys::wifi(res.raw(), wifi::OP_POWER, core::ptr::null_mut(), on as usize).map(|_| ())
+}
+
 /// Disconnects and deletes the saved network.
 pub fn forget(res: &Handle) -> Result<()> {
     sys::wifi(res.raw(), wifi::OP_FORGET, core::ptr::null_mut(), 0).map(|_| ())
@@ -90,6 +96,7 @@ pub fn error_text(e: Error) -> &'static str {
         Error::NET_DOWN => "no WiFi hardware",
         Error::INVALID => "invalid network name or password",
         Error::BUSY => "the radio is busy",
+        Error::BAD_STATE => "WiFi is off",
         _ => "WiFi error",
     }
 }

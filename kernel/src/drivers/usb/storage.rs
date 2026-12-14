@@ -240,10 +240,12 @@ impl BlockDevice for Storage {
     }
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
         block::check_range(self, lba, buf.len())?;
+        crate::drivers::leds::activity();
         self.io(lba, buf, false)
     }
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
         block::check_range(self, lba, buf.len())?;
+        crate::drivers::leds::activity();
         let mut copy = buf.to_vec();
         self.io(lba, &mut copy, true)
     }
@@ -354,6 +356,11 @@ pub fn attach(usb: &UsbDevice, iface: &Interface) -> Option<Handle> {
         gone: AtomicBool::new(false),
     });
     block::register(s.clone());
+    // The Pi card image on a stick (booting from USB): its data partition first.
+    let disk: Arc<dyn block::BlockDevice> = s.clone();
+    for p in crate::drivers::partition::scan_mbr(&disk) {
+        crate::fs::disk::device_added(p);
+    }
     crate::fs::disk::device_added(s.clone());
     Some(Handle(s))
 }

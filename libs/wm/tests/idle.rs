@@ -50,7 +50,7 @@ fn settled() -> (Raw, ClientId) {
     let b = r.client();
     r.window(a, 1, 500, 360);
     r.window(b, 1, 420, 300);
-    r.eng.set_status(Status { cpu: 30, mem_used: 200, mem_total: 1000 });
+    r.eng.set_status(Status { cpu: 30, mem_used: 200, mem_total: 1000, power: 0 });
     r.wait(1000);
     (r, b)
 }
@@ -131,7 +131,7 @@ fn panel_ticks_repaint_only_their_item() {
             assert!(rect.y >= panel_y && rect.bottom() <= 800 - 8, "{rect:?} outside the panel");
         }
     };
-    r.eng.set_status(Status { cpu: 55, mem_used: 200, mem_total: 1000 });
+    r.eng.set_status(Status { cpu: 55, mem_used: 200, mem_total: 1000, power: 0 });
     let d = r.frame();
     check(&d, 72 * 48);
     r.eng.set_wall_clock(r.now, Some(1_764_000_000_000));

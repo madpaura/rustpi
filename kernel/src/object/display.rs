@@ -504,7 +504,12 @@ impl Display {
             return Err(Error::WRONG_TYPE);
         }
         // The plane going on and off is logged (once each way): what a test run judges by.
-        let top = pics.last().map(|p| (p.width, p.height, p.format, p.dst));
+        // Video only: an animating window's ARGB planes come and go with every animation.
+        let top = pics
+            .iter()
+            .rev()
+            .find(|p| !p.argb)
+            .map(|p| (p.width, p.height, p.format, p.dst));
         let r = self.dev.set_video(pics).map_err(dev_err);
         if r.is_ok() && VIDEO_ON.swap(top.is_some(), Ordering::AcqRel) != top.is_some() {
             match top {

@@ -129,6 +129,9 @@ pub(crate) struct Window {
     pub snap_dirty: bool,
     /// The snapshot scaled to the current animation size.
     pub scaled: Option<Surface<'static>>,
+    /// Counts the snapshots made ([`Window::snap`]): the host re-sends a new one to the display
+    /// when animating on its planes.
+    pub snap_gen: u32,
     /// Destroyed by its client: only its close animation remains.
     pub dying: bool,
     /// Taskbar order (creation sequence).
@@ -137,6 +140,41 @@ pub(crate) struct Window {
     pub reach: i32,
     /// Video shown in the window on the display's video plane ([`vibe_proto::Request::VideoShow`]).
     pub video: Option<WinVideo>,
+    /// After a mode change (fullscreen, maximize, back), until the client draws at the new
+    /// size: where the picture goes meanwhile (content coordinates). The client's own area is
+    /// for its old size: the picture would sit small in a corner, or stretch over its controls.
+    pub video_refit: Option<Rect>,
+    /// The content size and video area before the last mode change: the place the picture
+    /// takes again when the window comes back to that size.
+    pub video_before: Option<(Size, Rect)>,
+    /// Where the stored pixels keep the client's alpha (content coordinates): its video area
+    /// when it last committed. There they are drawn as they are, over the video plane (the
+    /// app's controls); everywhere else they are made opaque.
+    pub video_alpha: Rect,
+}
+
+impl Window {
+    /// Where the window's video shows (content coordinates): the client's area, or during a
+    /// mode change [`Window::video_refit`].
+    pub(crate) fn video_area(&self) -> Option<Rect> {
+        let v = self.video?;
+        Some(self.video_refit.unwrap_or(v.area))
+    }
+}
+
+/// The largest rectangle of `crop`'s shape centred in `size` (even sizes, as I420 wants).
+pub(crate) fn letterbox(crop: Rect, size: Size) -> Rect {
+    if crop.w <= 0 || crop.h <= 0 || size.w <= 0 || size.h <= 0 {
+        return Rect::new(0, 0, size.w.max(0), size.h.max(0));
+    }
+    let (sw, sh) = (size.w as i64, size.h as i64);
+    let (mut w, mut h) = (sw, sw * crop.h as i64 / crop.w as i64);
+    if h > sh {
+        h = sh;
+        w = sh * crop.w as i64 / crop.h as i64;
+    }
+    let (w, h) = ((w as i32) & !1, (h as i32) & !1);
+    Rect::new((size.w - w) / 2, (size.h - h) / 2, w, h)
 }
 
 /// A window's video: buffer number, where in the content (content coordinates, inside it) and

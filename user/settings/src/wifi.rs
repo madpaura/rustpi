@@ -37,6 +37,8 @@ pub enum WifiMsg {
     Cancel,
     Disconnect,
     Forget,
+    /// Switches the radio on or off.
+    Power,
     /// A worker finished.
     Done,
 }
@@ -53,6 +55,7 @@ pub struct WifiIds {
     scan: WidgetId,
     disconnect: WidgetId,
     forget: WidgetId,
+    power: WidgetId,
     list: WidgetId,
     rows: [WidgetId; ROWS],
     names: [WidgetId; ROWS],
@@ -89,6 +92,9 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut WifiIds) {
                 b.button("Scan")
                     .on_click(m(WifiMsg::Scan))
                     .bind(&mut ids.scan);
+                b.button("Turn Off")
+                    .on_click(m(WifiMsg::Power))
+                    .bind(&mut ids.power);
             });
         ids.list = b.column().spacing(0).children(|b| {
             b.separator();
@@ -314,6 +320,27 @@ impl WifiCard {
                 self.picked = None;
             }
             WifiMsg::Disconnect => self.start(ui, Job::Leave),
+            WifiMsg::Power => {
+                if self.busy.is_some() {
+                    return;
+                }
+                let on = wifi::status().is_ok_and(|s| s.state == w::STATE_OFF);
+                let r = self
+                    .resource
+                    .as_ref()
+                    .and_then(|r| r.duplicate(wifi::ADMIN_RIGHTS).ok())
+                    .map(|res| wifi::set_power(&res, on));
+                if let Some(Err(e)) = r {
+                    self.show_result(ui, wifi::error_text(e), true);
+                }
+                // The kernel answers at once; joining (when on) follows through the net watch.
+                self.refresh(ui);
+                if on {
+                    self.scanned = false;
+                    self.nets.clear();
+                    self.start(ui, Job::Scan);
+                }
+            }
             WifiMsg::Forget => self.start(ui, Job::Forget),
             WifiMsg::Done => self.finish(ui),
         }
@@ -514,17 +541,31 @@ impl WifiCard {
         let name = ssid_text(&st.ssid[..st.ssid_len as usize]);
         let iface = vibe_rt::net::interface().ok();
         let on_wifi = iface.as_ref().is_some_and(|i| i.wireless);
+        let off = st.state == w::STATE_OFF;
+        ui.set_text(self.ids.power, if off { "Turn On" } else { "Turn Off" });
+        ui.set_visible(self.ids.scan, !off);
+        ui.set_visible(self.ids.list, !off);
+        if off {
+            self.nets.clear();
+            self.scanned = false;
+            ui.set_visible(self.ids.ask, false);
+        }
         let (title, detail) = match st.state {
+            w::STATE_OFF => (
+                String::from("WiFi is off"),
+                String::from("Turn it on to see networks; the saved one is joined again."),
+            ),
             w::STATE_CONNECTED => {
+                // The name under the title: the card's buttons leave the title little room.
                 let mut d = format!(
-                    "Channel {} \u{b7} {} signal",
+                    "\u{201c}{name}\u{201d} \u{b7} channel {} \u{b7} {} signal",
                     st.channel,
                     signal_text(st.rssi).to_ascii_lowercase()
                 );
                 if !on_wifi {
                     d.push_str(" \u{b7} not in use: the wired connection carries the network");
                 }
-                (format!("Connected to \u{201c}{name}\u{201d}"), d)
+                (String::from("WiFi: connected"), d)
             }
             w::STATE_JOINING => (
                 format!("Connecting to \u{201c}{name}\u{201d}\u{2026}"),
@@ -607,6 +648,7 @@ impl WifiCard {
         let idle = self.busy.is_none();
         let may = idle && self.resource.is_some();
         ui.set_enabled(self.ids.scan, idle);
+        ui.set_enabled(self.ids.power, may);
         ui.set_enabled(self.ids.disconnect, may);
         ui.set_enabled(self.ids.forget, may);
         ui.set_enabled(self.ids.join, may);

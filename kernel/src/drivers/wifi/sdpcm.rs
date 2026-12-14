@@ -18,10 +18,10 @@ use super::chip::{Chip, F2_BLOCK};
 use crate::sched;
 use crate::time::Instant;
 
-const SDIO_CORE: u32 = 0x1800_2000;
-const SDIO_INTSTATUS: u32 = SDIO_CORE + 0x20;
-const SDIO_TOSBMAILBOX: u32 = SDIO_CORE + 0x40;
-const SDIO_TOHOSTMAILBOXDATA: u32 = SDIO_CORE + 0x4c;
+/// SDIO device core registers (offsets from its base, which the chip's enumeration gives).
+const SDIO_INTSTATUS: u32 = 0x20;
+const SDIO_TOSBMAILBOX: u32 = 0x40;
+const SDIO_TOHOSTMAILBOXDATA: u32 = 0x4c;
 const I_HMB_FC_CHANGE: u32 = 1 << 5;
 const I_HMB_FRAME_IND: u32 = 1 << 6;
 const I_HMB_HOST_INT: u32 = 1 << 7;
@@ -48,6 +48,7 @@ const BDC_HEADER: usize = 4;
 const BDC_VERSION: u8 = 2 << 4;
 
 pub const WLC_UP: u32 = 2;
+pub const WLC_DOWN: u32 = 3;
 pub const WLC_SET_INFRA: u32 = 20;
 pub const WLC_SET_AUTH: u32 = 22;
 pub const WLC_SET_SSID: u32 = 26;
@@ -300,20 +301,20 @@ impl Bus {
                 break;
             }
         }
-        let _ = self.chip.write32(&self.h, SDIO_TOSBMAILBOX, SMB_NAK);
+        let _ = self.chip.write32(&self.h, self.chip.sdio + SDIO_TOSBMAILBOX, SMB_NAK);
     }
 
     /// Reads the firmware's interrupt status and every frame it announces. Control answers are
     /// returned (in order); events and data go to the pending queue.
     fn service(&mut self) -> Result<Vec<Vec<u8>>, BusError> {
         let mut answers = Vec::new();
-        let st = self.chip.read32(&self.h, SDIO_INTSTATUS)?;
+        let st = self.chip.read32(&self.h, self.chip.sdio + SDIO_INTSTATUS)?;
         if st != 0 {
-            self.chip.write32(&self.h, SDIO_INTSTATUS, st)?;
+            self.chip.write32(&self.h, self.chip.sdio + SDIO_INTSTATUS, st)?;
         }
         if st & I_HMB_HOST_INT != 0 {
-            let _ = self.chip.read32(&self.h, SDIO_TOHOSTMAILBOXDATA)?;
-            self.chip.write32(&self.h, SDIO_TOSBMAILBOX, SMB_INT_ACK)?;
+            let _ = self.chip.read32(&self.h, self.chip.sdio + SDIO_TOHOSTMAILBOXDATA)?;
+            self.chip.write32(&self.h, self.chip.sdio + SDIO_TOSBMAILBOX, SMB_INT_ACK)?;
         }
         if st != 0 {
             self.last_st = st;

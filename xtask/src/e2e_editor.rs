@@ -367,8 +367,11 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     };
     let before = status(&shot(s, "editor-09-files-before", out)?);
     s.chord(&["ret"])?;
-    s.wait_serial("files: opened /data/home/handoff.txt with /bin/editor", t)?;
-    s.wait_serial("editor: opened /data/home/handoff.txt", t)?;
+    // Files and the editor it started both say so, in either order.
+    s.wait_serial_all(
+        &["files: opened /data/home/handoff.txt with /bin/editor", "editor: opened /data/home/handoff.txt"],
+        t,
+    )?;
     s.wait_serial("editor: window shown", t)?;
     sleep(400);
     shot(s, "editor-10-handoff", out)?;

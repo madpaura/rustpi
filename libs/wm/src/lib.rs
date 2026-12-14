@@ -150,6 +150,7 @@ mod cursor;
 mod dock;
 mod engine;
 mod frost;
+mod genie;
 mod input;
 pub mod keymap;
 mod look;
@@ -229,6 +230,9 @@ pub struct Status {
     pub mem_used: u64,
     /// Total memory.
     pub mem_total: u64,
+    /// The supply (a Raspberry Pi's firmware flags): 0 fine, 1 under-voltage since boot,
+    /// 2 under-voltage now (or the CPU throttled now). Shown as a lightning bolt.
+    pub power: u8,
 }
 
 /// Engine configuration.
@@ -289,19 +293,42 @@ pub struct Config {
     pub window_style: u8,
     /// The Bay dock's pinned apps ([`vibe_proto::Settings::dock_pins`]).
     pub dock_pins: alloc::string::String,
+    /// The accent colour ([`vibe_proto::Settings::accent`]; an unknown one means teal).
+    pub accent: u8,
+    /// Window animations on the display where it can ([`vibe_proto::Settings::gpu_anim`]).
+    pub gpu_anim: bool,
 }
 
 /// The network as the Bay top bar shows it ([`Engine::set_network`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetStatus {
     /// A network device exists.
     pub present: bool,
     /// The link is up and an address is configured.
     pub up: bool,
-    /// The interface is WiFi.
+    /// The interface (the device carrying the network) is WiFi.
     pub wireless: bool,
     /// The IPv4 address, when configured.
     pub addr: Option<[u8; 4]>,
+    /// A wired device: whether its cable has a link. `None`: no wired device.
+    pub wired: Option<bool>,
+    /// The WiFi radio. `None`: no WiFi hardware.
+    pub wifi: Option<WifiState>,
+}
+
+/// The WiFi radio as the top bar's WiFi menu shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiState {
+    /// Switched on.
+    pub on: bool,
+    /// Connected to `ssid`.
+    pub connected: bool,
+    /// Joining `ssid`.
+    pub joining: bool,
+    /// The network's name (lossy UTF-8).
+    pub ssid: String,
+    /// Signal, dBm (0: unknown).
+    pub rssi: i32,
 }
 
 impl Default for Config {
@@ -331,8 +358,25 @@ impl Default for Config {
             wallpaper_minutes: 0,
             window_style: vibe_proto::WINDOW_LAGOON,
             dock_pins: alloc::string::String::from(vibe_proto::DEFAULT_DOCK_PINS),
+            accent: 0,
+            gpu_anim: true,
         }
     }
+}
+
+/// A part of an animating window's snapshot on the display ([`Engine::anim_planes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimPlane {
+    /// The window ([`Engine::anim_snapshot`]).
+    pub window: u32,
+    /// Its snapshot's generation (a new one must be sent again).
+    pub snap: u32,
+    /// In the snapshot.
+    pub src: Rect,
+    /// On screen (inside it).
+    pub dst: Rect,
+    /// Opacity, 255 opaque.
+    pub alpha: u8,
 }
 
 /// What the display's video plane should show ([`Engine::video_out`]).
@@ -357,6 +401,15 @@ pub enum HostAction {
     Launch {
         /// The command.
         command: String,
+    },
+    /// Start an app with extra arguments (the top bar's "Network Settings…": Settings at its
+    /// Network page). The app is still the launcher's entry `command` (its capabilities, one
+    /// window of a `single` app); `args` are fixed strings of the engine's, never a client's.
+    LaunchWith {
+        /// The entry's command.
+        command: String,
+        /// Appended to its arguments.
+        args: Vec<String>,
     },
     /// Power the machine off.
     PowerOff,
@@ -395,6 +448,13 @@ pub enum HostAction {
     NextWallpaper {
         /// The wallpaper shown now.
         current: alloc::string::String,
+    },
+    /// The user switched the WiFi radio on or off (the top bar's WiFi menu): ask the kernel
+    /// (`vibe_rt::wifi::set_power`); the network watch then reports the new state through
+    /// [`Engine::set_network`].
+    WifiPower {
+        /// On (true) or off.
+        on: bool,
     },
     /// The user asked for another screen mode (validated): switch the display to it, then
     /// call [`Engine::resolution_changed`] with the mode the display is in afterwards
