@@ -151,6 +151,8 @@ pub struct QemuConfig {
     pub drives: Vec<Drive>,
     /// virtio-gpu scanout size the device boots in.
     pub screen: (u32, u32),
+    /// virtio-gpu heads (`max_outputs`; `--outputs N`): more than one is a multi-screen desktop.
+    pub outputs: u32,
     /// A relative mouse as well as the tablet (QEMU sends absolute moves to the tablet,
     /// relative ones to the mouse).
     pub mouse: bool,
@@ -196,10 +198,15 @@ impl QemuConfig {
             Gpu::Virtio => d.extend([
                 "-device".into(),
                 format!(
-                    "{},xres={},yres={}",
+                    "{},xres={},yres={}{}",
                     self.virtio("gpu", true),
                     self.screen.0,
-                    self.screen.1
+                    self.screen.1,
+                    if self.outputs > 1 {
+                        format!(",max_outputs={},id=gpu0", self.outputs)
+                    } else {
+                        String::new()
+                    }
                 ),
             ]),
             Gpu::Ramfb => d.extend(["-device".into(), "ramfb".into()]),

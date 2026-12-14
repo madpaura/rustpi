@@ -1,11 +1,12 @@
 //! Which video modes a monitor supports, from its EDID (the base block and CEA-861 extension
 //! blocks, as the Raspberry Pi firmware reads them over HDMI).
 //!
-//! The modes offered are a fixed table of standard 60 Hz timings ([`STANDARD`]: CEA-861 and
-//! VESA DMT/CVT reduced blanking), one per resolution of the desktop's list
-//! (`vibe_proto::MODES`). A mode is offered when the monitor names it — a CEA video code, an
-//! established timing bit, a standard timing, or a detailed timing of that size at 60 Hz — and
-//! its pixel clock fits the link. The timings sent to the display are always the table's, never
+//! The modes offered are a fixed table of standard timings ([`STANDARD`]: CEA-861 and VESA
+//! DMT/CVT reduced blanking), 60 Hz except 3840x2160, which also has a 30 Hz timing for links
+//! that cannot carry 4K60 (the Pi 4's second HDMI port, or its first without
+//! `hdmi_enable_4kp60`). A mode is offered when the monitor names it — a CEA video code, an
+//! established timing bit, a standard timing, or a detailed timing of that size and refresh —
+//! and its pixel clock fits the link; of two timings for one size the fastest that fits wins. The timings sent to the display are always the table's, never
 //! the EDID's: a mode switch only ever programs a known-good, standard timing.
 
 use alloc::vec::Vec;
@@ -73,8 +74,8 @@ const fn t(
     }
 }
 
-/// The 60 Hz modes offered, smallest first.
-pub const STANDARD: [Timing; 7] = [
+/// The modes offered, smallest first (60 Hz, plus 4K at 30 Hz).
+pub const STANDARD: [Timing; 10] = [
     // VESA DMT 0x10.
     t(
         1024,
@@ -150,6 +151,40 @@ pub const STANDARD: [Timing; 7] = [
         (3, 6, 26),
         (true, false),
         0,
+        None,
+    ),
+    // CVT-RB 2560x1440 (59.95 Hz), the timing 1440p monitors list as their native mode.
+    t(
+        2560,
+        1440,
+        241_500,
+        (48, 32, 80),
+        (3, 5, 33),
+        (true, false),
+        0,
+        None,
+    ),
+    // CEA-861 VIC 95: 3840x2160 at 30 Hz (fits a 340 MHz link).
+    t(
+        3840,
+        2160,
+        297_000,
+        (176, 88, 296),
+        (8, 10, 72),
+        (true, true),
+        95,
+        None,
+    ),
+    // CEA-861 VIC 97: 3840x2160 at 60 Hz (594 MHz: HDMI 2.0, the Pi 4's first port with
+    // `hdmi_enable_4kp60`).
+    t(
+        3840,
+        2160,
+        594_000,
+        (176, 88, 296),
+        (8, 10, 72),
+        (true, true),
+        97,
         None,
     ),
 ];
@@ -252,30 +287,42 @@ fn detailed(d: &[u8; 18], out: &mut Vec<(u16, u16, u32)>) {
 
 impl Supported {
     /// The monitor names `t` (its video code, its established bit, a standard or detailed
-    /// timing of its size at 60 Hz).
+    /// timing of its size and refresh rate, within half a hertz).
     pub fn has(&self, t: &Timing) -> bool {
-        let at_60 = |mhz: u32| (59_500..=60_500).contains(&mhz);
+        let want = t.refresh_mhz();
+        let near = |mhz: u32| mhz.abs_diff(want) <= 500;
         (t.vic != 0 && self.vics.contains(&t.vic))
             || t.established
                 .is_some_and(|(byte, bit)| self.established[byte - 0x23] & (1 << bit) != 0)
             || self
                 .standard
                 .iter()
-                .any(|&(w, h, hz)| (w, h, hz) == (t.width, t.height, 60))
+                .any(|&(w, h, hz)| (w, h) == (t.width, t.height) && near(hz as u32 * 1000))
             || self
                 .detailed
                 .iter()
-                .any(|&(w, h, mhz)| (w, h) == (t.width, t.height) && at_60(mhz))
+                .any(|&(w, h, mhz)| (w, h) == (t.width, t.height) && near(mhz))
     }
 }
 
-/// The [`STANDARD`] modes the monitor supports within `max_clock_khz`.
+/// The [`STANDARD`] modes the monitor supports within `max_clock_khz`: one per size, the
+/// fastest (4K at 60 Hz over 30 Hz when both fit).
 pub fn modes(s: &Supported, max_clock_khz: u32) -> Vec<Timing> {
-    STANDARD
+    let mut out: Vec<Timing> = Vec::new();
+    for t in STANDARD
         .iter()
         .filter(|t| t.clock_khz <= max_clock_khz && s.has(t))
-        .copied()
-        .collect()
+    {
+        match out
+            .iter_mut()
+            .find(|o| (o.width, o.height) == (t.width, t.height))
+        {
+            Some(o) if o.clock_khz < t.clock_khz => *o = *t,
+            Some(_) => {}
+            None => out.push(*t),
+        }
+    }
+    out
 }
 
 crate::ktest!(
@@ -330,12 +377,28 @@ crate::ktest!(
             names(modes(&s, 100_000)),
             [(1024, 768), (1280, 720), (1440, 900)]
         );
+        // The Pi 4's links: 340 MHz adds the native 1440p (its detailed timing); 4K is named
+        // only at 60 Hz (VIC 97), which needs 600 MHz.
+        assert_eq!(names(modes(&s, 340_000)).last(), Some(&(2560, 1440)));
+        let fast = modes(&s, 600_000);
+        assert_eq!(names(fast.clone()).last(), Some(&(3840, 2160)));
+        assert_eq!(fast.last().map(|t| t.clock_khz), Some(594_000));
+        // A monitor naming both 4K codes gets one 4K mode: 30 Hz on a 340 MHz link, 60 Hz above.
+        let mut both = parse(&[b0, b1]).unwrap();
+        both.vics.push(95);
+        let k4 = |m: Vec<Timing>| m.into_iter().filter(|t| t.width == 3840).collect::<Vec<_>>();
+        assert_eq!(k4(modes(&both, 340_000)).iter().map(|t| t.vic).collect::<Vec<_>>(), [95]);
+        assert_eq!(k4(modes(&both, 600_000)).iter().map(|t| t.vic).collect::<Vec<_>>(), [97]);
         // No header: nothing.
         assert!(parse(&[[0u8; 128]]).is_none());
-        // The table's refresh rates are all 60 Hz.
+        // The table's refresh rates are 60 Hz, or 30 Hz for 4K.
         for t in &STANDARD {
-            // The window `Supported::has` calls 60 Hz (1680x1050 reduced blanking is 59.883).
-            assert!((59_500..=60_500).contains(&t.refresh_mhz()), "{:?}", t);
+            let hz = t.refresh_mhz();
+            assert!(
+                (59_800..=60_200).contains(&hz) || (t.width == 3840 && hz.abs_diff(30_000) <= 100),
+                "{:?}",
+                t
+            );
         }
     }
 );

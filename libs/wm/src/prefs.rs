@@ -20,6 +20,8 @@
 //! | `dock` | the Bay dock's apps, launcher names separated by commas | `Files,Terminal,Editor,Calculator,System Monitor,Settings` |
 //! | `gpu_animations` | the same booleans: windows animate on the display's hardware where it can | `true` |
 //! | `accent` | `teal`, `blue`, `purple`, `pink`, `red`, `orange`, `yellow`, `green`, `graphite` | `teal` |
+//! | `mirror_screens` | the same booleans: every screen shows the primary one's picture | `false` |
+//! | `screen_side` | where the other screens sit: `right`, `left`, `above`, `below` | `right` |
 //!
 //! Parsing is total and tolerant: garbage (binary bytes, lines without `=`, bad values, a file
 //! larger than [`MAX_FILE`]) is skipped with a warning and the setting keeps its default, so
@@ -77,6 +79,12 @@ pub const KEY_DOCK: &str = "dock";
 pub const KEY_ACCENT: &str = "accent";
 /// Key of the display-animation switch.
 pub const KEY_GPU_ANIM: &str = "gpu_animations";
+/// Key of the mirrored-screens switch.
+pub const KEY_MIRROR: &str = "mirror_screens";
+/// Key of where the other screens sit.
+pub const KEY_SCREEN_SIDE: &str = "screen_side";
+/// The file's names for [`Settings::screen_side`], by value.
+pub const SCREEN_SIDE_NAMES: [&str; 4] = ["right", "left", "above", "below"];
 
 /// The file's names for the sound outputs, by [`Settings::sound_output`] value.
 pub const SOUND_OUTPUT_NAMES: [&str; 4] = ["auto", "headphones", "hdmi", "bluetooth"];
@@ -323,6 +331,11 @@ pub fn entry(s: &Setting) -> (&'static str, String) {
         ),
         Setting::DockPins(v) => (KEY_DOCK, v.clone()),
         Setting::GpuAnim(v) => (KEY_GPU_ANIM, b(*v)),
+        Setting::Mirror(v) => (KEY_MIRROR, b(*v)),
+        Setting::ScreenSide(v) => (
+            KEY_SCREEN_SIDE,
+            String::from(SCREEN_SIDE_NAMES.get(*v as usize).copied().unwrap_or("right")),
+        ),
         Setting::Accent(v) => (
             KEY_ACCENT,
             String::from(vibe_proto::ACCENTS.get(*v as usize).copied().unwrap_or("teal")),
@@ -428,6 +441,19 @@ pub fn apply_file(p: &Prefs, s: &mut Settings, warnings: &mut Vec<String>) {
         match parse_bool(v) {
             Some(on) => s.gpu_anim = on,
             None => bad(KEY_GPU_ANIM, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_MIRROR) {
+        match parse_bool(v) {
+            Some(on) => s.mirror = on,
+            None => bad(KEY_MIRROR, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_SCREEN_SIDE) {
+        let low = v.trim().to_ascii_lowercase();
+        match SCREEN_SIDE_NAMES.iter().position(|n| *n == low) {
+            Some(i) => s.screen_side = i as u8,
+            None => bad(KEY_SCREEN_SIDE, v),
         }
     }
     if let Some(v) = p.get(KEY_ACCENT) {
@@ -905,6 +931,16 @@ mod tests {
         assert!(resolve(None, &Overrides::default()).settings.gpu_anim);
         store(&mut p, &Setting::GpuAnim(false));
         assert!(p.to_text().contains("gpu_animations = false\n"));
+        // Screens: mirrored or where the others sit; a bad side keeps the default.
+        let r = resolve(Some(b"mirror_screens = on\nscreen_side = Below\n"), &Overrides::default());
+        assert!(r.settings.mirror);
+        assert_eq!(r.settings.screen_side, vibe_proto::SCREEN_BELOW);
+        let r = resolve(Some(b"screen_side = diagonal\n"), &Overrides::default());
+        assert_eq!(r.settings.screen_side, vibe_proto::SCREEN_RIGHT);
+        store(&mut p, &Setting::Mirror(true));
+        store(&mut p, &Setting::ScreenSide(vibe_proto::SCREEN_LEFT));
+        assert!(p.to_text().contains("mirror_screens = true\n"));
+        assert!(p.to_text().contains("screen_side = left\n"));
         store(&mut p, &Setting::Accent(8));
         assert!(p.to_text().contains("accent = graphite\n"));
         // The dock: names as written; empty pins nothing.

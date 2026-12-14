@@ -106,7 +106,9 @@
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
 //! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), then the accent colour
 //! ([`Setting::Accent`], tag 13), then the display-animation switch ([`Setting::GpuAnim`],
-//! tag 14) and whether the display can ([`Settings::gpu_anim_available`]), last. The accent also rides on `Welcome` and `ThemeChanged`
+//! tag 14) and whether the display can ([`Settings::gpu_anim_available`]), then the screens:
+//! mirrored or extended ([`Setting::Mirror`], tag 15), where the others sit
+//! ([`Setting::ScreenSide`], tag 16) and how many there are ([`Settings::screens`]), last. The accent also rides on `Welcome` and `ThemeChanged`
 //! (a byte after `dark`), so every client's toolkit follows it.
 //!
 //! ## Display: resolution and UI scale
@@ -733,7 +735,24 @@ pub struct Settings {
     pub gpu_anim: bool,
     /// The display can animate windows itself (reported by the compositor; not a preference).
     pub gpu_anim_available: bool,
+    /// With several screens: all show the primary one's picture (else the desktop extends over
+    /// them).
+    pub mirror: bool,
+    /// Where the other screens sit, extended: [`SCREEN_RIGHT`], [`SCREEN_LEFT`],
+    /// [`SCREEN_ABOVE`] or [`SCREEN_BELOW`] of the primary one, in order.
+    pub screen_side: u8,
+    /// How many screens are connected (reported by the compositor; not a preference).
+    pub screens: u8,
 }
+
+/// [`Settings::screen_side`]: the other screens to the primary one's right.
+pub const SCREEN_RIGHT: u8 = 0;
+/// … to its left.
+pub const SCREEN_LEFT: u8 = 1;
+/// … above it.
+pub const SCREEN_ABOVE: u8 = 2;
+/// … below it.
+pub const SCREEN_BELOW: u8 = 3;
 
 /// Longest [`Settings::dock_pins`] text.
 pub const MAX_DOCK_PINS: usize = 1024;
@@ -833,6 +852,9 @@ impl Default for Settings {
             accent: 0,
             gpu_anim: true,
             gpu_anim_available: false,
+            mirror: false,
+            screen_side: SCREEN_RIGHT,
+            screens: 1,
         }
     }
 }
@@ -856,6 +878,8 @@ impl Settings {
             Setting::DockPins(v) => self.dock_pins = v.clone(),
             Setting::Accent(v) => self.accent = *v,
             Setting::GpuAnim(v) => self.gpu_anim = *v,
+            Setting::Mirror(v) => self.mirror = *v,
+            Setting::ScreenSide(v) => self.screen_side = *v,
         }
     }
 
@@ -913,6 +937,10 @@ pub enum Setting {
     Accent(u8),
     /// Window animations on the display's hardware where it can ([`Settings::gpu_anim`]).
     GpuAnim(bool),
+    /// Several screens show the same picture ([`Settings::mirror`]).
+    Mirror(bool),
+    /// Where the other screens sit ([`Settings::screen_side`]; others are rejected).
+    ScreenSide(u8),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1591,6 +1619,14 @@ impl Setting {
                 w.u8(14);
                 w.bool(*v);
             }
+            Setting::Mirror(v) => {
+                w.u8(15);
+                w.bool(*v);
+            }
+            Setting::ScreenSide(v) => {
+                w.u8(16);
+                w.u8(*v);
+            }
         }
         Ok(())
     }
@@ -1612,6 +1648,8 @@ impl Setting {
             12 => Setting::DockPins(r.str(MAX_DOCK_PINS)?),
             13 => Setting::Accent(r.u8()?),
             14 => Setting::GpuAnim(r.bool()?),
+            15 => Setting::Mirror(r.bool()?),
+            16 => Setting::ScreenSide(r.u8()?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -2062,6 +2100,9 @@ impl Event {
                 w.u8(settings.accent);
                 w.bool(settings.gpu_anim);
                 w.bool(settings.gpu_anim_available);
+                w.bool(settings.mirror);
+                w.u8(settings.screen_side);
+                w.u8(settings.screens);
             }
             Event::VideoSupport { ok } => {
                 w.u8(18);
@@ -2164,6 +2205,9 @@ impl Event {
                     accent: r.u8()?,
                     gpu_anim: r.bool()?,
                     gpu_anim_available: r.bool()?,
+                    mirror: r.bool()?,
+                    screen_side: r.u8()?,
+                    screens: r.u8()?,
                 },
             },
             18 => Event::VideoSupport { ok: r.bool()? },

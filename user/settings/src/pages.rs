@@ -47,6 +47,9 @@ pub struct Ids {
     pub looks_like: WidgetId,
     pub scale_note: WidgetId,
     pub display_error: WidgetId,
+    pub screens_card: WidgetId,
+    pub mirror: WidgetId,
+    pub screen_side: WidgetId,
     pub net: crate::network::NetIds,
     pub remote: crate::remote::RemoteIds,
     pub rdp: crate::rdp::RdpIds,
@@ -282,6 +285,31 @@ fn display(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId {
                     .visible(false)
                     .bind(&mut ids.display_error);
             });
+            // Several screens: one desktop across them, or the same picture on each.
+            ids.screens_card = b
+                .card()
+                .spacing(10)
+                .visible(s.screens > 1)
+                .children(|b| {
+                    b.heading("Screens");
+                    setting_row(
+                        b,
+                        "Mirror screens",
+                        "Every screen shows the same picture. Off: the desktop extends over them, and windows move between them.",
+                        |b| {
+                            b.switch(s.mirror)
+                                .on_toggle(Msg::Mirror)
+                                .bind(&mut ids.mirror);
+                        },
+                    );
+                    b.caption("Where the other screen sits, next to this one:").wrap();
+                    b.segmented(
+                        &["Right", "Left", "Above", "Below"],
+                        (s.screen_side as usize).min(3),
+                    )
+                    .on_select(Msg::ScreenSide)
+                    .bind(&mut ids.screen_side);
+                });
             b.card().spacing(10).children(|b| {
                 b.heading("Scale");
                 b.caption("Makes text, controls and windows larger without blurring them.")

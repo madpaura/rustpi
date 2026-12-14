@@ -534,6 +534,10 @@ pub trait DisplayDevice: Send + Sync {
 }
 
 static PRIMARY: Once<&'static dyn DisplayDevice> = Once::new();
+/// The most displays the kernel keeps: the primary and up to three more outputs.
+pub const MAX_DISPLAYS: usize = 4;
+/// Displays after the primary (a second HDMI port, more virtio-gpu scanouts), in order.
+static EXTRA: SpinLock<Vec<&'static dyn DisplayDevice>> = SpinLock::new(Vec::new());
 /// `width << 32 | height` of the primary display, readable from IRQ context.
 static SCREEN: AtomicU64 = AtomicU64::new(0);
 
@@ -549,6 +553,33 @@ pub fn register(d: &'static dyn DisplayDevice) -> bool {
 /// The primary display, or `None` on a headless machine.
 pub fn get() -> Option<&'static dyn DisplayDevice> {
     PRIMARY.get().copied()
+}
+
+/// Installs another display after the primary (the primary itself if there is none yet).
+/// `false` when [`MAX_DISPLAYS`] are already registered.
+pub fn register_extra(d: &'static dyn DisplayDevice) -> bool {
+    if get().is_none() {
+        return register(d);
+    }
+    let mut e = EXTRA.lock();
+    if e.len() + 1 >= MAX_DISPLAYS {
+        return false;
+    }
+    e.push(d);
+    true
+}
+
+/// Display `i`: 0 is the primary ([`get`]), then the others in registration order.
+pub fn get_nth(i: usize) -> Option<&'static dyn DisplayDevice> {
+    match i {
+        0 => get(),
+        _ => EXTRA.lock().get(i - 1).copied(),
+    }
+}
+
+/// How many displays there are (0 when headless).
+pub fn count() -> usize {
+    get().map_or(0, |_| 1 + EXTRA.lock().len())
 }
 
 /// Size of the primary display in pixels (lock-free, IRQ-safe).
@@ -595,6 +626,12 @@ pub fn init() {
     }
     if get().is_none() && wanted("ramfb") {
         super::lfb::probe_ramfb();
+    }
+    for i in 1..count() {
+        if let Some(d) = get_nth(i) {
+            let m = d.mode();
+            info!("display {}: {} {}x{}", i, d.name(), m.width, m.height);
+        }
     }
     match get() {
         Some(d) => {
