@@ -224,6 +224,12 @@ impl Host {
         let sig_remote = l.chans.get(sig)?.remote;
         let media_ch = *l.chans.get(media)?;
         let (play, queued) = audio::with(false, |a| (a.play, a.queue.len()));
+        // Sniff off from the moment sound is wanted until the stream is suspended again.
+        let active = s.src.state == State::Streaming || (play && queued > 0);
+        let s = {
+            self.set_streaming(handle, l, active);
+            l.a2dp.as_mut()?
+        };
         if !s.asked {
             let msg = match s.src.state {
                 State::Open if play && queued > 0 => {

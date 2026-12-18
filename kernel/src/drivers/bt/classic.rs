@@ -52,6 +52,10 @@ pub(super) struct Link {
     class: u32,
     /// The A2DP stream, once the device has an audio sink.
     pub a2dp: Option<super::a2dp::Stream>,
+    /// The link is in sniff mode (it sends only at its sniff anchors).
+    sniff: bool,
+    /// Sniff is not allowed on it now (audio streams), and we asked to leave it.
+    streaming: bool,
 }
 
 impl Link {
@@ -65,6 +69,8 @@ impl Link {
             key: None,
             class,
             a2dp: None,
+            sniff: false,
+            streaming: false,
         }
     }
 }
@@ -114,6 +120,38 @@ impl Host {
         } else if !want && self.inquiring {
             let _ = self.hci.command(cmd::INQUIRY_CANCEL, &[]);
             self.inquiring = false;
+        }
+    }
+
+    /// Sniff mode off while audio streams, allowed again when it stops. A link in sniff sends
+    /// only at its anchors (every few hundred ms): the controller's buffers drain slowly, its
+    /// "packets done" reports stop for that long and the sound stalls. Headphones ask for
+    /// sniff when a link is idle (a stream set up and not yet playing), so the policy alone
+    /// is not enough: a link already in sniff is asked to leave it, as Linux does when it
+    /// has data to send.
+    pub(super) fn set_streaming(&mut self, handle: u16, l: &mut Link, on: bool) {
+        if l.streaming != on {
+            l.streaming = on;
+            let policy = if on {
+                hci::POLICY_ROLE_SWITCH
+            } else {
+                hci::POLICY_ROLE_SWITCH | hci::POLICY_SNIFF
+            };
+            if let Err(e) = self
+                .hci
+                .command(hci::WRITE_LINK_POLICY, &hci::link_policy(handle, policy))
+            {
+                warn!("bt: link {:#x}: link policy: {}", handle, e);
+            }
+            if on && l.sniff {
+                info!("bt: link {:#x}: leaving sniff mode for audio", handle);
+                if let Err(e) = self
+                    .hci
+                    .command(hci::EXIT_SNIFF_MODE, &hci::handle_param(handle))
+                {
+                    warn!("bt: link {:#x}: exit sniff mode: {}", handle, e);
+                }
+            }
         }
     }
 
@@ -311,12 +349,31 @@ impl Host {
                 if let Some((st, h, mode, interval)) = hci::mode_change(p)
                     && st == 0
                 {
-                    crate::debug!(
-                        "bt: link {:#x}: {} ({} us)",
-                        h,
-                        if mode == 2 { "sniff" } else { "active" },
-                        interval as u32 * 625
-                    );
+                    let (mut audio, mut leave) = (false, false);
+                    if let Some(l) = self
+                        .conns
+                        .iter_mut()
+                        .find(|c| c.handle == h)
+                        .and_then(|c| c.classic.as_mut())
+                    {
+                        l.sniff = mode == 2;
+                        audio = l.a2dp.is_some();
+                        // Asked for before our policy reached the controller.
+                        leave = l.sniff && l.streaming;
+                    }
+                    let text = if mode == 2 { "sniff" } else { "active" };
+                    if audio {
+                        info!("bt: link {:#x}: {} ({} us)", h, text, interval as u32 * 625);
+                    } else {
+                        crate::debug!("bt: link {:#x}: {} ({} us)", h, text, interval as u32 * 625);
+                    }
+                    if leave
+                        && let Err(e) = self
+                            .hci
+                            .command(hci::EXIT_SNIFF_MODE, &hci::handle_param(h))
+                    {
+                        warn!("bt: link {:#x}: exit sniff mode: {}", h, e);
+                    }
                 }
             }
             hci::SYNC_CONNECTION_COMPLETE => {
@@ -729,11 +786,12 @@ impl Host {
             .find(|s| s.class == sdp::uuid16(sdp::UUID_AUDIO_SINK))
             .copied();
         let audio = !l.services.is_empty();
-        if audio && let Some(b) = self.bonds.iter_mut().find(|b| Some(b.addr) == c.bond) {
-            if b.kind != abi::KIND_AUDIO {
-                b.kind = abi::KIND_AUDIO;
-                bond::save(&self.bonds);
-            }
+        if audio
+            && let Some(b) = self.bonds.iter_mut().find(|b| Some(b.addr) == c.bond)
+            && b.kind != abi::KIND_AUDIO
+        {
+            b.kind = abi::KIND_AUDIO;
+            bond::save(&self.bonds);
         }
         if c.user {
             self.pair_phase = abi::PAIR_DONE;

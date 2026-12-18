@@ -150,7 +150,7 @@ pub fn write(generation: u32, frames: &[u8]) -> Result<usize, crate::object::Err
         if a.config.is_none() || generation != a.generation || a.frame_len == 0 {
             return Err(Error::BAD_STATE);
         }
-        if frames.len() % a.frame_len != 0 {
+        if !frames.len().is_multiple_of(a.frame_len) {
             return Err(Error::INVALID);
         }
         let room = (abi::QUEUE_BYTES as usize).saturating_sub(a.queue.len());
