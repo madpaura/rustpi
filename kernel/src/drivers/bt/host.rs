@@ -113,6 +113,9 @@ struct SeenDevice {
     /// Classic: class of device, and page scan mode and clock offset for paging it.
     class: Option<u32>,
     paging: Option<(u8, u16)>,
+    /// LE: a public address whose adverts say it does classic too and is no input device
+    /// (earbuds, speakers): it is paired on its classic side, where audio is.
+    classic_too: bool,
 }
 
 struct Connecting {
@@ -234,6 +237,24 @@ impl Host {
     // ---- requests ----
 
     fn request(&mut self, r: Request) {
+        // A dual-mode device found by its LE adverts: pair its classic side (A2DP lives there;
+        // over LE only input devices are used).
+        let r = match r {
+            Request::Pair(a)
+                if a.addr_type == 0
+                    && self
+                        .seen
+                        .iter()
+                        .any(|s| s.addr == a && s.classic_too) =>
+            {
+                info!(
+                    "bt: {} also does classic Bluetooth (no input service): pairing there",
+                    addr_of(&a)
+                );
+                Request::Pair(classic::classic_addr(BdAddr(a.addr)))
+            }
+            r => r,
+        };
         match r {
             Request::Scan(on) => {
                 self.user_scan_until = on.then(|| Instant::now() + USER_SCAN);
@@ -492,6 +513,8 @@ impl Host {
         let name = d.name().map(String::from);
         let kind = kind_code(d.kind());
         let rssi = d.rssi.unwrap_or(0);
+        let classic_too =
+            d.le_event.is_some() && d.addr_type == 0 && d.classic_too() && !d.offers_hid();
         match self.seen.iter().position(|s| s.addr.addr == a.addr) {
             Some(i) => {
                 let s = &mut self.seen[i];
@@ -509,6 +532,7 @@ impl Host {
                 if rssi != 0 {
                     s.rssi = rssi;
                 }
+                s.classic_too |= classic_too;
             }
             None if self.seen.len() < MAX_SEEN => self.seen.push(SeenDevice {
                 addr: a,
@@ -517,6 +541,7 @@ impl Host {
                 rssi,
                 class: d.class,
                 paging: d.paging,
+                classic_too,
             }),
             None => {}
         }
@@ -955,12 +980,29 @@ impl Host {
         }
     }
 
-    fn discovery_failed(&mut self, c: &Conn, why: &str) {
+    fn discovery_failed(&mut self, c: &mut Conn, why: &str) {
         info!("bt: {}: {}", addr_of(&c.peer), why);
+        self.disconnect(c.handle);
+        // Paired over LE but not an input device, with a public identity: dual-mode earbuds
+        // whose adverts did not say so. Their classic side has the same address: drop the LE
+        // bond (of no use here) and pair there; if nothing answers the page, pairing fails.
+        let public = c.bond.unwrap_or(c.peer);
+        if c.user && why == vibe_bt::gatt::NO_HID && public.addr_type == 0 {
+            // Its LE link ending is not the pairing failing.
+            c.user = false;
+            self.forget(public, false);
+            let a = classic::classic_addr(BdAddr(public.addr));
+            info!("bt: {}: trying its classic side (audio devices pair there)", addr_of(&a));
+            self.pair_addr = a;
+            self.pair_phase = abi::PAIR_CONNECTING;
+            if !self.classic_connect(a, true) {
+                self.pair_failed(abi::REASON_NOT_HID);
+            }
+            return;
+        }
         if c.user {
             self.pair_failed(abi::REASON_NOT_HID);
         }
-        self.disconnect(c.handle);
     }
 
     fn use_hid(&mut self, c: &mut Conn, services: Vec<HidService>) {
