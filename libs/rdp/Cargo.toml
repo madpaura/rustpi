@@ -1,0 +1,11 @@
+[package]
+name = "vibe-rdp"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+vibe-crypto = { workspace = true }

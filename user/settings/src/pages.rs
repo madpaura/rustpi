@@ -49,6 +49,7 @@ pub struct Ids {
     pub display_error: WidgetId,
     pub net: crate::network::NetIds,
     pub remote: crate::remote::RemoteIds,
+    pub rdp: crate::rdp::RdpIds,
     pub bt: crate::bluetooth::BtIds,
     pub sound: crate::sound::SoundIds,
     pub wall: crate::wallpaper::WallIds,
@@ -150,7 +151,7 @@ pub fn build(ui: &mut Ui<Msg>, s: &Settings) -> Ids {
                     ids.pages.push(p);
                     let p = crate::bluetooth::build(b, &mut ids.bt);
                     ids.pages.push(p);
-                    let p = crate::remote::build(b, &mut ids.remote);
+                    let p = crate::remote::build(b, &mut ids.remote, &mut ids.rdp);
                     ids.pages.push(p);
                     let p = keyboard(b, &mut ids);
                     ids.pages.push(p);

@@ -122,3 +122,44 @@ impl Drop for Mapping {
         let _ = sys::vm_unmap(self.addr, self.len);
     }
 }
+
+/// A mapping viewed as `u32` pixels (`0xAARRGGBB`). Shared memory: another process may write
+/// it concurrently (racy pixel values, never memory unsafety for plain `u32`s), as the
+/// display's [`Framebuffer`](crate::display::Framebuffer).
+pub struct Pixels {
+    map: Mapping,
+    writable: bool,
+}
+
+impl Pixels {
+    /// `map` must be page aligned (every mapping is) and `writable` only if it was mapped so.
+    pub fn new(map: Mapping, writable: bool) -> Pixels {
+        Pixels { map, writable }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len() / 4
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self) -> &[u32] {
+        // SAFETY: the range is mapped readable and 4-byte aligned for the lifetime of `self`;
+        // concurrent writers can only change plain `u32` values.
+        unsafe { core::slice::from_raw_parts(self.map.as_ptr() as *const u32, self.len()) }
+    }
+
+    /// The pixels for writing (`None` for a read-only mapping).
+    pub fn get_mut(&mut self) -> Option<&mut [u32]> {
+        if !self.writable {
+            return None;
+        }
+        // SAFETY: as in `get`, the mapping is writable, and `&mut self` makes this the only
+        // slice over it in this process.
+        Some(unsafe {
+            core::slice::from_raw_parts_mut(self.map.as_mut_ptr() as *mut u32, self.len())
+        })
+    }
+}

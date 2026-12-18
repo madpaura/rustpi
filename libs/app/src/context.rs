@@ -281,6 +281,15 @@ impl<M: Clone + 'static> Context<M> {
             .push(Request::SetSetting { setting: s });
     }
 
+    /// Asks the compositor to start or stop the remote desktop server as
+    /// `/data/etc/rdpd.conf` now says (Settings -> Remote Login).
+    pub fn reload_remote_desktop(&self) {
+        self.inner
+            .borrow_mut()
+            .outbox
+            .push(Request::ReloadRemoteDesktop);
+    }
+
     /// Sends `f(visible)` to `update` when the window is minimized (`false`) or restored
     /// (`true`): e.g. to stop a periodic timer while nobody can see its effect.
     pub fn on_visibility(&self, f: impl FnMut(bool) -> M + 'static) {

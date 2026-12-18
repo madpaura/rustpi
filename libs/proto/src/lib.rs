@@ -1121,6 +1121,9 @@ pub enum Request {
         /// Window id.
         window: u32,
     },
+    /// The remote desktop settings (`/data/etc/rdpd.conf`) changed: the compositor starts or
+    /// stops the remote desktop server as they now say (Settings -> Remote Login).
+    ReloadRemoteDesktop,
 }
 
 /// [`Request::VideoBuffer`] format: I420 (three planes).
@@ -1761,6 +1764,7 @@ impl Request {
                 w.u8(23);
                 w.u32(*window);
             }
+            Request::ReloadRemoteDesktop => w.u8(24),
         }
         Ok(())
     }
@@ -1883,6 +1887,7 @@ impl Request {
                 Request::VideoShow { window, slot, index, area, crop }
             }
             23 => Request::VideoStop { window: r.u32()? },
+            24 => Request::ReloadRemoteDesktop,
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;
@@ -2145,6 +2150,9 @@ impl Event {
         Ok(m)
     }
 }
+
+/// The desktop mirror protocol between the compositor and the remote desktop server.
+pub mod mirror;
 
 #[cfg(test)]
 mod tests;

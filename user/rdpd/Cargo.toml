@@ -1,0 +1,17 @@
+[package]
+name = "rdpd"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rdpd"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-rdp = { workspace = true }
+vibe-tls = { workspace = true }
+vibe-crypto = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-proto = { workspace = true }
