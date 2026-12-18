@@ -67,6 +67,12 @@ fn open_output(
     Ok(out)
 }
 
+/// Whether a change of the sound settings needs another output: to or from Bluetooth (a
+/// different device, not just another destination of the firmware's).
+fn needs_reopen(out: &Output, want: Sound) -> bool {
+    (want.0 == Dest::Bluetooth) != out.is_bluetooth()
+}
+
 /// Follows a change of the desktop's sound settings while playing.
 fn apply_sound(out: &mut Output, sound: Sound) {
     if let Err(e) = out.set_volume(sound.1, sound.0) {
@@ -170,6 +176,8 @@ pub fn run_wav(shared: Arc<Shared>, resource: Handle, path: String) {
     let mut bytes = Vec::new();
     let mut samples: Vec<i16> = Vec::new();
     let (mut underruns, mut stalls) = (0u32, 0u32);
+    // The output went away (a Bluetooth device disconnected): another is opened.
+    let mut lost = false;
     loop {
         let (quit, mut seek, want_pause, want_sound) = {
             let mut s = shared.state.lock();
@@ -178,9 +186,19 @@ pub fn run_wav(shared: Arc<Shared>, resource: Handle, path: String) {
         if quit {
             return;
         }
-        if want_sound != sound {
+        if want_sound != sound || lost {
+            let reopen = lost || needs_reopen(&out, want_sound);
             sound = want_sound;
-            apply_sound(&mut out, sound);
+            if !reopen {
+                apply_sound(&mut out, sound);
+            } else if let Ok(o) = open_output(&resource, wav.rate, wav.channels, sound) {
+                // Another device: on from what was heard.
+                let heard = (base + out.played_frames() as i64).max(0) as u64;
+                let _ = out.stop();
+                out = o;
+                lost = false;
+                seek = Some((heard * 1_000_000 / wav.rate as u64) as i64);
+            }
         }
         if seek.is_none() && !paused && check_output(&mut out, &mut underruns, &mut stalls) {
             let heard = (base + out.played_frames() as i64).max(0) as u64;
@@ -246,6 +264,11 @@ pub fn run_wav(shared: Arc<Shared>, resource: Handle, path: String) {
                 samples.drain(..n);
                 next += n as u64 / wav.channels as u64;
             }
+            Err(vibe_rt::Error::PEER_CLOSED) => {
+                vibe_rt::println!("video: the Bluetooth device went: sound elsewhere");
+                lost = true;
+                continue;
+            }
             Err(e) => return shared.fail(alloc::format!("sound output failed: {e:?}")),
         }
         if !samples.is_empty() {
@@ -310,6 +333,8 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
     let (mut underruns, mut stalls) = (0u32, 0u32);
     // The last position the output reported (see the clock below).
     let mut last_heard = i64::MIN;
+    // The output went away (a Bluetooth device disconnected): another is opened.
+    let mut lost = false;
     let restart = |at_us: i64, out: &mut Output, dec: &mut vibe_aac::Decoder| {
         let _ = out.stop();
         dec.reset();
@@ -330,9 +355,13 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
         if quit {
             return;
         }
+        let mut reopen = lost;
         if want_sound != sound {
+            reopen |= needs_reopen(&out, want_sound);
             sound = want_sound;
-            apply_sound(&mut out, sound);
+            if !reopen {
+                apply_sound(&mut out, sound);
+            }
         }
         let heard_us =
             seg_us + ((out.played_frames() - seg_played) * 1_000_000 / rate as u64) as i64;
@@ -340,6 +369,13 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
         // stall to restart).
         let done = next >= track.samples.len() && pcm.is_empty();
         let mut jump = seek;
+        if reopen && let Ok(o) = open_output(&resource, rate, channels, sound) {
+            // Another device: on from what was heard.
+            let _ = out.stop();
+            out = o;
+            lost = false;
+            jump = Some(jump.unwrap_or(heard_us));
+        }
         if jump.is_none()
             && !paused
             && !done
@@ -409,6 +445,11 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
         match out.write(&pcm) {
             Ok(n) => {
                 pcm.drain(..n);
+            }
+            Err(vibe_rt::Error::PEER_CLOSED) => {
+                vibe_rt::println!("video: the Bluetooth device went: sound elsewhere");
+                lost = true;
+                continue;
             }
             Err(e) => {
                 vibe_rt::println!("video: sound output failed: {:?}", e);

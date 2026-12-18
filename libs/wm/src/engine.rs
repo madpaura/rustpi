@@ -753,7 +753,7 @@ impl Engine {
                 c
             }
             Setting::SoundOutput(v) => {
-                if *v > vibe_proto::SOUND_HDMI {
+                if *v > vibe_proto::SOUND_LAST {
                     return false;
                 }
                 let c = *v != self.sound_output;

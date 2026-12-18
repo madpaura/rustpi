@@ -10,6 +10,7 @@
 //! then the host ([`host`]) serves the `BT` system call: scanning, pairing LE keyboards and mice
 //! (HID over GATT) and reconnecting the paired ones, whose input joins the kernel input stream.
 
+pub mod audio;
 mod bond;
 mod hci;
 mod host;
@@ -187,6 +188,18 @@ pub enum Request {
 }
 
 static SHARED: Once<Shared> = Once::new();
+
+/// Whether Bluetooth is up (the host thread runs).
+pub fn present() -> bool {
+    SHARED.get().is_some()
+}
+
+/// Wakes the host thread (a request or audio frames arrived).
+pub(crate) fn kick() {
+    if let Some(u) = UART.get() {
+        u.kick();
+    }
+}
 
 /// The current status (`STATE_ABSENT` without Bluetooth).
 pub fn status() -> BtStatus {

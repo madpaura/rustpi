@@ -1,5 +1,7 @@
-//! HCI over the UART: commands and their completions, events and ACL data queued for the host,
-//! ACL flow control (the controller's buffer credits), and the controller's bring-up.
+//! HCI over the UART: commands and their completions, events, ACL and synchronous data queued
+//! for the host, ACL flow control (the controller's buffer credits: one pool for LE links and
+//! one for classic links, or one shared by both when the controller has no LE buffers of its
+//! own), and the controller's bring-up (LE, and classic: Secure Simple Pairing, page scan).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -8,12 +10,12 @@ use core::time::Duration;
 
 use vibe_bt::event::{self, Event as HciEvent};
 use vibe_bt::h4::{self, Deframer, Push};
-use vibe_bt::{BdAddr, cmd, hcd, l2cap};
+use vibe_bt::{BdAddr, chan, classic, cmd, hcd, l2cap};
 
 use super::uart::Uart;
 use crate::drivers::bcm2835_mbox;
 use crate::time::Instant;
-use crate::{info, sched, warn};
+use crate::{bootargs, info, sched, warn};
 
 /// The chip's patch file, installed by xtask when the build host has it.
 /// The patch for the board's chip: the Model B's BCM43430A1, the B+'s and the Pi 4's BCM4345C0
@@ -57,6 +59,16 @@ pub struct Hci {
     /// LE ACL packets the controller can take now, and its packet size.
     credits: u16,
     pub acl_len: usize,
+    /// Classic ACL packets it can take now and their size (with `shared`, the LE pool is
+    /// the only one: classic links draw from `credits`).
+    bredr_credits: u16,
+    pub bredr_len: usize,
+    shared: bool,
+    /// Synchronous (voice) packets: size and how many the controller buffers.
+    pub sco_len: usize,
+    pub sco_num: u16,
+    /// Classic connection handles (their packets use the classic pool).
+    classic: Vec<u16>,
     /// Packets sent and not yet completed, per connection handle.
     outstanding: Vec<(u16, u16)>,
     /// ACL packets received and sent since start (diagnostics).
@@ -79,6 +91,12 @@ impl Hci {
             inbox: VecDeque::new(),
             credits: 0,
             acl_len: 27,
+            bredr_credits: 0,
+            bredr_len: 27,
+            shared: true,
+            sco_len: 0,
+            sco_num: 0,
+            classic: Vec::new(),
             outstanding: Vec::new(),
             acl_in: 0,
             acl_out: 0,
@@ -129,11 +147,11 @@ impl Hci {
         // Launching a patch restarted the chip at its boot speed.
         self.speed_up();
         self.set_board_address();
-        // The default events plus encryption key refresh (bit 47) and LE meta (bit 61); LE:
+        // Every event of the first page: classic connections and Secure Simple Pairing,
+        // synchronous links, encryption key refresh (bit 47) and LE meta (bit 61); LE:
         // connection complete, advertising reports, connection update, remote features, LTK
         // request.
-        let mask: u64 = 0x0000_1fff_ffff_ffff | 1 << 47 | 1 << 61;
-        self.command(cmd::SET_EVENT_MASK, &mask.to_le_bytes())
+        self.command(cmd::SET_EVENT_MASK, &classic::EVENT_MASK.to_le_bytes())
             .map_err(|e| alloc::format!("Set Event Mask: {e}"))?;
         let _ = self.command(cmd::LE_SET_EVENT_MASK, &0x1fu64.to_le_bytes());
         let _ = self.command(cmd::WRITE_LE_HOST_SUPPORTED, &[1, 0]);
@@ -144,23 +162,89 @@ impl Hci {
             u16::from_le_bytes([b[0], *b.get(1).unwrap_or(&0)]) as usize,
             *b.get(2).unwrap_or(&0) as u16,
         );
-        if num == 0 {
-            // Shared with BR/EDR: the ACL buffers.
-            let b = self
-                .command(cmd::READ_BUFFER_SIZE, &[])
-                .map_err(|e| alloc::format!("Read Buffer Size: {e}"))?;
-            if b.len() >= 7 {
-                len = u16::from_le_bytes([b[0], b[1]]) as usize;
-                num = u16::from_le_bytes([b[3], b[4]]);
-            }
+        // The classic (BR/EDR) buffers: ACL length (2), SCO length (1), ACL count (2), SCO
+        // count (2).
+        let b = self
+            .command(cmd::READ_BUFFER_SIZE, &[])
+            .map_err(|e| alloc::format!("Read Buffer Size: {e}"))?;
+        let (bredr_len, bredr_num) = if b.len() >= 7 {
+            self.sco_len = b[2] as usize;
+            self.sco_num = u16::from_le_bytes([b[5], b[6]]);
+            (
+                u16::from_le_bytes([b[0], b[1]]) as usize,
+                u16::from_le_bytes([b[3], b[4]]),
+            )
+        } else {
+            (27, 1)
+        };
+        self.shared = num == 0;
+        if self.shared {
+            // LE shares the classic ACL buffers.
+            len = bredr_len;
+            num = bredr_num;
         }
         self.acl_len = len.max(27);
         self.credits = num.max(1);
+        self.bredr_len = bredr_len.max(27);
+        self.bredr_credits = bredr_num.max(1);
         info!(
-            "bt: LE ACL buffers: {} of {} bytes",
-            self.credits, self.acl_len
+            "bt: ACL buffers: LE {} of {} bytes, classic {} of {} bytes{}, SCO {} of {} bytes",
+            self.credits,
+            self.acl_len,
+            self.bredr_credits,
+            self.bredr_len,
+            if self.shared { " (shared)" } else { "" },
+            self.sco_num,
+            self.sco_len
         );
+        self.classic_setup();
         Ok(())
+    }
+
+    /// Classic Bluetooth: Secure Simple Pairing, who we are (class, name, extended inquiry
+    /// response), inquiry results with names, role switch and sniff, a 5 s page timeout, and
+    /// page scan: paired headsets call us back when they are switched on (we are not
+    /// discoverable: pairing is started from here). Failures cost only classic links.
+    fn classic_setup(&mut self) {
+        let name = bootargs::value("btname").unwrap_or("RustPi");
+        let mut local = [0u8; 248];
+        let n = name.len().min(247);
+        local[..n].copy_from_slice(&name.as_bytes()[..n]);
+        let steps: [(&str, u16, &[u8]); 7] = [
+            ("Simple Pairing Mode", classic::WRITE_SIMPLE_PAIRING_MODE, &[1]),
+            ("Class of Device", cmd::WRITE_CLASS_OF_DEVICE, &classic::CLASS_OF_DEVICE),
+            ("Local Name", cmd::WRITE_LOCAL_NAME, &local),
+            ("Inquiry Mode", cmd::WRITE_INQUIRY_MODE, &[2]),
+            (
+                "Default Link Policy",
+                classic::WRITE_DEFAULT_LINK_POLICY,
+                &(classic::POLICY_ROLE_SWITCH | classic::POLICY_SNIFF).to_le_bytes(),
+            ),
+            ("Page Timeout", classic::WRITE_PAGE_TIMEOUT, &0x2000u16.to_le_bytes()),
+            ("Scan Enable", cmd::WRITE_SCAN_ENABLE, &[classic::SCAN_PAGE]),
+        ];
+        for (what, op, p) in steps {
+            if let Err(e) = self.command(op, p) {
+                warn!("bt: classic setup: {}: {}", what, e);
+            }
+        }
+        if let Err(e) = self.command(
+            classic::WRITE_EXTENDED_INQUIRY_RESPONSE,
+            &classic::eir_name(name),
+        ) {
+            warn!("bt: classic setup: Extended Inquiry Response: {}", e);
+        }
+    }
+
+    /// Marks `handle` as a classic link (its packets use the classic buffers).
+    pub fn set_classic(&mut self, handle: u16) {
+        if !self.classic.contains(&handle) {
+            self.classic.push(handle);
+        }
+    }
+
+    fn is_classic(&self, handle: u16) -> bool {
+        !self.shared && self.classic.contains(&handle)
     }
 
     /// The board's own address, as Raspberry Pi OS derives it (b8:27:eb and the low three bytes
@@ -334,6 +418,57 @@ impl Hci {
         }
     }
 
+    /// Sends an L2CAP frame on `cid` of classic link `handle`, cut to the controller's buffer
+    /// size, waiting (bounded) for a credit before each piece. False if it could not be sent
+    /// (then a piece may be missing: the peer drops the frame).
+    pub fn send_l2cap_classic(&mut self, handle: u16, cid: u16, payload: &[u8]) -> bool {
+        let len = if self.shared { self.acl_len } else { self.bredr_len };
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        if !chan::h4_fragments(handle, cid, payload, len, |p| {
+            pieces.push(p.to_vec());
+            true
+        }) {
+            return false;
+        }
+        pieces.iter().all(|p| self.send_acl_packet(handle, p))
+    }
+
+    /// One H4 ACL packet on `handle`, after a credit of its pool.
+    fn send_acl_packet(&mut self, handle: u16, pkt: &[u8]) -> bool {
+        let deadline = Instant::now() + CMD_TIMEOUT;
+        let classic = self.is_classic(handle);
+        while (if classic { self.bredr_credits } else { self.credits }) == 0 {
+            if self.pump(deadline, |_| None::<()>).is_none() && Instant::now() >= deadline {
+                warn!("bt: no ACL buffer freed by the controller");
+                return false;
+            }
+        }
+        if !self.u.write(pkt, deadline) {
+            return false;
+        }
+        if classic {
+            self.bredr_credits -= 1;
+        } else {
+            self.credits -= 1;
+        }
+        self.acl_out = self.acl_out.wrapping_add(1);
+        match self.outstanding.iter_mut().find(|(h, _)| *h == handle) {
+            Some((_, c)) => *c += 1,
+            None => self.outstanding.push((handle, 1)),
+        }
+        true
+    }
+
+    /// Sends a synchronous (voice) packet on `handle` (no flow control: the controller takes
+    /// them at the link's rate).
+    pub fn send_sco(&mut self, handle: u16, data: &[u8]) -> bool {
+        let mut out = [0u8; 4 + 255];
+        let Some(n) = classic::h4_sco(handle, data, &mut out) else {
+            return false;
+        };
+        self.u.write(&out[..n], Instant::now() + CMD_TIMEOUT)
+    }
+
     /// Sends an L2CAP frame on `cid` of connection `handle`, waiting (bounded) for a buffer
     /// credit. False if it could not be sent.
     pub fn send_l2cap(&mut self, handle: u16, cid: u16, payload: &[u8]) -> bool {
@@ -348,28 +483,16 @@ impl Hci {
             );
             return false;
         }
-        let deadline = Instant::now() + CMD_TIMEOUT;
-        while self.credits == 0 {
-            if self.pump(deadline, |_| None::<()>).is_none() && Instant::now() >= deadline {
-                warn!("bt: no ACL buffer freed by the controller");
-                return false;
-            }
-        }
-        if !self.u.write(&out[..n], deadline) {
-            return false;
-        }
-        self.credits -= 1;
-        self.acl_out = self.acl_out.wrapping_add(1);
-        match self.outstanding.iter_mut().find(|(h, _)| *h == handle) {
-            Some((_, c)) => *c += 1,
-            None => self.outstanding.push((handle, 1)),
-        }
-        true
+        self.send_acl_packet(handle, &out[..n])
     }
 
-    /// Free controller buffers for ACL data now.
+    /// Free controller buffers for ACL data now (LE, classic).
     pub fn credits(&self) -> u16 {
         self.credits
+    }
+
+    pub fn classic_credits(&self) -> u16 {
+        if self.shared { self.credits } else { self.bredr_credits }
     }
 
     /// Packets sent on `handle` that the controller has not reported done.
@@ -383,8 +506,14 @@ impl Hci {
     /// A connection ended: its packets still in the controller are gone, credits come back.
     pub fn connection_closed(&mut self, handle: u16) {
         if let Some(i) = self.outstanding.iter().position(|(h, _)| *h == handle) {
-            self.credits += self.outstanding.swap_remove(i).1;
+            let n = self.outstanding.swap_remove(i).1;
+            if self.is_classic(handle) {
+                self.bredr_credits += n;
+            } else {
+                self.credits += n;
+            }
         }
+        self.classic.retain(|&h| h != handle);
     }
 
     /// Takes events until `want` returns `Some` or `deadline`; other events and ACL data go to
@@ -447,10 +576,15 @@ impl Hci {
                 break;
             };
             let h = h & 0x0fff;
+            let classic = self.is_classic(h);
             if let Some(o) = self.outstanding.iter_mut().find(|(oh, _)| *oh == h) {
                 let c = c.min(o.1);
                 o.1 -= c;
-                self.credits += c;
+                if classic {
+                    self.bredr_credits += c;
+                } else {
+                    self.credits += c;
+                }
             }
         }
     }
@@ -469,7 +603,7 @@ impl Hci {
                 let b = self.rx[self.rx_at];
                 self.rx_at += 1;
                 if let Push::Packet(p) = self.de.push(b)
-                    && (p.kind == h4::EVENT || p.kind == h4::ACL)
+                    && (p.kind == h4::EVENT || p.kind == h4::ACL || p.kind == h4::SCO)
                 {
                     return Some(Packet {
                         kind: p.kind,

@@ -126,6 +126,8 @@ pub struct Discovery<'a> {
     pub rssi: Option<i8>,
     /// Classic only: the class of device (major class in bits 8..12).
     pub class: Option<u32>,
+    /// Classic only: page scan repetition mode and clock offset, for Create Connection.
+    pub paging: Option<(u8, u16)>,
     /// Advertising data or extended inquiry response: see [`ad_structures`].
     pub data: &'a [u8],
 }
@@ -195,6 +197,7 @@ impl<'a> Iterator for Discoveries<'a> {
                     le_event: Some(p[at]),
                     rssi: (rssi != 127).then_some(rssi),
                     class: None,
+                    paging: None,
                     data,
                 }
             }
@@ -207,6 +210,7 @@ impl<'a> Iterator for Discoveries<'a> {
                     le_event: None,
                     rssi: None,
                     class: class(at + 9),
+                    paging: crate::classic::inquiry_paging(p, at, false),
                     data: &[],
                 }
             }
@@ -219,6 +223,7 @@ impl<'a> Iterator for Discoveries<'a> {
                     le_event: None,
                     rssi: Some(*p.get(at + 13)? as i8),
                     class: class(at + 8),
+                    paging: crate::classic::inquiry_paging(p, at, true),
                     data: &[],
                 }
             }
@@ -233,6 +238,7 @@ impl<'a> Iterator for Discoveries<'a> {
                     le_event: None,
                     rssi: Some(*p.get(at + 13)? as i8),
                     class: class(at + 8),
+                    paging: crate::classic::inquiry_paging(p, at, true),
                     data: &eir[..end],
                 }
             }

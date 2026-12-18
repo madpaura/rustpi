@@ -6,22 +6,28 @@
 //! device addresses ([`BdAddr`]) and Broadcom's `.hcd` firmware patch files ([`hcd`]).
 //!
 //! On a connection: L2CAP framing ([`l2cap`]), the attribute protocol ([`att`]), HID over GATT
-//! discovery ([`gatt`]) and legacy pairing ([`smp`]).
+//! discovery ([`gatt`]) and legacy pairing ([`smp`]). Classic (BR/EDR) links: paging, Secure
+//! Simple Pairing, encryption and voice links ([`classic`]), L2CAP channels ([`chan`]) and
+//! service discovery ([`sdp`]); the A2DP stream protocol ([`avdtp`]).
 //!
 //! Everything here is total: hostile or truncated input gives `Err`/`None`/ignored, never a panic.
-//! Only [`gatt`] allocates (what it discovers); the rest is safe in interrupt context.
+//! [`gatt`], [`chan`], [`sdp`] and [`avdtp`] allocate; the rest is safe in interrupt context.
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 pub mod att;
+pub mod avdtp;
+pub mod chan;
+pub mod classic;
 pub mod cmd;
 pub mod event;
 pub mod gatt;
 pub mod h4;
 pub mod hcd;
 pub mod l2cap;
+pub mod sdp;
 pub mod smp;
 
 use core::fmt;
@@ -77,3 +83,7 @@ pub fn version_name(v: u8) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod classic_tests;
+#[cfg(test)]
+mod avdtp_tests;
