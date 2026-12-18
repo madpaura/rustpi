@@ -64,6 +64,8 @@ fn requests() -> Vec<Request> {
         Request::VideoShow { window: 3, slot: 0, index: 2, area: Rect::new(0, 0, 1280, 720), crop: Rect::new(0, 0, 1920, 1080) },
         Request::VideoShow { window: 3, slot: MAX_VIDEO_SLOTS - 1, index: MAX_VIDEO_BUFFERS - 1, area: Rect::new(4, 4, 640, 360), crop: Rect::new(0, 0, 1280, 720) },
         Request::VideoStop { window: 3 },
+        Request::ReloadRemoteDesktop,
+        Request::RemoteAudio,
     ]
 }
 
@@ -93,6 +95,8 @@ fn events() -> Vec<Event> {
         },
         Event::FullSettings { settings: Settings::default() },
         Event::VideoSupport { ok: true },
+        Event::RemoteAudio { channel: Some(77) },
+        Event::RemoteAudio { channel: None },
         Event::FullSettings {
             settings: Settings {
                 dark: true,
@@ -141,8 +145,15 @@ fn events_round_trip() {
     let (mut b, mut h) = (Vec::new(), Vec::new());
     for m in events() {
         m.encode(&mut b, &mut h).unwrap();
-        assert!(b.len() <= MAX_BYTES && h.is_empty());
+        // Only RemoteAudio carries a handle.
+        let one = matches!(m, Event::RemoteAudio { channel: Some(_) });
+        assert!(b.len() <= MAX_BYTES && h.len() == one as usize);
         assert_eq!(Event::decode(&b, &h), Ok(m.clone()));
+        if one {
+            assert_eq!(Event::decode(&b, &[]), Err(DecodeError::HandleCount));
+        } else {
+            assert_eq!(Event::decode(&b, &[1]), Err(DecodeError::HandleCount));
+        }
         for n in 0..b.len() {
             assert!(Event::decode(&b[..n], &h).is_err());
         }

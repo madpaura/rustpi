@@ -207,7 +207,7 @@ pub use context::{Context, MAX_WATCHES, SourceId, VideoLayout};
 pub use run::{EXIT_DISCONNECTED, run};
 pub use vibe_proto::{
     Event, Request, Resolution, SOUND_AUTO, SOUND_BLUETOOTH, SOUND_HDMI, SOUND_HEADPHONES,
-    SOUND_LAST, Setting, Settings,
+    SOUND_LAST, SOUND_REMOTE, Setting, Settings,
     VIDEO_I420, VIDEO_SAND8, VIDEO_SAND10, WindowKind, WindowStates,
 };
 

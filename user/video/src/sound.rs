@@ -67,10 +67,10 @@ fn open_output(
     Ok(out)
 }
 
-/// Whether a change of the sound settings needs another output: to or from Bluetooth (a
-/// different device, not just another destination of the firmware's).
+/// Whether a change of the sound settings needs another output: to or from Bluetooth or the
+/// remote desktop (a different device, not just another destination of the firmware's).
 fn needs_reopen(out: &Output, want: Sound) -> bool {
-    (want.0 == Dest::Bluetooth) != out.is_bluetooth()
+    (want.0 == Dest::Bluetooth) != out.is_bluetooth() || (want.0 == Dest::Remote) != out.is_remote()
 }
 
 /// Follows a change of the desktop's sound settings while playing.
@@ -265,7 +265,7 @@ pub fn run_wav(shared: Arc<Shared>, resource: Handle, path: String) {
                 next += n as u64 / wav.channels as u64;
             }
             Err(vibe_rt::Error::PEER_CLOSED) => {
-                vibe_rt::println!("video: the Bluetooth device went: sound elsewhere");
+                vibe_rt::println!("video: the sound device went (Bluetooth or remote desktop): sound elsewhere");
                 lost = true;
                 continue;
             }
@@ -447,7 +447,7 @@ pub fn run_movie(shared: Arc<Shared>, resource: Handle, path: String) {
                 pcm.drain(..n);
             }
             Err(vibe_rt::Error::PEER_CLOSED) => {
-                vibe_rt::println!("video: the Bluetooth device went: sound elsewhere");
+                vibe_rt::println!("video: the sound device went (Bluetooth or remote desktop): sound elsewhere");
                 lost = true;
                 continue;
             }

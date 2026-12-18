@@ -172,8 +172,10 @@ impl Discovery<'_> {
     pub fn offers_hid(&self) -> bool {
         let hid_uuid = ad_structures(self.data).any(|(t, v)| {
             matches!(t, AD_UUID16_SOME | AD_UUID16_ALL)
-                && v.chunks_exact(2)
-                    .any(|u| u16::from_le_bytes([u[0], u[1]]) == crate::att::HID_SERVICE)
+                && v.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|&u| u16::from_le_bytes(u) == crate::att::HID_SERVICE)
         });
         hid_uuid || self.appearance().is_some_and(|a| a >> 6 == 0x0f)
     }

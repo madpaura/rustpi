@@ -509,7 +509,9 @@ impl Source {
                 // Audio sinks not in use.
                 self.candidates = m
                     .data
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .filter(|e| e[0] & 0x02 == 0 && e[1] >> 4 == MEDIA_AUDIO && e[1] & 0x08 != 0)
                     .map(|e| e[0] >> 2)
                     .collect();

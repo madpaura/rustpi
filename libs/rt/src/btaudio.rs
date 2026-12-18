@@ -49,7 +49,7 @@ fn config(i: &BtAudioInfo) -> Option<Config> {
 }
 
 /// `10^(centi_db / 2000)`: the volume as a gain.
-fn gain(centi_db: i32) -> f32 {
+pub(crate) fn gain(centi_db: i32) -> f32 {
     if centi_db <= crate::audio::SILENT_CENTI_DB {
         return 0.0;
     }

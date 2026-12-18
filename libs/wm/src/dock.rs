@@ -350,6 +350,7 @@ impl Engine {
             vibe_proto::SOUND_HEADPHONES,
             vibe_proto::SOUND_HDMI,
             vibe_proto::SOUND_BLUETOOTH,
+            vibe_proto::SOUND_REMOTE,
         ] {
             rows.push(Row::item(output_name(o), Act::Output(o)).mark(Mark::Check(self.sound_output == o)));
         }
@@ -572,6 +573,7 @@ fn output_name(o: u8) -> &'static str {
         vibe_proto::SOUND_HEADPHONES => "Headphone jack",
         vibe_proto::SOUND_HDMI => "HDMI",
         vibe_proto::SOUND_BLUETOOTH => "Bluetooth",
+        vibe_proto::SOUND_REMOTE => "Remote desktop",
         _ => "Automatic",
     }
 }

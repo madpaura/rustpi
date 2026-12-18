@@ -1,7 +1,8 @@
 //! Sound output on the Raspberry Pi: the VideoCore firmware's audio service (`AUDS` over
 //! VCHIQ, the one Linux's `bcm2835-audio` driver uses), to HDMI or the headphone jack; or a
-//! Bluetooth headset or speaker ([`Dest::Bluetooth`], [`crate::btaudio`]) when one is connected
-//! (else the firmware's automatic choice).
+//! Bluetooth headset or speaker ([`Dest::Bluetooth`], [`crate::btaudio`]) when one is connected,
+//! or the remote desktop client ([`Dest::Remote`], [`crate::remoteaudio`]) when one with sound
+//! is logged in (else the firmware's automatic choice).
 //!
 //! Protocol (version 2): 20-byte messages — a type, then its fields. `OPEN`, `CONTROL` (volume,
 //! destination; answered by `RESULT`), `CONFIG` (channels, rate, bits; answered), `START`; then
@@ -45,16 +46,19 @@ pub enum Dest {
     Hdmi = 2,
     /// The connected Bluetooth headset or speaker (A2DP).
     Bluetooth = 3,
+    /// The remote desktop client's speakers (RDP).
+    Remote = 4,
 }
 
 impl Dest {
     /// From the desktop setting (`vibe_proto::Settings::sound_output`: 0 automatic,
-    /// 1 headphones, 2 HDMI, 3 Bluetooth; anything else is automatic).
+    /// 1 headphones, 2 HDMI, 3 Bluetooth, 4 remote desktop; anything else is automatic).
     pub fn from_setting(v: u8) -> Dest {
         match v {
             1 => Dest::Headphones,
             2 => Dest::Hdmi,
             3 => Dest::Bluetooth,
+            4 => Dest::Remote,
             _ => Dest::Auto,
         }
     }
@@ -98,6 +102,7 @@ enum Backend {
     Firmware(Auds),
     // Boxed: the encoder's state is large, and an output is made once per stream.
     Bluetooth(alloc::boxed::Box<crate::btaudio::BtOut>),
+    Remote(crate::remoteaudio::RemoteOut),
 }
 
 /// The firmware's audio service.
@@ -145,8 +150,9 @@ fn hdmi_port() -> Option<u32> {
 
 impl Output {
     /// Opens the output with `resource` (it needs `rights::MEDIA`) for `channels` channels
-    /// (1 or 2) at `rate` Hz. [`Dest::Bluetooth`] uses the connected headset or speaker, else
-    /// (none connected, or busy) the firmware's automatic choice.
+    /// (1 or 2) at `rate` Hz. [`Dest::Bluetooth`] uses the connected headset or speaker,
+    /// [`Dest::Remote`] the remote desktop client; else (none, or busy) the firmware's
+    /// automatic choice.
     pub fn open(resource: &Handle, rate: u32, channels: u32, dest: Dest) -> Result<Output> {
         if dest == Dest::Bluetooth {
             match crate::btaudio::BtOut::open(resource, rate, channels) {
@@ -158,7 +164,23 @@ impl Output {
                 Err(e) => crate::println!("audio: no Bluetooth output ({:?}): the firmware's", e),
             }
         }
-        let dest = if dest == Dest::Bluetooth { Dest::Auto } else { dest };
+        if dest == Dest::Remote {
+            match crate::remoteaudio::RemoteOut::open(rate, channels) {
+                Ok(r) => {
+                    return Ok(Output {
+                        inner: Backend::Remote(r),
+                    });
+                }
+                Err(e) => {
+                    crate::println!("audio: no remote desktop output ({:?}): the firmware's", e)
+                }
+            }
+        }
+        let dest = if matches!(dest, Dest::Bluetooth | Dest::Remote) {
+            Dest::Auto
+        } else {
+            dest
+        };
         Ok(Output {
             inner: Backend::Firmware(Auds::open(resource, rate, channels, dest)?),
         })
@@ -169,10 +191,16 @@ impl Output {
         matches!(self.inner, Backend::Bluetooth(_))
     }
 
+    /// Whether the sound goes to the remote desktop client.
+    pub fn is_remote(&self) -> bool {
+        matches!(self.inner, Backend::Remote(_))
+    }
+
     pub fn rate(&self) -> u32 {
         match &self.inner {
             Backend::Firmware(a) => a.rate,
             Backend::Bluetooth(b) => b.rate(),
+            Backend::Remote(r) => r.rate(),
         }
     }
 
@@ -180,6 +208,7 @@ impl Output {
         match &self.inner {
             Backend::Firmware(a) => a.channels,
             Backend::Bluetooth(b) => b.channels(),
+            Backend::Remote(r) => r.channels(),
         }
     }
 
@@ -195,6 +224,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.room(),
             Backend::Bluetooth(b) => b.room(),
+            Backend::Remote(r) => r.room(),
         }
     }
 
@@ -204,6 +234,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.write(samples),
             Backend::Bluetooth(b) => b.write(samples),
+            Backend::Remote(r) => r.write(samples),
         }
     }
 
@@ -212,6 +243,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.wait(deadline),
             Backend::Bluetooth(b) => b.wait(deadline),
+            Backend::Remote(r) => r.wait(deadline),
         }
     }
 
@@ -222,6 +254,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.stalled(),
             Backend::Bluetooth(b) => b.stalled(),
+            Backend::Remote(_) => Duration::ZERO,
         }
     }
 
@@ -230,6 +263,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.underruns,
             Backend::Bluetooth(b) => b.underruns(),
+            Backend::Remote(r) => r.underruns(),
         }
     }
 
@@ -238,6 +272,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.latency_frames(),
             Backend::Bluetooth(b) => b.latency_frames(),
+            Backend::Remote(r) => r.latency_frames(),
         }
     }
 
@@ -246,6 +281,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.played_frames(),
             Backend::Bluetooth(b) => b.played_frames(),
+            Backend::Remote(r) => r.played_frames(),
         }
     }
 
@@ -254,11 +290,19 @@ impl Output {
     pub fn set_volume(&mut self, centi_db: i32, dest: Dest) -> Result<()> {
         match &mut self.inner {
             Backend::Firmware(a) => {
-                let dest = if dest == Dest::Bluetooth { Dest::Auto } else { dest };
+                let dest = if matches!(dest, Dest::Bluetooth | Dest::Remote) {
+                    Dest::Auto
+                } else {
+                    dest
+                };
                 a.set_volume(centi_db, dest)
             }
             Backend::Bluetooth(b) => {
                 b.set_volume(centi_db);
+                Ok(())
+            }
+            Backend::Remote(r) => {
+                r.set_volume(centi_db);
                 Ok(())
             }
         }
@@ -270,6 +314,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.stop(),
             Backend::Bluetooth(b) => b.stop(),
+            Backend::Remote(r) => r.stop(),
         }
     }
 
@@ -278,6 +323,7 @@ impl Output {
         match &mut self.inner {
             Backend::Firmware(a) => a.start(),
             Backend::Bluetooth(b) => b.start(),
+            Backend::Remote(r) => r.start(),
         }
     }
 }

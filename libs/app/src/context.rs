@@ -64,6 +64,8 @@ pub(crate) struct Inner<M> {
     pub(crate) outbox: Vec<Request>,
     /// Requests carrying a handle (`VideoBuffer`), sent with it.
     pub(crate) outbox_handles: Vec<(Request, vibe_rt::Handle)>,
+    /// A remote desktop sound connector was asked for and not answered yet.
+    pub(crate) remote_audio_asked: bool,
     pub(crate) on_video: Option<Box<dyn FnMut(bool) -> M>>,
 }
 
@@ -132,6 +134,7 @@ impl<M: Clone + 'static> Context<M> {
                 on_visibility: None,
                 outbox: Vec::new(),
                 outbox_handles: Vec::new(),
+                remote_audio_asked: false,
                 on_video: None,
             })),
         }

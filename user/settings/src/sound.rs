@@ -12,11 +12,12 @@ use crate::Msg;
 use crate::pages::page;
 
 /// The outputs, in the order of [`vibe_proto::Settings::sound_output`] values.
-const OUTPUTS: [&str; 4] = [
+const OUTPUTS: [&str; 5] = [
     "Automatic \u{2014} HDMI when the monitor plays sound, else the headphone jack",
     "Headphone jack",
     "HDMI",
     "Bluetooth \u{2014} the connected headphones or speaker (pair them on the Bluetooth page)",
+    "Remote desktop \u{2014} the speakers of the computer connected over RDP",
 ];
 
 #[derive(Default)]

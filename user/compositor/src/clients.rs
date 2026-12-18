@@ -142,6 +142,20 @@ impl Client {
         self.outbox.push_back(Vec::from(bytes));
     }
 
+    /// Sends an encoded event with a handle, behind the queued ones. When the client's queue
+    /// is full the event is dropped (with its handle): only answers go this way, and the
+    /// client asks again.
+    pub fn send_handle(&mut self, bytes: &[u8], h: Handle) {
+        self.flush();
+        if self.dead || !self.outbox.is_empty() {
+            return;
+        }
+        match self.ch.write(bytes, &mut alloc::vec![h]) {
+            Ok(()) | Err(Error::SHOULD_WAIT) => {}
+            Err(_) => self.dead = true,
+        }
+    }
+
     /// Writes queued events until the channel is full again.
     pub fn flush(&mut self) {
         while let Some(m) = self.outbox.front() {

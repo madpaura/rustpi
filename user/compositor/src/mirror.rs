@@ -103,6 +103,21 @@ impl Mirror {
         let _ = self.chan.write(&m.encode(), &mut alloc::vec![h]);
     }
 
+    /// A sound connector for an app (`Request::RemoteAudio`): one end for the app, the other
+    /// given to the server. `None` when the server is gone or cannot take it.
+    pub fn audio_connector(&mut self) -> Option<Channel> {
+        let (app, server) = Channel::create().ok()?;
+        let mut hs = alloc::vec![server.into_handle()];
+        match self.chan.write(&ToServer::AudioClient.encode(), &mut hs) {
+            Ok(()) => Some(app),
+            Err(vibe_rt::Error::PEER_CLOSED) => {
+                self.gone = true;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     /// The screen's mode changed: a new copy of the new size.
     pub fn resized(&mut self, w: u32, h: u32) {
         if (w, h) == (self.width, self.height) {

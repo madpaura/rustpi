@@ -12,6 +12,8 @@
 //! | [`planar`] | RDP 6.0 planar bitmap compression (lossless) |
 //! | [`wire`] | readers, writers, TPKT/X.224 and fast-path framing |
 //! | [`clip`] | the clipboard channel (`cliprdr`), text both ways |
+//! | [`sound`] | the audio output channel (`rdpsnd`), PCM to the client |
+//! | [`rdpdr`] | the device redirection channel, its handshake only (sound needs it) |
 //! | [`conf`] | `/data/etc/rdpd.conf` and the password's PBKDF2 hash |
 //!
 //! Security: TLS only (`PROTOCOL_SSL`); standard RDP security (RC4) is never offered and a
@@ -28,8 +30,10 @@ pub mod conf;
 pub mod connect;
 pub mod input;
 pub mod planar;
+pub mod rdpdr;
 pub mod session;
 pub mod share;
+pub mod sound;
 pub mod update;
 pub mod wire;
 

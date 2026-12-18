@@ -8,7 +8,9 @@
 //! certificate ([`identity`]); the password is checked against the hash in `rdpd.conf`
 //! (with the request, else on our login screen: [`login`]). Logged in, the client sees and
 //! controls the desktop as it is on the Pi's monitor (mirrored), and the clipboard follows
-//! both ways.
+//! both ways. Apps whose sound goes to the remote desktop reach us through connectors the
+//! compositor hands over (`vibe_rt::remoteaudio`): the newest stream plays on the client
+//! (`rdpsnd`), converted to a format it takes.
 //!
 //! Exit codes: 0 stopped, 2 no mirror channel, 3 cannot listen, no entropy or no identity.
 
@@ -27,7 +29,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use vibe_proto::mirror::{ToDesktop, ToServer};
+use vibe_rdp::sound::{Convert, Format};
 use vibe_rdp::update::Frame;
+use vibe_rt::remoteaudio::wire;
 use vibe_rt::abi::{obj, signals, vm};
 use vibe_rt::channel::Channel;
 use vibe_rt::handle::{wait_item, wait_many};
@@ -57,6 +61,78 @@ impl Screen {
             stride: self.stride as usize,
         }
     }
+}
+
+/// Connectors kept (apps with sound to the remote desktop); the oldest goes first.
+const MAX_CONNECTORS: usize = 16;
+
+/// The sound stream playing on the client.
+struct Stream {
+    ch: Channel,
+    from: Format,
+    format: u16,
+    to: Format,
+    convert: Convert,
+    samples: Vec<i16>,
+    out: Vec<u8>,
+}
+
+impl Stream {
+    /// Takes what the app sent; false when the stream ended.
+    fn pump(&mut self, c: &mut conn::Conn, buf: &mut Vec<u8>, hs: &mut Vec<vibe_rt::Handle>) -> bool {
+        for _ in 0..64 {
+            match self.ch.read(buf, hs) {
+                Ok(()) => {}
+                Err(Error::SHOULD_WAIT) => return true,
+                Err(_) => return false,
+            }
+            match wire::parse(buf) {
+                Some(wire::FromApp::Pcm(b)) => {
+                    self.samples.clear();
+                    self.samples
+                        .extend(b.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])));
+                    self.out.clear();
+                    self.convert.push(&self.samples, &mut self.out);
+                    c.play(self.format, self.to.channels as usize * 2, &self.out);
+                }
+                Some(wire::FromApp::Stop) => self.convert.reset(),
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// A stream asked for on a connector: accepted (answered READY) when the client's sound is
+/// ready, else closed (the app plays elsewhere).
+fn open_stream(c: Option<&conn::Conn>, msg: &[u8], h: vibe_rt::Handle) -> Option<Stream> {
+    let ch = Channel::from_handle(h);
+    let (rate, channels) = wire::parse_open(msg)?;
+    let (format, to) = c?.sound_format(rate, channels as u16)?;
+    ch.write(&[wire::READY], &mut Vec::new()).ok()?;
+    let from = Format {
+        rate,
+        channels: channels as u16,
+    };
+    println!(
+        "rdpd: sound: {} Hz, {} channel(s){}",
+        rate,
+        channels,
+        if from == to {
+            String::new()
+        } else {
+            alloc::format!(" as {} Hz, {} channel(s)", to.rate, to.channels)
+        }
+    );
+    Some(Stream {
+        ch,
+        from,
+        format,
+        to,
+        convert: Convert::new(from, to),
+        samples: Vec::new(),
+        out: Vec::new(),
+    })
 }
 
 fn password() -> Option<String> {
@@ -111,6 +187,8 @@ fn main() -> i32 {
 
     let mut screen: Option<Screen> = None;
     let mut conn: Option<conn::Conn> = None;
+    let mut connectors: Vec<Channel> = Vec::new();
+    let mut stream: Option<Stream> = None;
     let mut buf = Vec::new();
     let mut hs = Vec::new();
     loop {
@@ -179,6 +257,14 @@ fn main() -> i32 {
                         c.clipboard(t);
                     }
                 }
+                Ok(ToServer::AudioClient) => {
+                    if let Some(h) = hs.pop() {
+                        if connectors.len() >= MAX_CONNECTORS {
+                            connectors.remove(0);
+                        }
+                        connectors.push(Channel::from_handle(h));
+                    }
+                }
                 Err(_) => println!("rdpd: bad message from the desktop"),
             }
         }
@@ -207,6 +293,46 @@ fn main() -> i32 {
                 }
             }
         }
+        // Sound: streams asked for on the connectors (the newest replaces the one playing),
+        // then the samples of the one playing.
+        let mut k = 0;
+        while k < connectors.len() {
+            let mut keep = true;
+            for _ in 0..8 {
+                hs.clear();
+                match connectors[k].read(&mut buf, &mut hs) {
+                    Ok(()) => {
+                        if let Some(h) = hs.pop()
+                            && let Some(s) = open_stream(conn.as_ref(), &buf, h)
+                        {
+                            stream = Some(s);
+                        }
+                    }
+                    Err(Error::SHOULD_WAIT) => break,
+                    Err(_) => {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                k += 1;
+            } else {
+                connectors.remove(k);
+            }
+        }
+        if let Some(s) = stream.as_mut() {
+            let alive = match conn.as_mut() {
+                Some(c) if c.sound_format(s.from.rate, s.from.channels).is_some() => {
+                    s.pump(c, &mut buf, &mut hs)
+                }
+                _ => false,
+            };
+            if !alive {
+                // Closing it tells the app (it plays elsewhere).
+                stream = None;
+            }
+        }
         // The client.
         if let Some(c) = conn.as_mut() {
             let f = screen.as_ref().map(|s| s.frame());
@@ -219,9 +345,15 @@ fn main() -> i32 {
             }
         }
         // Wait for any of them.
-        let mut items = Vec::with_capacity(3);
+        let mut items = Vec::with_capacity(4 + connectors.len());
         items.push(wait_item(&chan, signals::READABLE | signals::PEER_CLOSED));
         items.push(wait_item(&listener, signals::READABLE));
+        for c in &connectors {
+            items.push(wait_item(c, signals::READABLE | signals::PEER_CLOSED));
+        }
+        if let Some(s) = stream.as_ref() {
+            items.push(wait_item(&s.ch, signals::READABLE | signals::PEER_CLOSED));
+        }
         let mut deadline = None;
         if let Some(c) = conn.as_ref() {
             let mut want = signals::READABLE | signals::PEER_CLOSED;
