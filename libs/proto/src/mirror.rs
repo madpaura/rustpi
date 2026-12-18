@@ -10,6 +10,11 @@
 //! A copy written while the server reads it may mix two frames in an area: the damage of the
 //! later frame names that area again, so what the client shows settles on the latest frame.
 //!
+//! Sound: an app that wants the remote client's speakers asks the compositor
+//! ([`crate::Request::RemoteAudio`]), which makes a channel and gives one end to the app and
+//! the other to the server ([`ToServer::AudioClient`]): a connector, on which the app opens
+//! streams (`vibe_rt::remoteaudio`).
+//!
 //! Wire format: a tag byte, then little-endian fields. Each message is one channel message
 //! (at most 64 KiB: damage beyond [`MAX_RECTS`] rectangles is sent as their bounding box).
 
@@ -66,6 +71,9 @@ pub enum ToServer {
     },
     /// The desktop's clipboard changed.
     Clipboard(String),
+    /// An app's sound connector (the channel travels with the message): see
+    /// `vibe_rt::remoteaudio`.
+    AudioClient,
 }
 
 /// From the server to the compositor.
@@ -165,6 +173,7 @@ impl ToServer {
                 v.push(4);
                 put_text(&mut v, t);
             }
+            ToServer::AudioClient => v.push(5),
         }
         v
     }
@@ -202,6 +211,7 @@ impl ToServer {
                 ToServer::Cursor { w, h, hot_x, hot_y, px }
             }
             4 => ToServer::Clipboard(r.text()?),
+            5 => ToServer::AudioClient,
             _ => return Err(Bad),
         };
         if !r.0.is_empty() {
@@ -281,6 +291,7 @@ mod tests {
             ToServer::Damage(vec![(1, 2, 3, 4), (100, 200, 64, 64)]),
             ToServer::Cursor { w: 2, h: 2, hot_x: 1, hot_y: 0, px: vec![1, 2, 3, 4] },
             ToServer::Clipboard("héllo".into()),
+            ToServer::AudioClient,
         ] {
             assert_eq!(ToServer::decode(&m.encode()), Ok(m));
         }

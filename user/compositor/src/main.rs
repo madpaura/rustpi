@@ -1273,6 +1273,20 @@ impl Compositor {
                     let mem = Memory(&self.clients);
                     self.eng.client_request(now, id, req, &mem);
                 }
+                Ok(Request::RemoteAudio) => {
+                    // A channel to the remote desktop server's sound, when it runs.
+                    let ch = self.mirror.as_mut().and_then(|m| m.audio_connector());
+                    let raw = ch
+                        .as_ref()
+                        .map(|c| vibe_rt::handle::AsHandle::as_handle(c).raw());
+                    let ev = vibe_proto::Event::RemoteAudio { channel: raw };
+                    if ev.encode(&mut self.enc, &mut self.enc_h).is_ok() {
+                        match ch {
+                            Some(c) => self.clients[k].send_handle(&self.enc, c.into_handle()),
+                            None => self.clients[k].send(&self.enc),
+                        }
+                    }
+                }
                 Ok(req) => {
                     if let Request::VideoStop { window } = req {
                         self.clients[k].videos.retain(|v| v.window != window);

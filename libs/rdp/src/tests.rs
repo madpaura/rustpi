@@ -524,3 +524,201 @@ open(sys.argv[4], "wb").write(out.raw)
         assert_eq!(got, px, "{w}x{h} seed {seed}");
     }
 }
+
+
+// ---- rdpsnd and rdpdr ------------------------------------------------------------------------
+
+use crate::sound::{Convert, Format, Sound};
+
+/// A client Audio Formats PDU: flags, version, formats as (tag, channels, rate, bits).
+fn client_formats(flags: u32, version: u16, formats: &[(u16, u16, u32, u16)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.u32(flags);
+    b.u32(0);
+    b.u32(0);
+    b.u16(0);
+    b.u16(formats.len() as u16);
+    b.push(0);
+    b.u16(version);
+    b.push(0);
+    for &(tag, ch, rate, bits) in formats {
+        b.u16(tag);
+        b.u16(ch);
+        b.u32(rate);
+        b.u32(rate * ch as u32 * bits as u32 / 8);
+        b.u16(ch * bits / 8);
+        b.u16(bits);
+        b.u16(2);
+        b.extend_from_slice(&[0xaa, 0xbb]);
+    }
+    let mut m = vec![0x07, 0];
+    m.u16(b.len() as u16);
+    m.extend_from_slice(&b);
+    m
+}
+
+fn ready_sound(version: u16) -> Sound {
+    let mut s = Sound::new();
+    let start = s.start();
+    assert_eq!(start[0], 0x07);
+    assert_eq!(u16::from_le_bytes([start[2], start[3]]) as usize, start.len() - 4);
+    // AAC (tag 0xff) first, then two PCM formats.
+    let m = client_formats(1, version, &[(0xff, 2, 48000, 16), (1, 2, 44100, 16), (1, 1, 22050, 16)]);
+    let out = s.message(&m, 1234).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0], vec![0x06, 0, 4, 0, 0xd2, 0x04, 0, 0]);
+    assert!(!s.is_ready());
+    assert!(s.message(&[0x06, 0, 4, 0, 0xd2, 0x04, 0, 0], 1240).unwrap().is_empty());
+    assert!(s.is_ready());
+    s
+}
+
+#[test]
+fn sound_handshake_and_waves() {
+    let mut s = ready_sound(8);
+    // 44.1 kHz stereo is the client's number 1; 48 kHz stereo is converted to it.
+    assert_eq!(s.choose(44100, 2), Some((1, Format { rate: 44100, channels: 2 })));
+    assert_eq!(s.choose(48000, 2), Some((1, Format { rate: 44100, channels: 2 })));
+    assert_eq!(s.choose(22050, 1), Some((2, Format { rate: 22050, channels: 1 })));
+    let pcm: Vec<u8> = (0..16u8).collect();
+    let w = s.wave(1, &pcm, 0x0001_0203).unwrap();
+    assert_eq!(w.len(), 1);
+    let w = &w[0];
+    assert_eq!(w[0], 0x0d);
+    assert_eq!(u16::from_le_bytes([w[2], w[3]]) as usize, 12 + pcm.len());
+    assert_eq!(&w[4..6], &[0x03, 0x02]);
+    assert_eq!(&w[6..8], &[1, 0]);
+    assert_eq!(w[8], 1);
+    assert_eq!(&w[12..16], &0x0001_0203u32.to_le_bytes());
+    assert_eq!(&w[16..], &pcm[..]);
+    assert!(s.wave(1, &vec![0; crate::sound::MAX_WAVE + 2], 0).is_err());
+}
+
+#[test]
+fn sound_for_older_clients_uses_wave_info() {
+    let mut s = ready_sound(6);
+    let pcm: Vec<u8> = (0..16u8).collect();
+    let w = s.wave(1, &pcm, 7).unwrap();
+    assert_eq!(w.len(), 2);
+    let (info, wave) = (&w[0], &w[1]);
+    assert_eq!(info.len(), 16);
+    assert_eq!(info[0], 0x02);
+    // The client takes `size - 8` sample bytes: all of them.
+    assert_eq!(u16::from_le_bytes([info[2], info[3]]) as usize - 8, pcm.len());
+    assert_eq!(&info[12..16], &pcm[..4]);
+    assert_eq!(wave.len(), pcm.len());
+    assert_eq!(&wave[..4], &[0; 4]);
+    assert_eq!(&wave[4..], &pcm[4..]);
+}
+
+#[test]
+fn sound_refused_by_a_quiet_client() {
+    let mut s = Sound::new();
+    s.start();
+    // Not alive.
+    s.message(&client_formats(0, 8, &[(1, 2, 44100, 16)]), 0).unwrap();
+    assert!(s.is_mute() && !s.is_ready());
+    assert!(s.wave(0, &[0; 8], 0).is_err());
+    // No PCM.
+    let mut s = Sound::new();
+    s.start();
+    s.message(&client_formats(1, 8, &[(0x55, 2, 44100, 0)]), 0).unwrap();
+    assert!(s.is_mute());
+}
+
+#[test]
+fn sound_hostile_messages_never_panic() {
+    let mut x = 0x1234_5678u32;
+    for _ in 0..20_000 {
+        let mut s = Sound::new();
+        s.start();
+        let len = (x % 64) as usize;
+        let m: Vec<u8> = (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut m = m;
+        if let Some(b) = m.first_mut() {
+            *b = [0x07, 0x06, 0x0c, 0x05][(x % 4) as usize];
+        }
+        let _ = s.message(&m, 0);
+    }
+}
+
+#[test]
+fn convert_rates_and_channels() {
+    let st = |rate| Format { rate, channels: 2 };
+    let mono = |rate| Format { rate, channels: 1 };
+    // Same format: the bytes as they are.
+    let mut c = Convert::new(st(44100), st(44100));
+    let mut out = Vec::new();
+    c.push(&[1, -1, 300, -300], &mut out);
+    assert_eq!(out, [1, 0, 0xff, 0xff, 0x2c, 0x01, 0xd4, 0xfe]);
+    // Mono to stereo doubles; stereo to mono averages.
+    let mut c = Convert::new(mono(44100), st(44100));
+    out.clear();
+    c.push(&[5], &mut out);
+    assert_eq!(out, [5, 0, 5, 0]);
+    let mut c = Convert::new(st(44100), mono(44100));
+    out.clear();
+    c.push(&[10, 20], &mut out);
+    assert_eq!(out, [15, 0]);
+    // 48 kHz to 44.1 kHz: a second of frames in 100 blocks gives a second, within a frame;
+    // a constant stays constant across the blocks.
+    let mut c = Convert::new(st(48000), st(44100));
+    out.clear();
+    let block = vec![1000i16; 480 * 2];
+    for _ in 0..100 {
+        c.push(&block, &mut out);
+    }
+    let frames = out.len() / 4;
+    assert!((44099..=44101).contains(&frames), "{frames}");
+    assert!(out.chunks(2).all(|b| i16::from_le_bytes([b[0], b[1]]) == 1000));
+    // A ramp stays a ramp (interpolated, increasing).
+    let mut c = Convert::new(mono(22050), mono(44100));
+    out.clear();
+    let ramp: Vec<i16> = (0..100).map(|i| i * 100).collect();
+    c.push(&ramp, &mut out);
+    let v: Vec<i16> = out.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    assert!(v.windows(2).all(|w| w[1] >= w[0]));
+    assert!((197..=200).contains(&v.len()), "{}", v.len());
+}
+
+#[test]
+fn rdpdr_handshake_refuses_devices() {
+    use crate::rdpdr::Rdpdr;
+    let mut d = Rdpdr::new();
+    let a = d.start();
+    assert_eq!(a, [0x72, 0x44, 0x6e, 0x49, 1, 0, 0x0c, 0, 1, 0, 0, 0]);
+    // Announce reply: nothing yet.
+    assert!(d.message(&[0x72, 0x44, 0x43, 0x43, 1, 0, 0x0c, 0, 1, 0, 0, 0]).unwrap().is_empty());
+    // Client name: our capabilities and the client ID confirm.
+    let out = d.message(&[0x72, 0x44, 0x4e, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'x', 0]).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(&out[0][..4], &[0x72, 0x44, 0x50, 0x53]);
+    assert_eq!(out[0].len(), 4 + 4 + 44);
+    assert_eq!(&out[1][..4], &[0x72, 0x44, 0x43, 0x43]);
+    assert!(!d.is_ready());
+    d.message(&[0x72, 0x44, 0x50, 0x43, 0, 0, 0, 0]).unwrap();
+    assert!(d.is_ready());
+    // Two devices (a drive with 3 bytes of data, a printer): both refused.
+    let mut m = vec![0x72, 0x44, 0x41, 0x44];
+    m.u32(2);
+    for (id, data) in [(7u32, &b"abc"[..]), (9, &b""[..])] {
+        m.u32(8);
+        m.u32(id);
+        m.extend_from_slice(b"D:\0\0\0\0\0\0");
+        m.u32(data.len() as u32);
+        m.extend_from_slice(data);
+    }
+    let out = d.message(&m).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], [0x72, 0x44, 0x72, 0x64, 7, 0, 0, 0, 0xbb, 0, 0, 0xc0]);
+    assert_eq!(&out[1][4..8], &[9, 0, 0, 0]);
+    // Truncated: an error, not a panic.
+    assert!(d.message(&m[..m.len() - 3]).is_err());
+}

@@ -274,9 +274,17 @@ impl Connection {
         loop {
             match self.ch.read(&mut self.rbuf, &mut self.rhandles) {
                 Ok(()) => {
-                    // The compositor never sends handles; drop any.
+                    // Only the remote desktop's sound connector comes with a handle (kept by
+                    // `vibe_rt::remoteaudio`); any other is dropped.
+                    let raw: Vec<u32> = self.rhandles.iter().map(|h| h.raw()).collect();
+                    let ev = Event::decode(&self.rbuf, &raw);
+                    if let Ok(Event::RemoteAudio { channel: Some(_) }) = ev
+                        && let Some(h) = self.rhandles.pop()
+                    {
+                        vibe_rt::remoteaudio::set_connector(vibe_rt::channel::Channel::from_handle(h));
+                    }
                     self.rhandles.clear();
-                    match Event::decode(&self.rbuf, &[]) {
+                    match ev {
                         Ok(Event::ThemeChanged { dark, accent }) => {
                             self.dark = dark;
                             self.accent = accent;

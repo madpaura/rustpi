@@ -304,10 +304,21 @@ impl<M: Clone + 'static> Looper<M> {
                     }
                     self.cx.inner.borrow_mut().screen = self.conn.screen;
                     let mut i = self.cx.inner.borrow_mut();
+                    // Sound to the remote desktop: the connector its outputs open streams on.
+                    if settings.sound_output == vibe_proto::SOUND_REMOTE
+                        && !i.remote_audio_asked
+                        && !vibe_rt::remoteaudio::connected()
+                    {
+                        i.remote_audio_asked = true;
+                        i.outbox.push(PReq::RemoteAudio);
+                    }
                     if let Some(f) = i.on_settings.as_mut() {
                         self.msgs.push(f(&settings));
                     }
                     i.settings = Some(settings);
+                }
+                PEvent::RemoteAudio { .. } => {
+                    self.cx.inner.borrow_mut().remote_audio_asked = false;
                 }
                 PEvent::VideoSupport { ok } => {
                     if let Some(f) = self.cx.inner.borrow_mut().on_video.as_mut() {

@@ -42,7 +42,8 @@ use alloc::vec::Vec;
 
 use vibe_app::dialogs::{DialogMsg, Dialogs, FileDialog};
 use vibe_app::{
-    Context, SOUND_BLUETOOTH, SOUND_HDMI, SOUND_HEADPHONES, SOUND_LAST, Setting, Settings,
+    Context, SOUND_BLUETOOTH, SOUND_HDMI, SOUND_HEADPHONES, SOUND_LAST, SOUND_REMOTE, Setting,
+    Settings,
     WindowOptions,
 };
 use vibe_gfx::yuv::{I420, draw_i420};
@@ -935,6 +936,7 @@ fn sound_text((out, _): (u8, u8)) -> &'static str {
         SOUND_HEADPHONES => "headphone jack",
         SOUND_HDMI => "HDMI",
         SOUND_BLUETOOTH => "Bluetooth",
+        SOUND_REMOTE => "remote desktop",
         _ => "automatic",
     }
 }

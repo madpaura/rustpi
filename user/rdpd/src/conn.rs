@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 
 use vibe_proto::mirror::{Ev, ToDesktop};
 use vibe_rdp::clip::{Clip, Out};
+use vibe_rdp::rdpdr::{self, Rdpdr};
+use vibe_rdp::sound::{self, Format, Sound};
 use vibe_rdp::input::Input;
 use vibe_rdp::update::{Frame, Rect};
 use vibe_rdp::{Event, Session};
@@ -57,6 +59,12 @@ pub struct Conn {
     password: Option<String>,
     deadline: Option<Instant>,
     clip: Clip,
+    /// Sound to the client (`rdpsnd`), started once device redirection (`rdpdr`) is up.
+    sound: Sound,
+    rdpdr: Rdpdr,
+    sound_started: bool,
+    /// Our clock for the sound PDUs' timestamps.
+    t0: Instant,
     /// Damage waiting for the output to drain.
     dirty: Vec<Rect>,
     pub dead: bool,
@@ -90,6 +98,10 @@ impl Conn {
             password,
             deadline: Some(Instant::after(LOGIN_TIME)),
             clip: Clip::new(),
+            sound: Sound::new(),
+            rdpdr: Rdpdr::new(),
+            sound_started: false,
+            t0: Instant::now(),
             dirty: Vec::new(),
             dead: false,
             to_desktop: Vec::new(),
@@ -310,6 +322,37 @@ impl Conn {
                     }
                 }
                 Event::Visible(_) => {}
+                Event::Channel { name, data } if self.mode == Mode::Desktop && name == rdpdr::NAME => {
+                    match self.rdpdr.message(&data) {
+                        Ok(out) => {
+                            for m in out {
+                                self.session.send_channel(rdpdr::NAME, &m);
+                            }
+                        }
+                        Err(_) => println!("rdpd: {}: bad device redirection message", self.peer),
+                    }
+                    if self.rdpdr.is_ready() {
+                        self.start_sound();
+                    }
+                }
+                Event::Channel { name, data } if self.mode == Mode::Desktop && name == sound::NAME => {
+                    let was = (self.sound.is_ready(), self.sound.is_mute());
+                    match self.sound.message(&data, self.now_ms()) {
+                        Ok(out) => {
+                            for m in out {
+                                self.session.send_channel(sound::NAME, &m);
+                            }
+                        }
+                        Err(_) => println!("rdpd: {}: bad sound message", self.peer),
+                    }
+                    if was != (self.sound.is_ready(), self.sound.is_mute()) {
+                        if self.sound.is_ready() {
+                            println!("rdpd: {}: sound ready", self.peer);
+                        } else if self.sound.is_mute() {
+                            println!("rdpd: {}: the client plays no sound we send", self.peer);
+                        }
+                    }
+                }
                 Event::Channel { name, data } => {
                     if name == "cliprdr" && self.mode == Mode::Desktop {
                         let mut out = Vec::new();
@@ -358,6 +401,56 @@ impl Conn {
         self.to_desktop.push(ToDesktop::Watch(true));
         for m in self.clip.start() {
             self.session.send_channel("cliprdr", &m);
+        }
+        // Sound: device redirection first when the client has it (Windows' client starts
+        // its audio channel after it), else at once.
+        if self.has_channel(rdpdr::NAME) {
+            let m = self.rdpdr.start();
+            self.session.send_channel(rdpdr::NAME, &m);
+        } else {
+            self.start_sound();
+        }
+    }
+
+    fn has_channel(&self, name: &str) -> bool {
+        self.session.client().channels.iter().any(|(n, _)| n == name)
+    }
+
+    fn start_sound(&mut self) {
+        if !self.sound_started && self.has_channel(sound::NAME) {
+            self.sound_started = true;
+            let m = self.sound.start();
+            self.session.send_channel(sound::NAME, &m);
+        }
+    }
+
+    fn now_ms(&self) -> u32 {
+        (Instant::now() - self.t0).as_millis() as u32
+    }
+
+    /// The client's format for a `rate` x `channels` stream, when its sound is ready.
+    pub fn sound_format(&self, rate: u32, channels: u16) -> Option<(u16, Format)> {
+        if self.dead || self.mode != Mode::Desktop || !self.sound.is_ready() {
+            return None;
+        }
+        self.sound.choose(rate, channels)
+    }
+
+    /// Sends samples (little-endian, in the client's format number `format`), in PDUs of at
+    /// most `sound::MAX_WAVE` bytes cut at frames. Dropped while the output is badly behind
+    /// (the client then hears a gap, not a growing delay).
+    pub fn play(&mut self, format: u16, frame_bytes: usize, pcm: &[u8]) {
+        if !self.sound.is_ready() || self.backlog() > 4 * BACKLOG {
+            return;
+        }
+        let chunk = sound::MAX_WAVE / frame_bytes * frame_bytes;
+        let now = self.now_ms();
+        for part in pcm.chunks(chunk) {
+            if let Ok(ms) = self.sound.wave(format, part, now) {
+                for m in ms {
+                    self.session.send_channel(sound::NAME, &m);
+                }
+            }
         }
     }
 

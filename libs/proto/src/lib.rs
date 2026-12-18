@@ -99,7 +99,9 @@
 //! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
 //! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle; its last byte the picture
 //! format: I420 or the HEVC block's SAND), `VideoShow` (22; with a
-//! slot: several videos per window), `VideoStop` (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
+//! slot: several videos per window), `VideoStop` (23). Remote desktop sound: `RemoteAudio`
+//! (request 25) answered by `RemoteAudio` (event 19, one handle when the server runs), and
+//! [`SOUND_REMOTE`] (sound output 4). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
 //! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), then the accent colour
@@ -710,7 +712,7 @@ pub struct Settings {
     /// at most [`MAX_DISPLAY_MODES`]; empty: any of [`MODES`].
     pub modes: Vec<Resolution>,
     /// Where sound goes: one of [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`],
-    /// [`SOUND_BLUETOOTH`].
+    /// [`SOUND_BLUETOOTH`], [`SOUND_REMOTE`].
     pub sound_output: u8,
     /// Sound volume in percent, `0..=100` (0: silent).
     pub volume: u8,
@@ -801,8 +803,11 @@ pub const SOUND_HEADPHONES: u8 = 1;
 pub const SOUND_HDMI: u8 = 2;
 /// [`Settings::sound_output`]: the connected Bluetooth headset or speaker (else automatic).
 pub const SOUND_BLUETOOTH: u8 = 3;
+/// [`Settings::sound_output`]: the remote desktop client's speakers, while one with sound
+/// is logged in (else automatic). Apps reach it through [`Request::RemoteAudio`].
+pub const SOUND_REMOTE: u8 = 4;
 /// The highest [`Settings::sound_output`] value.
-pub const SOUND_LAST: u8 = SOUND_BLUETOOTH;
+pub const SOUND_LAST: u8 = SOUND_REMOTE;
 
 impl Default for Settings {
     /// The built-in defaults: light, US layout, UTC, animations on, 24-hour clock, 100 %,
@@ -888,8 +893,8 @@ pub enum Setting {
         /// Height.
         h: u16,
     },
-    /// Where sound goes: [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`] or
-    /// [`SOUND_BLUETOOTH`] (others are rejected).
+    /// Where sound goes: [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`],
+    /// [`SOUND_BLUETOOTH`] or [`SOUND_REMOTE`] (others are rejected).
     SoundOutput(u8),
     /// Sound volume in percent, `0..=100` (more is rejected).
     Volume(u8),
@@ -1124,6 +1129,9 @@ pub enum Request {
     /// The remote desktop settings (`/data/etc/rdpd.conf`) changed: the compositor starts or
     /// stops the remote desktop server as they now say (Settings -> Remote Login).
     ReloadRemoteDesktop,
+    /// Asks for a channel to the remote desktop server's sound (`vibe_rt::remoteaudio`):
+    /// answered by [`Event::RemoteAudio`].
+    RemoteAudio,
 }
 
 /// [`Request::VideoBuffer`] format: I420 (three planes).
@@ -1290,6 +1298,12 @@ pub enum Event {
         /// The display has a video plane: [`Request::VideoBuffer`] and
         /// [`Request::VideoShow`] work.
         ok: bool,
+    },
+    /// Answer to [`Request::RemoteAudio`]: a connector channel to the remote desktop server
+    /// (travels out-of-band), or none when the server is not running.
+    RemoteAudio {
+        /// The channel handle, if any.
+        channel: Option<u32>,
     },
 }
 
@@ -1765,6 +1779,7 @@ impl Request {
                 w.u32(*window);
             }
             Request::ReloadRemoteDesktop => w.u8(24),
+            Request::RemoteAudio => w.u8(25),
         }
         Ok(())
     }
@@ -1888,6 +1903,7 @@ impl Request {
             }
             23 => Request::VideoStop { window: r.u32()? },
             24 => Request::ReloadRemoteDesktop,
+            25 => Request::RemoteAudio,
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;
@@ -2051,6 +2067,11 @@ impl Event {
                 w.u8(18);
                 w.bool(*ok);
             }
+            Event::RemoteAudio { channel } => {
+                w.u8(19);
+                w.bool(channel.is_some());
+                handles.extend(channel.iter());
+            }
         }
         Ok(())
     }
@@ -2058,7 +2079,9 @@ impl Event {
     /// Decodes a message. Total: any input gives `Ok` or `Err`, never a panic.
     pub fn decode(bytes: &[u8], handles: &[u32]) -> Result<Event, DecodeError> {
         check_sizes(bytes, handles)?;
-        no_handles(handles)?;
+        if bytes[0] != 19 {
+            no_handles(handles)?;
+        }
         let mut r = R { b: bytes, pos: 1 };
         let m = match bytes[0] {
             1 => Event::Welcome {
@@ -2144,6 +2167,15 @@ impl Event {
                 },
             },
             18 => Event::VideoSupport { ok: r.bool()? },
+            19 => {
+                let ok = r.bool()?;
+                if handles.len() != ok as usize {
+                    return Err(DecodeError::HandleCount);
+                }
+                Event::RemoteAudio {
+                    channel: handles.first().copied(),
+                }
+            }
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;
