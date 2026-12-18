@@ -32,6 +32,7 @@ pub const USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002d);
 pub const USER_PASSKEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002f);
 pub const IO_CAPABILITY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x0034);
 // Link policy (OGF 0x02).
+pub const EXIT_SNIFF_MODE: u16 = opcode(0x02, 0x0004);
 pub const WRITE_LINK_POLICY: u16 = opcode(0x02, 0x000d);
 pub const WRITE_DEFAULT_LINK_POLICY: u16 = opcode(0x02, 0x000f);
 // Controller and baseband (OGF 0x03).
@@ -143,6 +144,11 @@ pub fn handle(handle: u16) -> [u8; 2] {
 pub fn set_encryption(handle: u16, on: bool) -> [u8; 3] {
     let h = (handle & 0x0fff).to_le_bytes();
     [h[0], h[1], on as u8]
+}
+
+/// A command whose only parameter is a connection handle (Exit Sniff Mode...).
+pub fn handle_param(handle: u16) -> [u8; 2] {
+    (handle & 0x0fff).to_le_bytes()
 }
 
 /// Write Link Policy Settings for one link.
