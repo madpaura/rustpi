@@ -153,6 +153,31 @@ impl Discovery<'_> {
             .map(|(_, v)| u16::from_le_bytes([v[0], v[1]]))
     }
 
+    /// LE: the advertising flags (`FLAG_*`), if advertised.
+    pub fn flags(&self) -> Option<u8> {
+        ad_structures(self.data)
+            .find(|&(t, v)| t == AD_FLAGS && !v.is_empty())
+            .map(|(_, v)| v[0])
+    }
+
+    /// LE: the device does classic (BR/EDR) Bluetooth too: its flags do not say "BR/EDR not
+    /// supported". Dual-mode earbuds advertise over LE (Fast Pair) but play audio on their
+    /// classic side, at the same public address.
+    pub fn classic_too(&self) -> bool {
+        self.flags().is_some_and(|f| f & FLAG_NO_BREDR == 0)
+    }
+
+    /// LE: the device says it is an input device: the HID service in its service lists, or
+    /// an appearance in the HID category.
+    pub fn offers_hid(&self) -> bool {
+        let hid_uuid = ad_structures(self.data).any(|(t, v)| {
+            matches!(t, AD_UUID16_SOME | AD_UUID16_ALL)
+                && v.chunks_exact(2)
+                    .any(|u| u16::from_le_bytes([u[0], u[1]]) == crate::att::HID_SERVICE)
+        });
+        hid_uuid || self.appearance().is_some_and(|a| a >> 6 == 0x0f)
+    }
+
     /// A short description of what the device is: from the LE appearance or the classic
     /// class of device.
     pub fn kind(&self) -> Option<&'static str> {
@@ -249,6 +274,10 @@ impl<'a> Iterator for Discoveries<'a> {
 
 // AD / EIR structure types.
 pub const AD_FLAGS: u8 = 0x01;
+pub const AD_UUID16_SOME: u8 = 0x02;
+pub const AD_UUID16_ALL: u8 = 0x03;
+/// `AD_FLAGS` bit: the device does not do classic (BR/EDR) Bluetooth.
+pub const FLAG_NO_BREDR: u8 = 0x04;
 pub const AD_NAME_SHORT: u8 = 0x08;
 pub const AD_NAME_COMPLETE: u8 = 0x09;
 pub const AD_APPEARANCE: u8 = 0x19;
