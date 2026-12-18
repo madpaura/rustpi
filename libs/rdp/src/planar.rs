@@ -76,6 +76,8 @@ fn rle_row(v: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Compresses a `w x h` bitmap whose pixel `(x, y)` (top-down) is `px(x, y)`, `0xAARRGGBB`.
+/// The planes hold the rows bottom-up, as every bitmap update's data (clients decode them
+/// with a vertical flip: FreeRDP's `planar_decompress(..., vFlip = TRUE)`).
 pub fn encode(w: u32, h: u32, px: impl Fn(u32, u32) -> u32) -> Vec<u8> {
     let (wu, hu) = (w as usize, h as usize);
     let mut planes = [
@@ -86,7 +88,7 @@ pub fn encode(w: u32, h: u32, px: impl Fn(u32, u32) -> u32) -> Vec<u8> {
     ];
     for y in 0..h {
         for x in 0..w {
-            let p = px(x, y);
+            let p = px(x, h - 1 - y);
             let i = y as usize * wu + x as usize;
             planes[0][i] = (p >> 24) as u8;
             planes[1][i] = (p >> 16) as u8;
@@ -105,7 +107,7 @@ pub fn encode(w: u32, h: u32, px: impl Fn(u32, u32) -> u32) -> Vec<u8> {
     out
 }
 
-/// Decodes what [`encode`] makes (tests, and a check of the encoder's rules).
+/// Decodes what [`encode`] makes (tests, and a check of the encoder's rules): top-down pixels.
 pub fn decode(data: &[u8], w: u32, h: u32) -> Option<Vec<u32>> {
     let (wu, hu) = (w as usize, h as usize);
     if *data.first()? != FORMAT_RLE {
@@ -163,7 +165,7 @@ pub fn decode(data: &[u8], w: u32, h: u32) -> Option<Vec<u32>> {
         }
     }
     let mut px = Vec::with_capacity(wu * hu);
-    for i in 0..wu * hu {
+    for i in (0..hu).rev().flat_map(|r| r * wu..(r + 1) * wu) {
         px.push(
             (planes[0][i] as u32) << 24
                 | (planes[1][i] as u32) << 16

@@ -347,7 +347,7 @@ fn input_events() {
 fn bitmap_updates_and_pointers() {
     let (mut s, _) = connected(&[]);
     let (w, h) = (200u32, 150u32);
-    let px: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | (i * 2654435761)).collect();
+    let px: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | i.wrapping_mul(2654435761)).collect();
     let f = Frame { px: &px, width: w, height: h, stride: w as usize };
     s.send_bitmaps(&f, &[Rect { x: 10, y: 20, w: 150, h: 100 }]);
     let out = s.output();
@@ -473,7 +473,8 @@ fn planar_round_trips() {
     assert!(c.len() < 64 * 64 * 4 / 4, "{} bytes", c.len());
 }
 
-/// FreeRDP's own planar decoder (libfreerdp3, through Python's ctypes) reads our tiles.
+/// FreeRDP's own planar decoder (libfreerdp3, through Python's ctypes) reads our tiles the
+/// right way up, decoding them as its client decodes bitmap updates.
 #[test]
 #[ignore]
 fn freerdp_decodes_our_planar_tiles() {
@@ -497,7 +498,8 @@ ctx = lib.freerdp_bitmap_planar_context_new(0, 64, 64)
 out = ctypes.create_string_buffer(w * h * 4)
 # PIXEL_FORMAT_BGRA32 = FREERDP_PIXEL_FORMAT(32, FREERDP_PIXEL_FORMAT_TYPE_BGRA=4, 8, 8, 8, 8)
 fmt = (32 << 24) | (4 << 16) | (8 << 12) | (8 << 8) | (8 << 4) | 8
-ok = lib.planar_decompress(ctx, data, len(data), w, h, out, fmt, w * 4, 0, 0, w, h, 0)
+# vFlip = TRUE: what FreeRDP's client does with bitmap updates (gdi_Bitmap_Decompress).
+ok = lib.planar_decompress(ctx, data, len(data), w, h, out, fmt, w * 4, 0, 0, w, h, 1)
 if not ok:
     sys.exit("planar_decompress failed")
 open(sys.argv[4], "wb").write(out.raw)
