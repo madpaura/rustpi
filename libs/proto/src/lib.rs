@@ -709,7 +709,8 @@ pub struct Settings {
     /// The modes the display lists (a monitor behind firmware: what it and the link support),
     /// at most [`MAX_DISPLAY_MODES`]; empty: any of [`MODES`].
     pub modes: Vec<Resolution>,
-    /// Where sound goes: one of [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`].
+    /// Where sound goes: one of [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`],
+    /// [`SOUND_BLUETOOTH`].
     pub sound_output: u8,
     /// Sound volume in percent, `0..=100` (0: silent).
     pub volume: u8,
@@ -798,6 +799,10 @@ pub const SOUND_AUTO: u8 = 0;
 pub const SOUND_HEADPHONES: u8 = 1;
 /// [`Settings::sound_output`]: HDMI.
 pub const SOUND_HDMI: u8 = 2;
+/// [`Settings::sound_output`]: the connected Bluetooth headset or speaker (else automatic).
+pub const SOUND_BLUETOOTH: u8 = 3;
+/// The highest [`Settings::sound_output`] value.
+pub const SOUND_LAST: u8 = SOUND_BLUETOOTH;
 
 impl Default for Settings {
     /// The built-in defaults: light, US layout, UTC, animations on, 24-hour clock, 100 %,
@@ -883,8 +888,8 @@ pub enum Setting {
         /// Height.
         h: u16,
     },
-    /// Where sound goes: [`SOUND_AUTO`], [`SOUND_HEADPHONES`] or [`SOUND_HDMI`] (others are
-    /// rejected).
+    /// Where sound goes: [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`] or
+    /// [`SOUND_BLUETOOTH`] (others are rejected).
     SoundOutput(u8),
     /// Sound volume in percent, `0..=100` (more is rejected).
     Volume(u8),

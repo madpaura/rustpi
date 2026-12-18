@@ -13,8 +13,9 @@ pub const PB_FIRST_NON_FLUSHABLE: u16 = 0b00;
 pub const PB_CONTINUATION: u16 = 0b01;
 pub const PB_FIRST_FLUSHABLE: u16 = 0b10;
 
-/// Largest L2CAP payload reassembled (an ATT MTU of 517 fits).
-pub const MAX_SDU: usize = 520;
+/// Largest L2CAP payload reassembled: an ATT MTU of 517 and a classic channel's default MTU
+/// (672, what we configure) fit.
+pub const MAX_SDU: usize = 1024;
 
 /// An ACL packet's header and payload (H4 type byte removed).
 #[derive(Debug, PartialEq, Eq)]

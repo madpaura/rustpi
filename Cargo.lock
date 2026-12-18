@@ -644,8 +644,13 @@ dependencies = [
  "vibe-crypto",
  "vibe-http",
  "vibe-mmal",
+ "vibe-sbc",
  "vibe-tls",
 ]
+
+[[package]]
+name = "vibe-sbc"
+version = "0.10.0"
 
 [[package]]
 name = "vibe-ssh"

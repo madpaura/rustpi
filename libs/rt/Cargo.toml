@@ -12,3 +12,4 @@ vibe-mmal = { workspace = true }
 vibe-http = { workspace = true }
 vibe-crypto = { workspace = true }
 vibe-tls = { workspace = true }
+vibe-sbc = { workspace = true }

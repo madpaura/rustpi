@@ -283,7 +283,7 @@ fn sound_menu_and_outputs() {
     // The speaker opens the Sound menu, not the Control Centre.
     { let t = r.eng.top_bar_button("sound"); click_at(&mut r, t); }
     let rows: Vec<String> = r.eng.popup_rows().unwrap().into_iter().map(|x| x.0).collect();
-    assert_eq!(rows, vec!["Sound  100 %", "slider", "Output", "Automatic", "Headphone jack", "HDMI", "Sound Settings…"]);
+    assert_eq!(rows, vec!["Sound  100 %", "slider", "Output", "Automatic", "Headphone jack", "HDMI", "Bluetooth", "Sound Settings…"]);
     // Choosing an output applies and saves it; the menu stays open, its check moves.
     let at = row(&r, "HDMI");
     click_at(&mut r, at);
@@ -293,8 +293,11 @@ fn sound_menu_and_outputs() {
     // The speaker toggles it shut.
     { let t = r.eng.top_bar_button("sound"); click_at(&mut r, t); }
     assert!(r.eng.popup_rows().is_none());
-    // The Control Centre's Output row cycles: HDMI -> Automatic.
+    // The Control Centre's Output row cycles: HDMI -> Bluetooth -> Automatic.
     { let t = r.eng.top_bar_button("control"); click_at(&mut r, t); }
+    let at = row(&r, "Output");
+    click_at(&mut r, at);
+    assert_eq!(r.eng.settings().sound_output, vibe_proto::SOUND_BLUETOOTH);
     let at = row(&r, "Output");
     click_at(&mut r, at);
     assert_eq!(r.eng.settings().sound_output, vibe_proto::SOUND_AUTO);

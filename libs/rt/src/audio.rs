@@ -1,5 +1,7 @@
 //! Sound output on the Raspberry Pi: the VideoCore firmware's audio service (`AUDS` over
-//! VCHIQ, the one Linux's `bcm2835-audio` driver uses), to HDMI or the headphone jack.
+//! VCHIQ, the one Linux's `bcm2835-audio` driver uses), to HDMI or the headphone jack; or a
+//! Bluetooth headset or speaker ([`Dest::Bluetooth`], [`crate::btaudio`]) when one is connected
+//! (else the firmware's automatic choice).
 //!
 //! Protocol (version 2): 20-byte messages — a type, then its fields. `OPEN`, `CONTROL` (volume,
 //! destination; answered by `RESULT`), `CONFIG` (channels, rate, bits; answered), `START`; then
@@ -41,15 +43,18 @@ pub enum Dest {
     Auto = 0,
     Headphones = 1,
     Hdmi = 2,
+    /// The connected Bluetooth headset or speaker (A2DP).
+    Bluetooth = 3,
 }
 
 impl Dest {
     /// From the desktop setting (`vibe_proto::Settings::sound_output`: 0 automatic,
-    /// 1 headphones, 2 HDMI; anything else is automatic).
+    /// 1 headphones, 2 HDMI, 3 Bluetooth; anything else is automatic).
     pub fn from_setting(v: u8) -> Dest {
         match v {
             1 => Dest::Headphones,
             2 => Dest::Hdmi,
+            3 => Dest::Bluetooth,
             _ => Dest::Auto,
         }
     }
@@ -86,6 +91,17 @@ pub const SILENT_CENTI_DB: i32 = -10240;
 
 /// An open sound output: 16-bit signed samples, interleaved.
 pub struct Output {
+    inner: Backend,
+}
+
+enum Backend {
+    Firmware(Auds),
+    // Boxed: the encoder's state is large, and an output is made once per stream.
+    Bluetooth(alloc::boxed::Box<crate::btaudio::BtOut>),
+}
+
+/// The firmware's audio service.
+struct Auds {
     /// The screen's HDMI port on a board with two (see [`Output::wire`]).
     hdmi_port: Option<u32>,
     svc: Service,
@@ -128,6 +144,145 @@ fn hdmi_port() -> Option<u32> {
 }
 
 impl Output {
+    /// Opens the output with `resource` (it needs `rights::MEDIA`) for `channels` channels
+    /// (1 or 2) at `rate` Hz. [`Dest::Bluetooth`] uses the connected headset or speaker, else
+    /// (none connected, or busy) the firmware's automatic choice.
+    pub fn open(resource: &Handle, rate: u32, channels: u32, dest: Dest) -> Result<Output> {
+        if dest == Dest::Bluetooth {
+            match crate::btaudio::BtOut::open(resource, rate, channels) {
+                Ok(b) => {
+                    return Ok(Output {
+                        inner: Backend::Bluetooth(alloc::boxed::Box::new(b)),
+                    });
+                }
+                Err(e) => crate::println!("audio: no Bluetooth output ({:?}): the firmware's", e),
+            }
+        }
+        let dest = if dest == Dest::Bluetooth { Dest::Auto } else { dest };
+        Ok(Output {
+            inner: Backend::Firmware(Auds::open(resource, rate, channels, dest)?),
+        })
+    }
+
+    /// Whether the sound goes to a Bluetooth device.
+    pub fn is_bluetooth(&self) -> bool {
+        matches!(self.inner, Backend::Bluetooth(_))
+    }
+
+    pub fn rate(&self) -> u32 {
+        match &self.inner {
+            Backend::Firmware(a) => a.rate,
+            Backend::Bluetooth(b) => b.rate(),
+        }
+    }
+
+    pub fn channels(&self) -> u32 {
+        match &self.inner {
+            Backend::Firmware(a) => a.channels,
+            Backend::Bluetooth(b) => b.channels(),
+        }
+    }
+
+    /// Takes the firmware's reports without waiting.
+    pub fn poll(&mut self) {
+        if let Backend::Firmware(a) = &mut self.inner {
+            a.poll();
+        }
+    }
+
+    /// Frames (one sample per channel) that can be written now without waiting.
+    pub fn room(&mut self) -> usize {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.room(),
+            Backend::Bluetooth(b) => b.room(),
+        }
+    }
+
+    /// Writes as many whole frames of `samples` as there is room for; returns the samples
+    /// written (a multiple of the channel count).
+    pub fn write(&mut self, samples: &[i16]) -> Result<usize> {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.write(samples),
+            Backend::Bluetooth(b) => b.write(samples),
+        }
+    }
+
+    /// Waits until there is room for at least one block, or `deadline`.
+    pub fn wait(&mut self, deadline: Instant) -> Result<()> {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.wait(deadline),
+            Backend::Bluetooth(b) => b.wait(deadline),
+        }
+    }
+
+    /// How long samples have been waiting with no progress (zero when nothing waits): a
+    /// playing output moves every few milliseconds; a long silence means it stopped (the
+    /// caller restarts it).
+    pub fn stalled(&mut self) -> Duration {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.stalled(),
+            Backend::Bluetooth(b) => b.stalled(),
+        }
+    }
+
+    /// Times the output ran out of samples while playing.
+    pub fn underruns(&mut self) -> u32 {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.underruns,
+            Backend::Bluetooth(b) => b.underruns(),
+        }
+    }
+
+    /// Frames written but not played yet (what is still to be heard).
+    pub fn latency_frames(&mut self) -> usize {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.latency_frames(),
+            Backend::Bluetooth(b) => b.latency_frames(),
+        }
+    }
+
+    /// Frames played since the output was opened (the audio clock).
+    pub fn played_frames(&mut self) -> u64 {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.played_frames(),
+            Backend::Bluetooth(b) => b.played_frames(),
+        }
+    }
+
+    /// Volume as attenuation in hundredths of a dB (0 = full; [`SILENT_CENTI_DB`] and below =
+    /// silent), and the destination (the firmware's; a Bluetooth output stays where it is).
+    pub fn set_volume(&mut self, centi_db: i32, dest: Dest) -> Result<()> {
+        match &mut self.inner {
+            Backend::Firmware(a) => {
+                let dest = if dest == Dest::Bluetooth { Dest::Auto } else { dest };
+                a.set_volume(centi_db, dest)
+            }
+            Backend::Bluetooth(b) => {
+                b.set_volume(centi_db);
+                Ok(())
+            }
+        }
+    }
+
+    /// Stops at once: what was queued and not played is dropped (`played_frames` says where
+    /// it stopped). [`Output::start`] plays again.
+    pub fn stop(&mut self) -> Result<()> {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.stop(),
+            Backend::Bluetooth(b) => b.stop(),
+        }
+    }
+
+    /// Plays again after [`Output::stop`].
+    pub fn start(&mut self) -> Result<()> {
+        match &mut self.inner {
+            Backend::Firmware(a) => a.start(),
+            Backend::Bluetooth(b) => b.start(),
+        }
+    }
+}
+
+impl Auds {
     /// The firmware's destination number for `dest`. On a board with two HDMI ports it numbers
     /// them 2 (HDMI0) and 3 (HDMI1), as Raspberry Pi's Linux driver does: HDMI is the screen's
     /// port, and so is automatic (the firmware's own choice does not follow a monitor on
@@ -139,14 +294,12 @@ impl Output {
         }
     }
 
-    /// Opens the output with `resource` (it needs `rights::MEDIA`) for `channels` channels
-    /// (1 or 2) at `rate` Hz.
-    pub fn open(resource: &Handle, rate: u32, channels: u32, dest: Dest) -> Result<Output> {
+    fn open(resource: &Handle, rate: u32, channels: u32, dest: Dest) -> Result<Auds> {
         if !(1..=2).contains(&channels) || !(8000..=192_000).contains(&rate) {
             return Err(Error::INVALID);
         }
         let svc = Service::open(resource, fourcc(*b"AUDS"), 2, 2)?;
-        let mut o = Output {
+        let mut o = Auds {
             hdmi_port: hdmi_port(),
             svc,
             channels,
@@ -162,14 +315,6 @@ impl Output {
         o.call(&msg(MSG_CONFIG, &[channels, rate, 16]))?;
         o.svc.send(&msg(MSG_START, &[]))?;
         Ok(o)
-    }
-
-    pub fn rate(&self) -> u32 {
-        self.rate
-    }
-
-    pub fn channels(&self) -> u32 {
-        self.channels
     }
 
     /// Sends a request and waits for its `RESULT` (`COMPLETE`s met on the way are counted).
@@ -277,10 +422,6 @@ impl Output {
         }
     }
 
-    /// Reports so far that said the firmware ran out of samples while playing.
-    pub fn underruns(&self) -> u32 {
-        self.underruns
-    }
 
     /// Frames written but not played yet (what is still to be heard).
     pub fn latency_frames(&mut self) -> usize {
@@ -319,7 +460,7 @@ impl Output {
     }
 }
 
-impl Drop for Output {
+impl Drop for Auds {
     fn drop(&mut self) {
         let _ = self.svc.send(&msg(MSG_STOP, &[0]));
         let _ = self.call(&msg(MSG_CLOSE, &[]));

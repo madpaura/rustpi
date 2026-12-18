@@ -79,7 +79,7 @@ pub const KEY_ACCENT: &str = "accent";
 pub const KEY_GPU_ANIM: &str = "gpu_animations";
 
 /// The file's names for the sound outputs, by [`Settings::sound_output`] value.
-pub const SOUND_OUTPUT_NAMES: [&str; 3] = ["auto", "headphones", "hdmi"];
+pub const SOUND_OUTPUT_NAMES: [&str; 4] = ["auto", "headphones", "hdmi", "bluetooth"];
 
 const HEADER: &str =
     "# vibeOS desktop preferences (written by the Settings app; edits are kept).\n";

@@ -683,8 +683,29 @@ pub mod sys {
     /// `NO_MEMORY`.
     pub const HEVC_DECODE: u64 = 188;
 
+    // ---- Bluetooth audio (`obj::BT_AUDIO`: an A2DP headset or speaker) -----------------------
+    /// `bt_audio_open(resource_h) -> handle`. The Bluetooth audio output: SBC frames written to
+    /// it go to the connected A2DP headset or speaker (the kernel paces them at the stream's
+    /// rate). One handle at a time (`BUSY` while another is open). Needs a resource with
+    /// `rights::MEDIA`. The handle has `BASIC | READ | WRITE`; its signals: `WRITABLE` (room
+    /// for half the queue), `SIGNALED` (the state or the configuration changed since the last
+    /// `BT_AUDIO_INFO`). Errors: `ACCESS`, `BUSY`, `NET_DOWN` (no Bluetooth).
+    pub const BT_AUDIO_OPEN: u64 = 189;
+    /// `bt_audio_info(h, out: *mut BtAudioInfo) -> 0`: the stream's state, its SBC
+    /// configuration (what frames must be), the queue and the play position. Clears
+    /// `SIGNALED`. Needs `READ`.
+    pub const BT_AUDIO_INFO: u64 = 190;
+    /// `bt_audio_write(h, generation, frames, len) -> bytes taken`. Whole SBC frames of the
+    /// configuration `generation` names (`BtAudioInfo::generation`), as many as fit the queue
+    /// (0 when full: wait for `WRITABLE`). Needs `WRITE`. Errors: `BAD_STATE` (no stream, or
+    /// another configuration now: re-read the info), `INVALID` (not whole frames).
+    pub const BT_AUDIO_WRITE: u64 = 191;
+    /// `bt_audio_control(h, op) -> 0`: `bt_audio::PLAY` (start streaming; the stream starts once
+    /// the device answers), `PAUSE` (suspend it), `FLUSH` (drop what is queued). Needs `WRITE`.
+    pub const BT_AUDIO_CONTROL: u64 = 192;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 189;
+    pub const COUNT: u64 = 193;
 }
 
 /// UART (`sys::UART_*`).
@@ -1114,6 +1135,8 @@ pub mod obj {
     pub const HEVC_DECODER: u32 = 19;
     /// Change notification for removable volumes (`sys::FS_MEDIA_WATCH`).
     pub const MEDIA_WATCH: u32 = 20;
+    /// The Bluetooth audio output (`sys::BT_AUDIO_OPEN`).
+    pub const BT_AUDIO: u32 = 21;
 }
 
 /// Handle rights.
@@ -1855,6 +1878,66 @@ pub mod bt {
     pub const NAME_MAX: usize = 32;
     /// Paired devices kept.
     pub const MAX_PAIRED: usize = 8;
+
+    /// `BtAddr::addr_type` of a classic (BR/EDR) device: headphones, speakers, headsets (LE
+    /// devices have 0, public, or 1, random). Pairing one pages it and uses Secure Simple
+    /// Pairing (Just Works).
+    pub const ADDR_CLASSIC: u8 = 0x10;
+}
+
+/// The Bluetooth audio output (`sys::BT_AUDIO_*`).
+pub mod bt_audio {
+    /// `BtAudioInfo::state`: no audio device connected.
+    pub const STATE_NONE: u32 = 0;
+    /// A device is connected; the stream is being set up.
+    pub const STATE_CONNECTING: u32 = 1;
+    /// Configured and open: frames may be written; `PLAY` starts it.
+    pub const STATE_READY: u32 = 2;
+    /// `PLAY` asked; the device has not answered yet.
+    pub const STATE_STARTING: u32 = 3;
+    pub const STATE_STREAMING: u32 = 4;
+
+    /// `BT_AUDIO_CONTROL` operations.
+    pub const PLAY: u32 = 1;
+    pub const PAUSE: u32 = 2;
+    pub const FLUSH: u32 = 3;
+
+    /// The kernel's queue of frames (about 0.5 s at 328 kbit/s).
+    pub const QUEUE_BYTES: u32 = 24 * 1024;
+}
+
+/// `sys::BT_AUDIO_INFO` answer (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BtAudioInfo {
+    /// `bt_audio::STATE_*`.
+    pub state: u32,
+    /// Changes with every new configuration (frames of another one are refused).
+    pub generation: u32,
+    /// The device.
+    pub device: BtAddr,
+    /// SBC: sampling rate, channels (1 or 2), blocks, sub-bands, allocation (0 loudness, 1
+    /// SNR), channel mode (0 mono, 1 dual, 2 stereo, 3 joint stereo), bitpool; a frame's bytes.
+    pub rate: u32,
+    pub channels: u8,
+    pub blocks: u8,
+    pub subbands: u8,
+    pub allocation: u8,
+    pub mode: u8,
+    pub bitpool: u8,
+    pub _pad: [u8; 2],
+    pub frame_len: u32,
+    /// Bytes queued and the queue's size.
+    pub queued: u32,
+    pub capacity: u32,
+    /// Samples (per channel) the device has played by now: sent, less what is still ahead of
+    /// the clock and the device's own delay. Counts from the stream's configuration.
+    pub played: u64,
+    /// The device's playback delay in microseconds (reported, else an estimate).
+    pub delay_us: u32,
+    /// Times the queue ran dry while streaming.
+    pub underruns: u32,
+    pub _reserved: [u32; 2],
 }
 
 /// A device address and its type (0 public, 1 random), 8 bytes.
@@ -1910,6 +1993,7 @@ const _: () = assert!(
     core::mem::size_of::<BtAddr>() == 8
         && core::mem::size_of::<BtDevice>() == 48
         && core::mem::size_of::<BtStatus>() == 40
+        && core::mem::size_of::<BtAudioInfo>() == 64
 );
 
 /// The board's LEDs (`sys::LED`).
