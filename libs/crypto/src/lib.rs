@@ -90,6 +90,7 @@ pub mod error;
 pub mod hash;
 pub mod kdf;
 pub mod mac;
+pub mod p256;
 pub mod rand;
 pub mod rsa;
 #[cfg(any(test, feature = "testing"))]

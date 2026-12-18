@@ -164,6 +164,8 @@ pub struct Engine {
     pub(crate) calendar: Calendar,
     pub(crate) switcher: Switcher,
     pub(crate) clipboard: String,
+    /// Bumped at every clipboard change (the remote desktop forwards them).
+    pub(crate) clipboard_seq: u64,
 
     pub(crate) now: u64,
     /// Panel visibility at the last frame (it hides under a top fullscreen window).
@@ -320,6 +322,7 @@ impl Engine {
             calendar: Calendar::new(),
             switcher: Switcher::new(),
             clipboard: String::new(),
+            clipboard_seq: 0,
             now: 0,
             panel_was_hidden: false,
             damage: Region::new(),
@@ -684,6 +687,25 @@ impl Engine {
         self.clock_24h = on;
         self.update_clock(self.now);
         self.broadcast_settings();
+    }
+
+    /// The clipboard's text and its change count.
+    pub fn clipboard(&self) -> (&str, u64) {
+        (&self.clipboard, self.clipboard_seq)
+    }
+
+    /// Sets the clipboard (text copied on a remote desktop client).
+    pub fn set_clipboard(&mut self, text: String) {
+        let mut t = text;
+        if t.len() > vibe_proto::MAX_CLIPBOARD {
+            let cut = (0..=vibe_proto::MAX_CLIPBOARD)
+                .rev()
+                .find(|&k| t.is_char_boundary(k))
+                .unwrap_or(0);
+            t.truncate(cut);
+        }
+        self.clipboard = t;
+        self.clipboard_seq += 1;
     }
 
     /// The current desktop settings.

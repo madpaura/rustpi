@@ -74,6 +74,7 @@ dependencies = [
  "vibe-flate",
  "vibe-gfx",
  "vibe-proto",
+ "vibe-rdp",
  "vibe-rt",
  "vibe-ui",
  "vibe-wm",
@@ -304,6 +305,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdpd"
+version = "0.10.0"
+dependencies = [
+ "vibe-crypto",
+ "vibe-gfx",
+ "vibe-proto",
+ "vibe-rdp",
+ "vibe-rt",
+ "vibe-tls",
+]
+
+[[package]]
 name = "rtc"
 version = "0.10.0"
 dependencies = [
@@ -328,6 +341,7 @@ dependencies = [
  "vibe-gfx",
  "vibe-png",
  "vibe-proto",
+ "vibe-rdp",
  "vibe-rt",
  "vibe-ssh",
  "vibe-ui",
@@ -635,6 +649,13 @@ dependencies = [
 [[package]]
 name = "vibe-proto"
 version = "0.10.0"
+
+[[package]]
+name = "vibe-rdp"
+version = "0.10.0"
+dependencies = [
+ "vibe-crypto",
+]
 
 [[package]]
 name = "vibe-rt"

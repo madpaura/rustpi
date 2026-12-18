@@ -464,6 +464,8 @@ pub enum HostAction {
         /// Height in pixels.
         height: u32,
     },
+    /// Settings asked: start or stop the remote desktop server as `/data/etc/rdpd.conf` says.
+    ReloadRemoteDesktop,
 }
 
 /// Access to client buffer memory, implemented by the glue over its mappings.

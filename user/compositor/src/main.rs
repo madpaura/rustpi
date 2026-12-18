@@ -32,6 +32,7 @@ extern crate alloc;
 mod animplanes;
 mod clients;
 mod input;
+mod mirror;
 mod options;
 mod prefs;
 mod videodraw;
@@ -218,6 +219,9 @@ struct Compositor {
     /// Where the screencast's channel is in `items` (after the clients and the loader).
     #[cfg(feature = "screencast")]
     cast_item: Option<usize>,
+    /// The remote desktop server's view of the desktop, while it runs ([`mirror`]).
+    mirror: Option<mirror::Mirror>,
+    mirror_item: Option<usize>,
     /// Wallpaper pictures, decoded on a thread.
     wall: wallload::Loader,
     /// Where the loader's thread is in `items`, while it runs.
@@ -442,6 +446,8 @@ fn main() -> i32 {
         cast: screencast::Cast::start(),
         #[cfg(feature = "screencast")]
         cast_item: None,
+        mirror: None,
+        mirror_item: None,
         wall: wallload::Loader::default(),
         wall_item: None,
         net: vibe_rt::net::Watch::new().ok(),
@@ -464,6 +470,8 @@ fn main() -> i32 {
         println!("compositor: window animations can run on the display's planes (Settings -> Appearance; gpuanim=off: never)");
     }
     c.net_changed();
+    // The remote desktop server, when its settings turn it on.
+    c.reload_remote_desktop();
     c.setup_cursor();
     c.run()
 }
@@ -746,6 +754,16 @@ impl Compositor {
             Ok(_) => self.in_flight = Some((t1, key)),
             Err(e) => println!("compositor: present failed: {:?}", e),
         }
+        if let Some(m) = self.mirror.as_mut()
+            && m.watching
+        {
+            let rs: Vec<(u32, u32, u32, u32)> =
+                self.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
+            let stride = self.fb.stride();
+            m.presented(self.fb.pixels(), stride, &rs);
+            let (text, seq) = self.eng.clipboard();
+            m.clipboard(text, seq);
+        }
         #[cfg(feature = "screencast")]
         if let Some(c) = &mut self.cast {
             let rs: Vec<(u32, u32, u32, u32)> =
@@ -979,6 +997,13 @@ impl Compositor {
             self.items.push(wait_item(w, vibe_rt::net::Watch::SIGNAL));
             self.items.len() - 1
         });
+        self.mirror_item = self.mirror.as_ref().map(|m| {
+            self.items.push(wait_item(
+                m.channel(),
+                signals::READABLE | signals::PEER_CLOSED,
+            ));
+            self.items.len() - 1
+        });
         #[cfg(feature = "screencast")]
         {
             self.cast_item = self.cast.as_ref().map(|c| {
@@ -1010,6 +1035,13 @@ impl Compositor {
                     let _ = self.display.move_cursor(p.x, p.y);
                 }
             }
+        }
+        if self
+            .mirror_item
+            .and_then(|k| self.items.get(k))
+            .is_some_and(|i| i.observed != 0)
+        {
+            self.mirror_asked();
         }
         let (_, now) = self.now();
         if self.items[3].observed & signals::PRESENT_DONE != 0
@@ -1376,6 +1408,7 @@ impl Compositor {
                 HostAction::SetResolution { width, height } => {
                     self.switch_mode(width, height, now);
                 }
+                HostAction::ReloadRemoteDesktop => self.reload_remote_desktop(),
                 HostAction::WifiPower { on } => {
                     // The root resource reduced to network administration; the kernel returns
                     // at once (saving the choice and rejoining run in its own thread).
@@ -1452,6 +1485,9 @@ impl Compositor {
             Ok(fb) => {
                 // The old mapping is unmapped here.
                 self.fb = fb;
+                if let Some(m) = self.mirror.as_mut() {
+                    m.resized(self.fb.width(), self.fb.height());
+                }
                 // The display dropped the video planes with the old mode.
                 self.video.clear();
                 let size = Size::new(self.fb.width() as i32, self.fb.height() as i32);
@@ -1547,6 +1583,64 @@ impl Compositor {
         let hy = img.hotspot.y.clamp(0, n as i32 - 1) as u32;
         if let Err(e) = self.display.set_cursor(&self.cursor[..], hx, hy) {
             println!("compositor: set_cursor: {:?}", e);
+        }
+        if let Some(m) = self.mirror.as_mut() {
+            m.cursor(&self.cursor[..], n as u32, n as u32, (hx, hy));
+        }
+    }
+
+    /// Starts or stops the remote desktop server as its settings file says.
+    fn reload_remote_desktop(&mut self) {
+        let on = mirror::enabled();
+        match (&self.mirror, on) {
+            (None, true) => {
+                self.mirror = mirror::Mirror::start(self.fb.width(), self.fb.height());
+            }
+            (Some(_), false) => {
+                // Our end closing tells the server to go.
+                self.mirror = None;
+                println!("compositor: remote desktop server stopped");
+            }
+            _ => {}
+        }
+    }
+
+    /// What the remote desktop server asked for: a full copy, input, the clipboard.
+    fn mirror_asked(&mut self) {
+        let Some(m) = self.mirror.as_mut() else { return };
+        let asked = m.take();
+        if m.is_gone() {
+            println!("compositor: the remote desktop server exited");
+            self.mirror = None;
+            return;
+        }
+        for a in asked {
+            match a {
+                mirror::Asked::Full => {
+                    let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());
+                    if let Some(m) = self.mirror.as_mut() {
+                        m.presented(self.fb.pixels(), stride, &[(0, 0, w, h)]);
+                    }
+                    let kind = self.eng.cursor();
+                    self.upload_cursor(kind);
+                }
+                mirror::Asked::Input(evs) => {
+                    let (_, now) = self.now();
+                    self.decoder.feed(&mut self.eng, now, &evs);
+                    // The kernel moves the hardware cursor from real devices only.
+                    if !self.opts.sw_cursor {
+                        let p = self.eng.pointer();
+                        let _ = self.display.move_cursor(p.x, p.y);
+                    }
+                }
+                mirror::Asked::Clipboard(t) => {
+                    self.eng.set_clipboard(t);
+                    let seq = self.eng.clipboard().1;
+                    if let Some(m) = self.mirror.as_mut() {
+                        m.clipboard_from_client(seq);
+                    }
+                }
+            }
         }
     }
 

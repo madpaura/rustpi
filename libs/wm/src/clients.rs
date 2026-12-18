@@ -243,7 +243,9 @@ impl Engine {
                     t.truncate(cut);
                 }
                 self.clipboard = t;
+                self.clipboard_seq += 1;
             }
+            Request::ReloadRemoteDesktop => self.actions.push_back(HostAction::ReloadRemoteDesktop),
             Request::GetClipboard => {
                 let text = self.clipboard.clone();
                 self.send(client, Event::Clipboard { text });
