@@ -25,6 +25,7 @@ mouse, wired Ethernet and persistent storage: see [On the Banana Pi](#on-the-ban
 - [On the Banana Pi](#on-the-banana-pi): the BPI-M5 and BPI-M2 Pro, what works so far
 - [Getting started](#getting-started): install from the release image, or build from source
 - [Development](#development): QEMU, the JTAG loop, tests
+- [Bluetooth audio and remote desktop](#bluetooth-audio-and-remote-desktop): headphones, speakers, RDP
 - [GPIO, PWM, I2C, SPI, UART, LEDs](docs/gpio.md): the header from the shell and from your own programs
 - [Booting from the network or a USB stick](docs/rpi3-boot.md)
 - [The port in numbers](#the-port-in-numbers)
@@ -98,7 +99,7 @@ Every driver below was written for this port, in Rust:
 | USB | DWC2 host controller with split transactions through the LAN9514 hub: keyboards, mice (HID), USB sticks (mass storage), serial adapters (FTDI, CP210x, CH340/CH341, CDC-ACM) |
 | Wired network | the on-board LAN9514 Ethernet (the B+'s LAN7515 or a LAN7800 USB adapter: experimental); network boot |
 | WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join, the saved network rejoined at boot, interrupt driven |
-| Bluetooth | the BCM43430A1 over the PL011 UART: Bluetooth LE keyboards and mice (HID over GATT), pairing, reconnect |
+| Bluetooth | the BCM43430A1 over the PL011 UART: Bluetooth LE keyboards and mice (HID over GATT), pairing, reconnect; headphones and speakers (A2DP: the Pi 4's code, not yet tried on a Pi 3) |
 | Storage | SD card (SDHOST), read by DMA at 25 MHz: the persistent `/data` volume on the card's second partition, sized to the card at first boot; or boot from a USB stick, `/data` on it |
 | Header | GPIO 2–27 with edge interrupts, PWM 0/1, I2C bus 1, SPI0, the mini UART: commands and Rust libraries for each ([docs/gpio.md](docs/gpio.md)) |
 | LEDs and power | ACT and PWR LEDs (off, on, disk activity, heartbeat), a power button on any header pin |
@@ -181,11 +182,11 @@ compositor and is not smooth). The block is shared: every program may use it, a 
 |---|---|
 | CPU | 4 × Cortex-A72, clock on demand (600 MHz idle, 1.5 GHz busy), GIC-400, watchdog reset |
 | Display | HVS5: page flips, hardware cursor, video planes (several at once, within the display's per-line budget), modes from EDID switched live, the screen on either HDMI port |
-| Video and sound | H.265 Main/Main 10 on the HEVC block (above); H.264 decode, H.264/JPEG encode and JPEG decode by the VideoCore; sound to the HDMI port with the screen |
+| Video and sound | H.265 Main/Main 10 on the HEVC block (above); H.264 decode, H.264/JPEG encode and JPEG decode by the VideoCore; sound to the HDMI port with the screen, to Bluetooth headphones and speakers, or to a remote desktop client |
 | USB | the BCM2711's PCIe root complex and the VL805's xHCI: keyboards, mice, hubs, card readers, USB sticks and disks (FAT32/exFAT under `/media`, below), serial adapters; USB 3 devices at SuperSpeed on the blue ports (SuperSpeed hubs: experimental) |
 | Wired network | GENET v5 with the BCM54213PE PHY; network boot |
 | WiFi | the CYW43455 over SDIO: scan, WPA2 join, the saved network rejoined at boot |
-| Bluetooth | the CYW43455 over the PL011 UART: LE keyboards and mice, pairing |
+| Bluetooth | the CYW43455 over the PL011 UART: LE keyboards and mice, pairing; classic Bluetooth with Secure Simple Pairing: headphones and speakers (A2DP, SBC) |
 | Storage | SD card (EMMC2, ADMA2); a USB stick as `/data` |
 | Header | GPIO with the BCM2711's pull registers, PWM, I2C, SPI, the mini UART; ACT/PWR LEDs; hardware random numbers (RNG200); experimental (tested on QEMU, not yet on a board): UART2–5, I2C3–6, SPI3–6 |
 | Not yet | both HDMI outputs at once, 4K display modes, 8 GB boards, the camera, the headphone jack (not checked), writes to the SD card's data partition (not yet checked on the board) |
@@ -201,6 +202,21 @@ everything out, then "can be removed safely") and **Format…** (FAT32 or exFAT,
 the shell has `eject` and `format`, and `df` lists the disks. A disk that also holds `/data` (the
 card image on a stick) cannot be ejected while RustPi runs. Seen on the Pi 4 with USB 2 and USB 3
 sticks and a card reader behind a hub; the Pi 3 uses the same code over its USB 2 controller.
+
+## Bluetooth audio and remote desktop
+
+New in 0.11.0, checked on the Pi 4:
+
+- **Bluetooth headphones and speakers.** Settings → Bluetooth pairs them (classic Bluetooth,
+  Secure Simple Pairing; earbuds that also advertise Bluetooth LE are paired on their classic
+  side, where audio lives) and Settings → Sound → *Bluetooth* plays to them. Sound is encoded
+  as SBC by a new codec library (`libs/sbc`, every frame checked against ffmpeg's decoder) and
+  sent over A2DP; the Video app's picture keeps time with the headset's reported delay.
+- **Remote desktop (RDP).** Settings → Remote Login → *Remote Desktop* lets Windows 11's
+  Remote Desktop Connection or Remmina see and control the Pi's desktop over TLS 1.3, with a
+  password, the clipboard both ways and, with Settings → Sound → *Remote desktop*, the Pi's
+  sound on the client's speakers. Videos are not sent (the client sees their sound but not
+  their picture). Setup, client settings and limits: [docs/remote-desktop.md](docs/remote-desktop.md).
 
 ## On the Banana Pi
 
@@ -392,6 +408,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
+| 0.11.0 | **Bluetooth headphones and speakers** (classic Bluetooth, A2DP, an SBC encoder in Rust; dual-mode earbuds paired on their classic side); a **remote desktop (RDP) server** for Windows 11 and Remmina: the desktop mirrored, keyboard and mouse, clipboard, sound on the client; a "Remote desktop" sound output |
 | 0.10.0 | **Raspberry Pi 4 Model B** (its own card image): PCIe USB with USB 3 SuperSpeed, gigabit Ethernet, WiFi and Bluetooth (CYW43455), HVS5 display with video planes, HDMI sound, the header; **H.265 decoding** on the Pi 4's HEVC block (Main, Main 10, up to 4K60, several videos at once, bit-exact with ffmpeg); **USB disks**: FAT32 and exFAT read and written, mounted under `/media` on plug, Eject and Format in Files; experimental: SuperSpeed hubs, the Pi 4's UART2–5, I2C3–6 and SPI3–6 |
 | 0.9.1 | USB-stick boot confirmed on the Model B; video controls over the picture, the picture in step with resize drags, no flicker, several videos per window; desktop accent colour; experimental window animations on the display's planes; Banana Pi BPI-M5 / BPI-M2 Pro (work in progress); UDP reassembly; apps started with the desktop (`/data/etc/autostart`) |
 | 0.9.0 | USB-stick and network boot; desktop in 1.8 s; WiFi and wired icons in the top bar (WiFi on/off); CPU clock on demand, power warning; SD card by DMA; header PWM, I2C, SPI, UART; USB serial adapters; clock chip; hardware H.264/JPEG encoding, JPEG wallpapers; LEDs, power button; Pi 3 B+ (experimental) |
