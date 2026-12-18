@@ -181,7 +181,7 @@ compositor and is not smooth). The block is shared: every program may use it, a 
 | Area | Support |
 |---|---|
 | CPU | 4 × Cortex-A72, clock on demand (600 MHz idle, 1.5 GHz busy), GIC-400, watchdog reset |
-| Display | HVS5: page flips, hardware cursor, video planes (several at once, within the display's per-line budget), modes from EDID switched live, the screen on either HDMI port |
+| Display | HVS5: page flips, hardware cursor, video planes (several at once, within the display's per-line budget), modes from EDID switched live, the screen on either HDMI port; experimental (tested on QEMU, not yet on a board): 2560×1440 and 3840×2160 modes (4K60 on HDMI 0, 4K30 on HDMI 1) and a second monitor on HDMI 1, the desktop extended across both screens or mirrored (Settings → Display → Screens) |
 | Video and sound | H.265 Main/Main 10 on the HEVC block (above); H.264 decode, H.264/JPEG encode and JPEG decode by the VideoCore; sound to the HDMI port with the screen, to Bluetooth headphones and speakers, or to a remote desktop client |
 | USB | the BCM2711's PCIe root complex and the VL805's xHCI: keyboards, mice, hubs, card readers, USB sticks and disks (FAT32/exFAT under `/media`, below), serial adapters; USB 3 devices at SuperSpeed on the blue ports (SuperSpeed hubs: experimental) |
 | Wired network | GENET v5 with the BCM54213PE PHY; network boot |
@@ -189,7 +189,7 @@ compositor and is not smooth). The block is shared: every program may use it, a 
 | Bluetooth | the CYW43455 over the PL011 UART: LE keyboards and mice, pairing; classic Bluetooth with Secure Simple Pairing: headphones and speakers (A2DP, SBC) |
 | Storage | SD card (EMMC2, ADMA2); a USB stick as `/data` |
 | Header | GPIO with the BCM2711's pull registers, PWM, I2C, SPI, the mini UART; ACT/PWR LEDs; hardware random numbers (RNG200); experimental (tested on QEMU, not yet on a board): UART2–5, I2C3–6, SPI3–6 |
-| Not yet | both HDMI outputs at once, 4K display modes, 8 GB boards, the camera, the headphone jack (not checked), writes to the SD card's data partition (not yet checked on the board) |
+| Not yet | video planes on the second screen, 8 GB boards (no change needed, not yet tried), the camera, the headphone jack (not checked), writes to the SD card's data partition (not yet checked on the board) |
 
 ## USB disks
 
