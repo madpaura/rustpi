@@ -415,7 +415,8 @@ userspace).
   dropped. The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
   Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
-  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`. Name
+  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`; `tcptx=KiB` sets every TCP
+  connection's send buffer (16..=4096, default 64). Name
   resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. The WiFi
   radio has a switch (`wifi::OP_POWER`, `NET_ADMIN`; returns at once, a kernel thread brings the firmware
   down/up, remembers the choice in the kernel record `sys-wifi-off` and rejoins the saved network): while off,
@@ -812,7 +813,13 @@ userspace).
   at a time, TLS 1.3 only (Windows 11 and FreeRDP; not Windows 10's TLS 1.2), no NLA, no standard RDP
   security; self-signed P-256 certificate in `/data/etc/rdp/`, its SHA-256 shown in Settings and logged.
   The client gets a mirror of the screen (no resize); a client sending no password (Windows) gets rdpd's own
-  login screen. Not sent: videos on the display's video planes (the client sees that area empty: sending
+  login screen. The mirror's handshake: the compositor writes the screen copy only while rdpd is
+  not reading it (rdpd says `ToDesktop::Done` when idle; damage meanwhile waits in the compositor);
+  a window being dragged arrives as `ToServer::Copy` (the band that moved, `mirror::moved_band`;
+  the side columns of its translucent border left out) sent as a ScrBlt order in one fast-path PDU
+  with the bitmaps it uncovered, its shadow left out of the copy until the drop
+  (`Engine::paint_without_shadow`), and the compositor compares the rest with the copy's old
+  pixels per 64×64 cell so only changed tiles go. Not sent: videos on the display's video planes (the client sees that area empty: sending
   them needs H.264 over RDPGFX, which Ubuntu's FreeRDP lacks). Sound needs the client's audio on
   (Remmina: Audio output mode Local).
 

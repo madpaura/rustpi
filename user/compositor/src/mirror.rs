@@ -10,6 +10,8 @@
 
 use alloc::vec::Vec;
 
+use vibe_gfx::{Canvas, Rect, Region};
+use vibe_wm::Engine;
 use vibe_proto::mirror::{Ev, ToDesktop, ToServer};
 use vibe_rt::abi::{rights, vm};
 use vibe_rt::channel::Channel;
@@ -24,6 +26,8 @@ pub enum Asked {
     Clipboard(alloc::string::String),
     /// It wants the whole screen (it started watching).
     Full,
+    /// It is done reading the copy: what waits can go ([`Mirror::update`]).
+    Update,
 }
 
 pub struct Mirror {
@@ -34,6 +38,20 @@ pub struct Mirror {
     pub watching: bool,
     /// The clipboard change last forwarded.
     clip_seq: u64,
+    /// Damage presented since the last update.
+    pending: Region,
+    /// The server reads the copy (an update went, its `Done` has not come back).
+    reading: bool,
+    /// The dragged window in the frame presented last, and in the copy as last sent.
+    dragged: Option<(u32, Rect)>,
+    dragged_sent: Option<(u32, Rect)>,
+    /// The next update reports all of `pending` as it is: the server's client lacks it (it
+    /// started watching, the screen changed size) or the copy already holds pixels the server
+    /// was never told about (an update that could not be sent). Otherwise only what differs
+    /// from the copy is reported.
+    exact: bool,
+    /// The copy's pixels under the damage before an update writes it, to compare.
+    old: Vec<u32>,
     gone: bool,
 }
 
@@ -67,6 +85,12 @@ impl Mirror {
             height: h,
             watching: false,
             clip_seq: 0,
+            pending: Region::new(),
+            reading: false,
+            dragged: None,
+            dragged_sent: None,
+            exact: true,
+            old: Vec::new(),
             gone: false,
         };
         m.send_screen(vmo);
@@ -82,11 +106,17 @@ impl Mirror {
         self.gone
     }
 
-    fn send(&mut self, m: &ToServer, handles: &mut Vec<Handle>) {
-        // A full queue drops this message (damage comes again with the next frames; a new
-        // watch gets the whole screen); a closed one means the server is gone.
-        if let Err(vibe_rt::Error::PEER_CLOSED) = self.chan.write(&m.encode(), handles) {
-            self.gone = true;
+    /// Whether the server's queue took `m`. A full queue drops it (damage is held and sent
+    /// with the next frame; a cursor or clipboard change comes again); a closed one means the
+    /// server is gone.
+    fn send(&mut self, m: &ToServer, handles: &mut Vec<Handle>) -> bool {
+        match self.chan.write(&m.encode(), handles) {
+            Ok(()) => true,
+            Err(vibe_rt::Error::PEER_CLOSED) => {
+                self.gone = true;
+                false
+            }
+            Err(_) => false,
         }
     }
 
@@ -129,33 +159,143 @@ impl Mirror {
         self.copy = copy;
         self.width = w;
         self.height = h;
+        // A new copy nobody reads yet; it gets the whole screen.
+        self.reading = false;
+        self.dragged_sent = None;
+        self.exact = true;
+        self.pending.clear();
+        self.pending.add(Rect::new(0, 0, w as i32, h as i32));
         self.send_screen(vmo);
     }
 
-    /// After a present: copies the damage (x, y, w, h) from the framebuffer and reports it,
-    /// while the server watches.
-    pub fn presented(&mut self, fb: &[u32], stride: usize, rects: &[(u32, u32, u32, u32)]) {
-        if !self.watching || rects.is_empty() {
+    /// After a present: notes its damage (x, y, w, h) and where the dragged window is
+    /// (`Engine::dragged_window`) in the framebuffer `fb`, and sends an update if the server
+    /// is not reading the copy, while it watches.
+    pub fn presented(
+        &mut self,
+        fb: &[u32],
+        stride: usize,
+        rects: &[(u32, u32, u32, u32)],
+        eng: &mut Engine,
+    ) {
+        if !self.watching {
+            return;
+        }
+        for &(x, y, w, h) in rects {
+            self.pending.add(Rect::new(x as i32, y as i32, w as i32, h as i32));
+        }
+        self.dragged = eng.dragged_window();
+        self.update(fb, stride, eng);
+    }
+
+    /// Writes what changed since the last update from `fb` into the copy and reports it: the
+    /// dragged window's rows that moved unchanged as a copy, the rest as damage. Only while
+    /// the server is not reading the copy ([`ToDesktop::Done`] ends a read); frames presented
+    /// meanwhile wait in `pending`, merged. `eng` must be in the state `fb` shows (the caller
+    /// waits for the next frame otherwise): while a window is dragged the copy is painted by
+    /// the engine, that window without its shadow, which would cost as much to send as the
+    /// window itself every frame; when the drag ends the window is sent with it again.
+    pub fn update(&mut self, fb: &[u32], stride: usize, eng: &mut Engine) {
+        if let (None, Some((id, _))) = (self.dragged, self.dragged_sent)
+            && let Some(b) = eng.window_bounds(id)
+        {
+            self.pending.add(b);
+        }
+        if !self.watching || self.reading || self.pending.is_empty() {
             return;
         }
         let (w, h) = (self.width, self.height);
-        let Some(dst) = self.copy.get_mut() else { return };
-        let mut out = Vec::with_capacity(rects.len());
-        for &(x, y, rw, rh) in rects {
-            let (x1, y1) = ((x + rw).min(w), (y + rh).min(h));
-            if x >= x1 || y >= y1 {
-                continue;
+        self.pending.clip_to(&Rect::new(0, 0, w as i32, h as i32));
+        let band = match (self.dragged, self.dragged_sent) {
+            (Some((id, now)), Some((was, then))) if id == was => {
+                let old = self.copy.get();
+                band(old, w as usize, fb, stride, (w, h), then, now)
             }
-            for row in y..y1 {
-                let s = row as usize * stride;
-                let d = row as usize * w as usize;
-                dst[d + x as usize..d + x1 as usize]
-                    .copy_from_slice(&fb[s + x as usize..s + x1 as usize]);
-            }
-            out.push((x as u16, y as u16, (x1 - x) as u16, (y1 - y) as u16));
+            _ => None,
+        };
+        let mut rects = Vec::new();
+        for r in self.pending.iter() {
+            let mut out = [Rect::EMPTY; 4];
+            let n = match band {
+                Some((b, _, _)) => subtract(*r, b, &mut out),
+                None => {
+                    out[0] = *r;
+                    1
+                }
+            };
+            rects.extend_from_slice(&out[..n]);
         }
-        if !out.is_empty() {
-            self.send(&ToServer::Damage(out), &mut Vec::new());
+        // Comparing costs a copy of the damage; past half the screen it is not worth it.
+        let area: usize = rects.iter().map(|r| r.w as usize * r.h as usize).sum();
+        let compare = !self.exact && area <= w as usize * h as usize / 2;
+        let mut old = core::mem::take(&mut self.old);
+        old.clear();
+        let Some(dst) = self.copy.get_mut() else { return };
+        let ww = w as usize;
+        if compare {
+            for r in &rects {
+                for row in r.y..r.bottom() {
+                    let d = row as usize * ww;
+                    old.extend_from_slice(&dst[d + r.x as usize..d + r.right() as usize]);
+                }
+            }
+        }
+        if let Some((id, _)) = self.dragged
+            && let Some(mut c) = Canvas::new(dst, w as i32, h as i32, ww)
+        {
+            eng.paint_without_shadow(&mut c, &self.pending, id);
+        } else {
+            for r in self.pending.iter() {
+                copy_rect(fb, stride, dst, ww, *r);
+            }
+        }
+        if let Some((b, _, _)) = band {
+            copy_rect(fb, stride, dst, ww, b);
+        }
+        let mut damage = Vec::new();
+        let mut at = 0;
+        for r in &rects {
+            if compare {
+                changed(&old[at..], dst, ww, *r, &mut damage);
+                at += r.w as usize * r.h as usize;
+            } else {
+                damage.push((r.x as u16, r.y as u16, r.w as u16, r.h as u16));
+            }
+        }
+        self.old = old;
+        if band.is_none() && damage.is_empty() {
+            // Nothing the server's client does not already show.
+            self.pending.clear();
+            self.dragged_sent = self.dragged;
+            return;
+        }
+        let sent = match band {
+            Some((b, dx, dy)) => self.send(
+                &ToServer::Copy {
+                    x: b.x as u16,
+                    y: b.y as u16,
+                    w: b.w as u16,
+                    h: b.h as u16,
+                    dx: dx as i16,
+                    dy: dy as i16,
+                },
+                &mut Vec::new(),
+            ),
+            None => true,
+        };
+        if sent && self.send(&ToServer::Damage(damage), &mut Vec::new()) {
+            self.reading = true;
+            self.pending.clear();
+            self.dragged_sent = self.dragged;
+            self.exact = false;
+        } else {
+            // Not sent (the queue is full): the copy has the pixels, the server does not
+            // know; all of it goes as damage in the next update, nothing as a copy.
+            if let Some((b, _, _)) = band {
+                self.pending.add(b);
+            }
+            self.dragged_sent = None;
+            self.exact = true;
         }
     }
 
@@ -205,6 +345,10 @@ impl Mirror {
             match ToDesktop::decode(&buf) {
                 Ok(ToDesktop::Watch(on)) => {
                     self.watching = on;
+                    self.pending.clear();
+                    self.reading = false;
+                    self.dragged_sent = None;
+                    self.exact = true;
                     if on {
                         out.push(Asked::Full);
                     }
@@ -220,10 +364,99 @@ impl Mirror {
                         .collect(),
                 )),
                 Ok(ToDesktop::SetClipboard(t)) => out.push(Asked::Clipboard(t)),
+                Ok(ToDesktop::Done) => {
+                    self.reading = false;
+                    out.push(Asked::Update);
+                }
                 Err(_) => println!("compositor: remote desktop server sent a bad message"),
             }
             hs.clear();
         }
         out
+    }
+}
+
+/// The band of `now`'s rows that moved unchanged from `then` (the copy `old`, `ow` pixels a
+/// row, holds the earlier frame; `fb`, `stride` a row, the new one): the area where it is now
+/// and how far it moved (`vibe_proto::mirror::moved_band`).
+fn band(
+    old: &[u32],
+    ow: usize,
+    fb: &[u32],
+    stride: usize,
+    screen: (u32, u32),
+    then: Rect,
+    now: Rect,
+) -> Option<(Rect, i32, i32)> {
+    let m = vibe_proto::mirror::moved_band(
+        (old, ow),
+        (fb, stride),
+        screen,
+        (then.x, then.y, then.w, then.h),
+        (now.x, now.y, now.w, now.h),
+        MIN_BAND_ROWS,
+    )?;
+    let ToServer::Copy { x, y, w, h, dx, dy } = m else { return None };
+    Some((Rect::new(x as i32, y as i32, w as i32, h as i32), dx as i32, dy as i32))
+}
+
+/// A band thinner than this is sent as damage (a copy saves little there).
+const MIN_BAND_ROWS: i32 = 16;
+
+/// `a` less `b`: up to four rectangles.
+fn subtract(a: Rect, b: Rect, out: &mut [Rect; 4]) -> usize {
+    let i = a.intersect(&b);
+    if i.is_empty() {
+        out[0] = a;
+        return 1;
+    }
+    let mut n = 0;
+    let mut put = |r: Rect| {
+        if !r.is_empty() {
+            out[n] = r;
+            n += 1;
+        }
+    };
+    put(Rect::new(a.x, a.y, a.w, i.y - a.y));
+    put(Rect::new(a.x, i.bottom(), a.w, a.bottom() - i.bottom()));
+    put(Rect::new(a.x, i.y, i.x - a.x, i.h));
+    put(Rect::new(i.right(), i.y, a.right() - i.right(), i.h));
+    n
+}
+
+/// Copies `r` of `fb` (`stride` pixels a row) into the copy `dst` (`w` a row).
+fn copy_rect(fb: &[u32], stride: usize, dst: &mut [u32], w: usize, r: Rect) {
+    for row in r.y..r.bottom() {
+        let (s, d) = (row as usize * stride, row as usize * w);
+        let (x0, x1) = (r.x as usize, r.right() as usize);
+        dst[d + x0..d + x1].copy_from_slice(&fb[s + x0..s + x1]);
+    }
+}
+
+/// Grid the comparison follows: the server's tiles, so a change costs one tile.
+const CELL: i32 = 64;
+
+/// The parts of `r` where the copy `new` (`w` pixels a row) differs from `old` (`r`'s pixels
+/// before, row after row), per grid cell and cut to the rows that differ, as damage.
+fn changed(old: &[u32], new: &[u32], w: usize, r: Rect, out: &mut Vec<(u16, u16, u16, u16)>) {
+    let mut cy = r.y - r.y.rem_euclid(CELL);
+    while cy < r.bottom() {
+        let mut cx = r.x - r.x.rem_euclid(CELL);
+        while cx < r.right() {
+            let p = r.intersect(&Rect::new(cx, cy, CELL, CELL));
+            let (x0, x1) = (p.x as usize, p.right() as usize);
+            let (ox0, ox1) = ((p.x - r.x) as usize, (p.right() - r.x) as usize);
+            let differs = |y: i32| {
+                let o = (y - r.y) as usize * r.w as usize;
+                let n = y as usize * w;
+                old[o + ox0..o + ox1] != new[n + x0..n + x1]
+            };
+            if let Some(top) = (p.y..p.bottom()).find(|&y| differs(y)) {
+                let bottom = (top..p.bottom()).rev().find(|&y| differs(y)).unwrap_or(top);
+                out.push((p.x as u16, top as u16, p.w as u16, (bottom - top + 1) as u16));
+            }
+            cx += CELL;
+        }
+        cy += CELL;
     }
 }

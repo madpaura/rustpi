@@ -408,6 +408,43 @@ impl Session {
         }
     }
 
+    /// Whether the client takes screen-to-screen copies ([`Session::send_copy`]).
+    pub fn can_copy(&self) -> bool {
+        self.phase == Phase::Active && self.caps.scrblt
+    }
+
+    /// The client copies `dst`'s size from `(sx, sy)` to `dst` (only if [`Session::can_copy`]).
+    pub fn send_copy(&mut self, dst: Rect, sx: u32, sy: u32) {
+        if self.can_copy() {
+            for p in update::scrblt(dst, sx, sy) {
+                self.out.extend_from_slice(&p);
+            }
+        }
+    }
+
+    /// The copy and the bitmaps of `damage` in one PDU, painted together by the client
+    /// ([`update::scrblt_and_bitmaps`]). False (nothing sent) when they do not fit one or the
+    /// client takes no copies.
+    pub fn send_copy_and_bitmaps(
+        &mut self,
+        frame: &Frame<'_>,
+        dst: Rect,
+        sx: u32,
+        sy: u32,
+        damage: &[Rect],
+    ) -> bool {
+        if !self.can_copy() {
+            return false;
+        }
+        match update::scrblt_and_bitmaps(frame, dst, sx, sy, damage, true) {
+            Some(p) => {
+                self.out.extend_from_slice(&p);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// A new pointer shape (premultiplied `0xAARRGGBB`, row-major `w x h`).
     pub fn send_pointer(&mut self, hot: (u16, u16), w: u16, h: u16, px: &[u32]) {
         if self.phase != Phase::Active {

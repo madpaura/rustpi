@@ -189,6 +189,18 @@ fn confirm_active() -> Vec<u8> {
     b.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
     cap(2, &b);
     cap(8, &[1, 0, 25, 0, 25, 0]);
+    // Order: as FreeRDP fills it, the screen-to-screen copy among others.
+    let mut o = vec![0u8; 20];
+    for v in [1u16, 20, 0, 1, 0, 0x002a] {
+        o.u16(v);
+    }
+    let mut support = [0u8; 32];
+    for i in [0, 1, 2, 8, 9, 10, 11] {
+        support[i] = 1;
+    }
+    o.extend_from_slice(&support);
+    o.extend_from_slice(&[0u8; 20]);
+    cap(3, &o);
     let mut m = Vec::new();
     m.u32(0x0040_0000);
     cap(26, &m);
@@ -199,7 +211,7 @@ fn confirm_active() -> Vec<u8> {
     body.u16(6);
     body.u16((caps.len() + 4) as u16);
     body.extend_from_slice(b"MSTSC\0");
-    body.u16(5);
+    body.u16(6);
     body.u16(0);
     body.extend_from_slice(&caps);
     let mut c = Vec::new();
@@ -721,4 +733,148 @@ fn rdpdr_handshake_refuses_devices() {
     assert_eq!(&out[1][4..8], &[9, 0, 0, 0]);
     // Truncated: an error, not a panic.
     assert!(d.message(&m[..m.len() - 3]).is_err());
+}
+
+#[test]
+fn planar_leaves_out_an_opaque_alpha_plane() {
+    let px = sample(64, 64, 1);
+    let c = planar::encode(64, 64, |x, y| px[(y * 64 + x) as usize]);
+    assert_eq!(c[0], 0x30, "RLE + no alpha");
+    assert_eq!(planar::decode(&c, 64, 64).unwrap(), px);
+    // One translucent pixel keeps the plane.
+    let mut t = px.clone();
+    t[100] = 0x80402010;
+    let c = planar::encode(64, 64, |x, y| t[(y * 64 + x) as usize]);
+    assert_eq!(c[0], 0x10);
+    assert_eq!(planar::decode(&c, 64, 64).unwrap(), t);
+}
+
+#[test]
+fn short_rows_are_padded_with_their_last_pixel() {
+    let px = sample(10, 5, 2);
+    let c = planar::encode_rows(12, 5, |y| &px[y as usize * 10..y as usize * 10 + 10]);
+    let back = planar::decode(&c, 12, 5).unwrap();
+    for y in 0..5 {
+        assert_eq!(&back[y * 12..y * 12 + 10], &px[y * 10..y * 10 + 10]);
+        assert_eq!(back[y * 12 + 11], px[y * 10 + 9]);
+    }
+}
+
+// ---- damage grid ----------------------------------------------------------------------------
+
+#[test]
+fn dirty_merges_on_the_tile_grid() {
+    use crate::update::{Dirty, Rect, TILE};
+    let mut d = Dirty::new(300, 200);
+    assert!(d.is_empty());
+    // A dragged window's frames: each its old and new places, all overlapping.
+    for i in 0..50 {
+        d.add(Rect { x: 10 + i, y: 20, w: 100, h: 50 });
+        d.add(Rect { x: 11 + i, y: 20, w: 100, h: 50 });
+    }
+    let v = d.take();
+    assert!(d.is_empty() && d.take().is_empty());
+    // Each changed pixel once, nothing outside the damage, no rectangle across the grid.
+    let mut seen = std::vec![0u8; 300 * 200];
+    for r in &v {
+        assert!(r.w <= TILE && r.h <= TILE && r.x / TILE == (r.x + r.w - 1) / TILE);
+        assert!(r.y / TILE == (r.y + r.h - 1) / TILE);
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                seen[(y * 300 + x) as usize] += 1;
+            }
+        }
+    }
+    for y in 0..200 {
+        for x in 0..300 {
+            let inside = (10..160).contains(&x) && (20..70).contains(&y);
+            assert_eq!(seen[(y * 300 + x) as usize], inside as u8, "({x}, {y})");
+        }
+    }
+    // Clipped to the screen; the whole screen; a resize forgets.
+    d.add(Rect { x: 290, y: 190, w: 100, h: 100 });
+    assert_eq!(
+        d.take(),
+        std::vec![Rect { x: 290, y: 190, w: 10, h: 2 }, Rect { x: 290, y: 192, w: 10, h: 8 }]
+    );
+    d.all();
+    let n: u32 = d.take().iter().map(|r| r.w * r.h).sum();
+    assert_eq!(n, 300 * 200);
+    d.add(Rect { x: 0, y: 0, w: 5, h: 5 });
+    d.resize(64, 64);
+    assert!(d.is_empty());
+}
+
+// ---- screen-to-screen copy ------------------------------------------------------------------
+
+#[test]
+fn a_client_that_takes_copies_gets_them() {
+    let (mut s, _) = connected(&[]);
+    assert!(s.can_copy());
+    s.send_copy(Rect { x: 110, y: 60, w: 400, h: 300 }, 100, 50);
+    // Fast-path header (one byte of length), orders update, one ScrBlt with every field.
+    let out = s.output();
+    assert_eq!(
+        out,
+        [
+            0x00, 23, 0x00, 18, 0, 1, 0, 0x09, 0x02, 0x7f, 110, 0, 60, 0, 0x90, 1, 44, 1, 0xcc,
+            100, 0, 50, 0
+        ]
+    );
+    // The Demand Active offered it too (FreeRDP drops orders a server does not list).
+    let mut s = Session::new(800, 600);
+    assert!(!s.can_copy());
+    s.send_copy(Rect { x: 0, y: 0, w: 8, h: 8 }, 1, 1);
+    assert!(s.output().is_empty());
+}
+
+#[test]
+fn waiting_damage_follows_a_copy() {
+    use crate::update::Dirty;
+    let mut d = Dirty::new(400, 300);
+    // Nothing waiting: nothing to move.
+    d.copied(Rect { x: 50, y: 50, w: 100, h: 100 }, 20, 10);
+    assert!(d.is_empty());
+    // A waiting area inside the source lands shifted (clipped to the destination), in
+    // another cell; it stays waiting where it was.
+    d.add(Rect { x: 100, y: 100, w: 10, h: 10 });
+    d.copied(Rect { x: 145, y: 100, w: 200, h: 200 }, 40, 40);
+    let mut got = d.take();
+    got.sort_by_key(|r| (r.y, r.x));
+    assert_eq!(
+        got,
+        vec![Rect { x: 100, y: 100, w: 10, h: 10 }, Rect { x: 145, y: 140, w: 5, h: 10 }]
+    );
+}
+
+#[test]
+fn a_copy_and_what_it_uncovered_travel_in_one_pdu() {
+    use crate::update::scrblt_and_bitmaps;
+    let px = sample(200, 100, 4);
+    let f = Frame { px: &px, width: 200, height: 100, stride: 200 };
+    let dst = Rect { x: 30, y: 20, w: 100, h: 50 };
+    let strip = [Rect { x: 20, y: 20, w: 10, h: 50 }];
+    let p = scrblt_and_bitmaps(&f, dst, 20, 20, &strip, true).expect("fits");
+    // Fast-path header with a two-byte length, then the orders update, then the bitmaps.
+    assert_eq!(p[0], 0x00);
+    assert_eq!(((p[1] as usize & 0x7f) << 8) | p[2] as usize, p.len());
+    assert_eq!(&p[3..6], &[0x00, 18, 0]);
+    assert_eq!(&p[6..10], &[1, 0, 0x09, 0x02]);
+    assert_eq!(p[24], 0x01, "bitmap update follows the order");
+    let n = u16::from_le_bytes([p[25], p[26]]) as usize;
+    assert_eq!(27 + n, p.len());
+    assert_eq!(&p[27..31], &[1, 0, 1, 0], "UPDATETYPE_BITMAP, one tile");
+    // Too much for one PDU (random pixels over the whole screen): nothing.
+    let mut x = 9u64;
+    let noise: Vec<u32> = (0..200 * 100)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u32 | 0xff00_0000
+        })
+        .collect();
+    let f = Frame { px: &noise, width: 200, height: 100, stride: 200 };
+    let all = [Rect { x: 0, y: 0, w: 200, h: 100 }];
+    assert!(scrblt_and_bitmaps(&f, dst, 20, 20, &all, true).is_none());
 }

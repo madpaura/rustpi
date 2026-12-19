@@ -30,6 +30,8 @@ struct Ctx<'a> {
     focus: Option<u32>,
     /// Animating windows are on the display's planes, not drawn here.
     anim_planes: bool,
+    /// A window drawn without its shadow ([`Engine::paint_without_shadow`]).
+    no_shadow: Option<u32>,
 }
 
 struct Scene<'a> {
@@ -156,7 +158,11 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
         let d = w.decor(ctx.look);
         let blur = ctx.look.px(SHADOW_BLUR_IDLE);
         let mask = ctx.shadows.get(d.radius as f32, blur);
-        if dst.w >= mask.min_size() && dst.h >= mask.min_size() && w.mode != crate::Mode::Fullscreen {
+        if dst.w >= mask.min_size()
+            && dst.h >= mask.min_size()
+            && w.mode != crate::Mode::Fullscreen
+            && ctx.no_shadow != Some(w.id)
+        {
             c.draw_shadow(mask, dst.translate(0, ctx.look.px(SHADOW_OFF_IDLE)), ctx.look.shadow_idle.fade(op));
         }
         let src = if dst.size() == w.frame.size() { w.snap.as_ref() } else { w.scaled.as_ref() };
@@ -167,7 +173,7 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
         return;
     }
     let d = w.decor(ctx.look);
-    if w.mode != crate::Mode::Fullscreen {
+    if w.mode != crate::Mode::Fullscreen && ctx.no_shadow != Some(w.id) {
         let focused = ctx.focus == Some(w.id);
         let (blur, off, col) = if focused {
             (SHADOW_BLUR_FOCUS, SHADOW_OFF_FOCUS, ctx.look.shadow_focus)
@@ -429,6 +435,19 @@ impl Engine {
     }
 
     pub(crate) fn compose(&mut self, target: &mut Canvas<'_>, damage: &Region) {
+        self.compose_with(target, damage, None);
+    }
+
+    /// Paints `region` of the scene as it is into `target` (screen-sized), window `win`
+    /// without its shadow, with no other effect (no animation step, no frame callbacks, no
+    /// damage taken). For a remote viewer's copy of the screen while `win` is dragged: its
+    /// soft shadow cannot be moved like the window, so it would be sent again every frame.
+    pub fn paint_without_shadow(&mut self, target: &mut Canvas<'_>, region: &Region, win: u32) {
+        self.prepare();
+        self.compose_with(target, region, Some(win));
+    }
+
+    fn compose_with(&mut self, target: &mut Canvas<'_>, damage: &Region, no_shadow: Option<u32>) {
         if damage.is_empty() {
             return;
         }
@@ -457,6 +476,7 @@ impl Engine {
             now: self.now,
             focus: self.focus,
             anim_planes: self.anim_planes,
+            no_shadow,
         };
         for r in damage.iter() {
             compose_rect(target, &mut ctx, &scene, *r, 0);

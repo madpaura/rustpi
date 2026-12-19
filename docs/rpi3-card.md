@@ -29,6 +29,7 @@ deftheme=dark wallpaper=rustpi bootanim data=mmc0p2 bt=on
 | `deftheme=dark`, `wallpaper=rustpi`, `bootanim` | the RustPi look; the theme is only a default (Settings wins). |
 | `theme=light`, `kbd=fr`, `tz=330`, `scale=150`, `res=1280x720` | force a setting for this boot only (normally set in Settings). |
 | `net=off` | no network. |
+| `tcptx=256` | every TCP connection's send buffer in KiB (16..4096, default 64). |
 
 `config.txt` is the firmware's: `gpu_mem=128` leaves the video decoder room for 1080p; keep
 `arm_64bit=1`, `kernel_address=0x200000`, `initramfs system.img followkernel` and

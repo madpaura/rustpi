@@ -743,6 +743,12 @@ impl Compositor {
             }
         }
         if self.rects.is_empty() {
+            // An update the remote desktop server let through while this frame was due
+            // waits for nothing more.
+            let stride = self.fb.stride();
+            if let Some(m) = self.mirror.as_mut() {
+                m.update(self.fb.pixels(), stride, &mut self.eng);
+            }
             return true;
         }
         if let Some(p) = &mut self.theme_probe
@@ -760,7 +766,7 @@ impl Compositor {
             let rs: Vec<(u32, u32, u32, u32)> =
                 self.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
             let stride = self.fb.stride();
-            m.presented(self.fb.pixels(), stride, &rs);
+            m.presented(self.fb.pixels(), stride, &rs, &mut self.eng);
             let (text, seq) = self.eng.clipboard();
             m.clipboard(text, seq);
         }
@@ -1633,10 +1639,20 @@ impl Compositor {
                 mirror::Asked::Full => {
                     let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());
                     if let Some(m) = self.mirror.as_mut() {
-                        m.presented(self.fb.pixels(), stride, &[(0, 0, w, h)]);
+                        m.presented(self.fb.pixels(), stride, &[(0, 0, w, h)], &mut self.eng);
                     }
                     let kind = self.eng.cursor();
                     self.upload_cursor(kind);
+                }
+                mirror::Asked::Update => {
+                    // With a frame on its way the engine is ahead of the framebuffer: that
+                    // frame's present sends the update.
+                    let stride = self.fb.stride();
+                    if let Some(m) = self.mirror.as_mut()
+                        && !self.eng.wants_frame()
+                    {
+                        m.update(self.fb.pixels(), stride, &mut self.eng);
+                    }
                 }
                 mirror::Asked::Input(evs) => {
                     let (_, now) = self.now();
