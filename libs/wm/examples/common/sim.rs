@@ -547,6 +547,9 @@ pub struct Sim {
     pub prefix: String,
     pub shots: usize,
     pub dark: bool,
+    /// Screens besides the primary one (`fb`): where each sits in the desktop and its pixels.
+    /// [`Sim::set_outputs`] places them; frames then go to every screen.
+    pub extra: Vec<(vibe_gfx::Rect, Surface<'static>)>,
 }
 
 pub fn demo_apps() -> Vec<AppEntry> {
@@ -582,7 +585,14 @@ impl Sim {
             prefix: String::new(),
             shots: 0,
             dark,
+            extra: Vec::new(),
         }
+    }
+
+    /// Adds screens beside the primary one (desktop coordinates), each with its own pixels.
+    pub fn set_outputs(&mut self, others: &[vibe_gfx::Rect]) {
+        self.eng.set_outputs(others);
+        self.extra = others.iter().map(|r| (*r, Surface::new(r.w, r.h))).collect();
     }
 
     /// Starts a client running `app` (slow if `delay_ms > 0`). Returns its index.
@@ -675,7 +685,16 @@ impl Sim {
     pub fn frame(&mut self) {
         self.eng.tick(self.now);
         if self.eng.frame_due(self.now) {
-            let d = self.eng.render(self.now, &mut self.fb.canvas());
+            let d = if self.extra.is_empty() {
+                self.eng.render(self.now, &mut self.fb.canvas())
+            } else {
+                let mut targets = vec![self.fb.canvas()];
+                for (r, surf) in &mut self.extra {
+                    let (w, h, st) = (surf.width(), surf.height(), surf.width() as usize);
+                    targets.push(vibe_gfx::Canvas::new_at(surf.pixels_mut(), w, h, st, r.x, r.y).unwrap());
+                }
+                self.eng.render_outputs(self.now, &mut targets)
+            };
             if std::env::var_os("SIM_TRACE").is_some() {
                 eprintln!("t={} damage={:?} focus={:?}", self.now, d.rects(), self.eng.focused());
                 for w in self.eng.windows() {
@@ -690,6 +709,18 @@ impl Sim {
     }
 
     pub fn verify(&mut self) {
+        for k in 0..self.extra.len() {
+            let r = self.extra[k].0;
+            let mut full = Surface::new(r.w, r.h);
+            let (w, h, st) = (full.width(), full.height(), full.width() as usize);
+            self.eng.render_full(&mut vibe_gfx::Canvas::new_at(full.pixels_mut(), w, h, st, r.x, r.y).unwrap());
+            if full.pixels() != self.extra[k].1.pixels() {
+                let dir = std::env::temp_dir();
+                let _ = png::write_surface(dir.join("vibe-wm-screen-incremental.png"), &self.extra[k].1);
+                let _ = png::write_surface(dir.join("vibe-wm-screen-full.png"), &full);
+                panic!("{}: screen {} at {:?}: incremental frame differs from full repaint (check {}), see {:?}", self.prefix, k + 1, r, self.checks, dir);
+            }
+        }
         let size = self.fb.size();
         let mut full = Surface::new(size.w, size.h);
         self.eng.render_full(&mut full.canvas());

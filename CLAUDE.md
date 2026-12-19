@@ -77,8 +77,17 @@ libs/vdec/     vibe-vdec     Amlogic G12A/SM1 hardware video decoder, H.264 on V
                              a flush that keeps the picture buffers (`stop_keeping`/`open_with`).
                              The kernel's `drivers/meson_vdec/` is the Banana Pi's decoder with it
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
-                             patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT (the kernel's
-                             `kernel/src/drivers/bt/` drives the Raspberry Pi 3's BCM43430A1 with it, `bt=on`)
+                             patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT; classic Bluetooth
+                             (`classic`: inquiry, paging, Secure Simple Pairing, link policy and sniff; `chan`:
+                             L2CAP dynamic channels; `sdp`; `avdtp`: the A2DP source's signalling and media
+                             packets); the kernel's `kernel/src/drivers/bt/` drives the Pi 3's BCM43430A1 and
+                             the Pi 4's CYW43455 with it, `bt=on`
+libs/sbc/      vibe-sbc      SBC, the A2DP codec (pure library, f32, no alloc): encoder and decoder, mSBC; every
+                             frame checked against ffmpeg (`cargo test -p vibe-sbc -- --ignored`)
+libs/rdp/      vibe-rdp      RDP server protocol (pure library): X.224/MCS/GCC (TLS only, no NLA), licensing,
+                             capabilities, fast-path input and bitmap updates, planar compression (bottom-up rows,
+                             checked against FreeRDP), the clipboard (`clip`), sound (`sound`: rdpsnd), the device
+                             channel's handshake (`rdpdr`), `rdpd.conf` and its PBKDF2 password hash (`conf`)
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and
@@ -139,8 +148,9 @@ libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII hand
                              (`session`), the line editor (`lineedit`), the version shown to people
                              (`version!`: the release number and the git commit xtask passes in
                              `VIBEOS_GIT`; `VIBEOS`: the upstream vibeOS release, credited in About), service control with init
-                             (`initctl`: client, sshd's reporter, and the manager init runs), sound output on the
-                             Pi (`audio`: the firmware's `AUDS` VCHIQ service, paced by its completions), the
+                             (`initctl`: client, sshd's reporter, and the manager init runs), sound output
+                             (`audio`: the Pi's firmware `AUDS` VCHIQ service, paced by its completions, or
+                             `btaudio`: SBC to the kernel's A2DP output, or `remoteaudio`: PCM to rdpd), the
                              VideoCore's codecs through MMAL (`vcodec`: H.264/JPEG encoders, `decode_jpeg`; needs
                              `MEDIA`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
@@ -159,7 +169,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              `/data/hevc`, capability `media`; GPL: links vibe-hevc-rpi),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
-                             agent), sshd (the SSH server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
+                             agent), sshd (the SSH server), rdpd (the remote desktop server), tests, gfxdemo, benchmarks (`bench`: cpu, mem, sys,
                              disk, net with `--peer` to `cargo xtask bench-peer`, crypto, gfx = `simdbench`; one
                              `GROUP NAME VALUE UNIT` line per result, or `--progress` tab-separated records for a
                              program; the `benchmark` app, launcher "Benchmark", runs it and shows it live);
@@ -185,7 +195,7 @@ firmware/amlogic/            the Amlogic video decoder's H.264 microcode (see ru
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `fat`, `usb`, `mmc`, `gmac`, `vpu`, `vdec`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
-`tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`, `hevc-rpi`) never make syscalls: OS glue feeds them events and time.
+`tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`, `hevc-rpi`, `bt`, `sbc`, `rdp`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -297,7 +307,25 @@ only on context switch between user threads.
   `simple-framebuffer` node, else QEMU `ramfb` (through `fw_cfg`), else headless;
   `display=virtio|meson|simplefb|ramfb|none` forces one (`meson` still falls back to `simplefb`). The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
-  firmware one has a fixed mode.
+  firmware one has a fixed mode. **Several screens** (up to `display::MAX_DISPLAYS`, 4): the first is the
+  display, the others `display::register_extra`; each is its own `Display` object, reached from any display
+  handle by `DISPLAY_OUTPUT` (113: handle, index -> a handle with the same rights; `NOT_FOUND` past the last;
+  `vibe_rt::display::Display::output`). virtio-gpu gives one per enabled scanout (`gpuoutputs=N` forces the
+  first N; `cargo xtask run --outputs N`, screenshot scripts' `shothead N FILE`); the Pi 4's second HDMI port
+  is a second HVS instance (`bcm2835_hvs::register_second`: the firmware's display 1, its own channel,
+  PixelValve, list slots, EDID and timing, no video planes; `max_framebuffers=2` in the card's config.txt;
+  `hdmi1=off`; experimental, not yet seen on a board, its scanout charged to the first screen's video budget).
+  The compositor (`Screen` in `user/compositor`) extends the desktop over them (the engine's
+  `Engine::set_outputs`: rectangles in desktop coordinates, the primary at the origin; panel, dock and
+  launcher on the primary; windows maximize on the screen they are on; the pointer never leaves the screens;
+  the shared edge does not snap; `render_outputs` draws each screen through `Canvas::new_at`) or mirrors
+  the primary onto them (scaled to fit, nearest pixel), as the desktop settings say (`Settings::mirror`,
+  `Settings::screen_side`: right/left/above/below; keys `mirror_screens`, `screen_side`; Settings -> Display
+  shows them with more than one screen, `Settings::screens`). With several screens the kernel does not track
+  the cursor: the compositor moves it and shows it on the screen under the pointer. The wallpaper is the
+  primary's picture, its edge pixels stretched where another screen is larger; videos show on the primary's
+  planes only. 4K: the EDID table has 2560x1440 and 3840x2160 at 30 and 60 Hz; the Pi 4's first port does 4K60
+  (`hdmi_enable_4kp60=1`), its second 340 MHz (4K30).
 - The Amlogic boards' H.264 decoder (`kernel/src/drivers/meson_vdec/` on `vibe-vdec`; `amlogic,sm1-vdec`, VDEC_1
   with Amlogic's firmware from `/lib/firmware/meson/vdec/g12a_h264.bin`): the late-init stage `meson-vdec` (after
   `proc`) reserves the media pool (`mm/media.rs`: 64 MiB of contiguous RAM below 4 GiB taken from applications at
@@ -383,7 +411,17 @@ userspace).
   checked by `vibe_abi::hevc::check`: a whitelist, the bitstream named by an offset into a `VC_BUFFER`,
   bounded) and `VC_BUFFER` pictures (SAND columns + motion vectors, sizes checked against the picture);
   the kernel supplies every physical address and owns the intermediate buffers; blocks until phase 2 ends.
-  `VideoDecoder` (`VDEC_OPEN`..`VDEC_CONTROL`, syscalls 189..=194, `kernel/src/object/vdec.rs`, model in
+  `BtAudio` (`BT_AUDIO_OPEN`..`BT_AUDIO_CONTROL`, 189..=192, `kernel/src/drivers/bt/audio.rs`; needs `MEDIA`;
+  one handle at a time): the connected A2DP headset or speaker. The program writes whole SBC frames of the
+  stream's configuration (`BtAudioInfo::generation`) into a bounded queue; the Bluetooth host thread
+  (`bt/a2dp.rs`) sends them at the stream's own clock, starts the stream on `PLAY` and suspends it on
+  `PAUSE`. While sound is wanted the link's policy forbids sniff mode and a link already in sniff is asked
+  to leave it (a headset puts an idle link in sniff; the controller then frees ACL buffers only at the
+  sniff anchors and the sound stalls). Classic links have their own ACL credits (`hci.rs`). A device that
+  advertises LE at a public address without "BR/EDR not supported" and without the HID service is paired
+  on its classic side, as is one whose LE pairing finds no HID service (dual-mode earbuds: LE is their
+  Fast Pair face, audio is classic).
+  `VideoDecoder` (`VDEC_OPEN`..`VDEC_CONTROL`, syscalls 193..=198, `kernel/src/object/vdec.rs`, model in
   `vibe_abi::vdec`, userspace `vibe_rt::vdec`): an H.264 session on the Amlogic boards' decoder, needs a
   resource with `MEDIA`, one at a time (`BUSY`; `UNSUPPORTED` without a decoder). A kernel thread per session
   drives `meson_vdec` (interrupts and the client's requests wake it; a timer only while the decoder needs
@@ -491,7 +529,8 @@ userspace).
   dropped. The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
   Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
-  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`.
+  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`; `tcptx=KiB` sets every TCP
+  connection's send buffer (16..=4096, default 64).
   DHCP (`vibe_net::dhcp`): retransmissions a second apart for the first 10 s after link-up (a fresh link passed no frame
   for 4.5 to 7 s on the Banana Pi bench), then RFC 2131's back-off (4 s doubling to 64 s, each ±1 s); nothing is sent without a
   link; at link-up the exchange starts over at once (new transaction id, back-off reset) and a lease still running is
@@ -590,11 +629,16 @@ userspace).
   the RustPi card: 1080p takes ~30 MiB, 720p ~16) limits the decoders: the app asks it (`GCMD`
   `get_mem reloc`) and refuses a video that would not fit, since a starved decoder blocks the
   firmware's media service until a reboot.
-- **Sound** settings (`Settings::sound_output`: automatic/headphone jack/HDMI, `Settings::volume` in
+- **Sound** settings (`Settings::sound_output`: automatic/headphone jack/HDMI/Bluetooth/remote desktop,
+  `vibe_proto::SOUND_*`, `Settings::volume` in
   percent; `Setting::SoundOutput`/`Setting::Volume`, keys `sound_output`/`volume` in desktop.conf) are
   desktop settings like the theme: Settings -> Sound sets them, the Video app follows them live (and
   changes them: O cycles the output, up/down the volume). `vibe_rt::audio::volume_centi_db` is the curve
-  (60 log10(p/100) dB).
+  (60 log10(p/100) dB). Bluetooth and remote desktop fall back to the firmware's output when there
+  is no headset or no client with sound. Remote desktop: `vibe_app` asks the compositor for a connector
+  (`Request::RemoteAudio`, answered by `Event::RemoteAudio` with a channel end; the compositor hands the
+  other end to rdpd, `mirror::ToServer::AudioClient`); `vibe_rt::remoteaudio::RemoteOut` opens a stream
+  on it and paces itself (150 ms ahead at most); rdpd plays the newest stream.
 - **Benchmark app** (`user/benchmark`: the record reader, run model, saved results and table
   are a host-tested library, `cargo test -p benchmark`): runs `/bin/bench --progress` in a session
   (Stop is its Ctrl-C: it stops between steps, within about a second, and removes its disk files),
@@ -894,6 +938,24 @@ userspace).
   capability only gates applying settings now. Removing a key does not end sessions already open with it.
   From the host: `cargo xtask run --ssh --ssh-key FILE.pub`, then `ssh -p 2222 vibe@127.0.0.1` (OpenSSH 10
   prints a post-quantum warning: `-o WarnWeakCrypto=no`).
+- **Remote desktop** (`/bin/rdpd` on the pure `vibe-rdp`; user guide `docs/remote-desktop.md`): off by default;
+  `/data/etc/rdpd.conf` (`enabled = yes`, `password = pbkdf2-sha256$...`: never the password itself; no
+  password, no login), written by Settings -> Remote Login, which then sends `Request::ReloadRemoteDesktop`
+  (any client may: it only applies the file). The compositor starts rdpd with the private desktop-mirror
+  channel (`vibe_proto::mirror`: a read-only screen copy and its damage, evdev input back, cursor shape,
+  clipboard text both ways, sound connectors) and stops it by closing the channel. Port 3389, one client
+  at a time, TLS 1.3 only (Windows 11 and FreeRDP; not Windows 10's TLS 1.2), no NLA, no standard RDP
+  security; self-signed P-256 certificate in `/data/etc/rdp/`, its SHA-256 shown in Settings and logged.
+  The client gets a mirror of the screen (no resize); a client sending no password (Windows) gets rdpd's own
+  login screen. The mirror's handshake: the compositor writes the screen copy only while rdpd is
+  not reading it (rdpd says `ToDesktop::Done` when idle; damage meanwhile waits in the compositor);
+  a window being dragged arrives as `ToServer::Copy` (the band that moved, `mirror::moved_band`;
+  the side columns of its translucent border left out) sent as a ScrBlt order in one fast-path PDU
+  with the bitmaps it uncovered, its shadow left out of the copy until the drop
+  (`Engine::paint_without_shadow`), and the compositor compares the rest with the copy's old
+  pixels per 64×64 cell so only changed tiles go. Not sent: videos on the display's video planes (the client sees that area empty: sending
+  them needs H.264 over RDPGFX, which Ubuntu's FreeRDP lacks). Sound needs the client's audio on
+  (Remmina: Audio output mode Local).
 
 ## Build, run, test
 
@@ -901,7 +963,7 @@ userspace).
 cargo xtask build            # build kernel (+ userland + image when they exist)
 cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN,
                              # --res 1920x1200, --scale 150, --mouse: a relative mouse as well,
-                             # moved by screenshot scripts' `rmove DX DY`,
+                             # moved by screenshot scripts' `rmove DX DY`, --outputs 2: two screens,
                              # --no-net, --hostfwd tcp::8080-:80)
 cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail

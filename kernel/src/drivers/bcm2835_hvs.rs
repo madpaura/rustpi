@@ -29,9 +29,16 @@
 //!   takes line memory (48 K words in all, handed out from the top plane down; the ones that do
 //!   not fit are left out); one Mitchell-Netravali filter kernel sits in list memory.
 //!
-//! Display lists: three slots in HVS list memory far from the firmware's (which sits near word
-//! 0x664); each update fills a slot that is neither the one the HVS is using nor the one already
-//! asked for, then points the channel at it. The screen plane's words are those the firmware
+//! * **Second screen** (Pi 4): a monitor on HDMI 1 is the firmware's display 1. The firmware is
+//!   asked to drive it (a framebuffer of its size, `SET_DISPLAY_NUM`, kept: the port goes dark
+//!   without one) and a second instance takes over that channel and PixelValve as the first
+//!   does, with its own small list slots, its EDID and timing as display 1, and no video planes
+//!   (`hdmi1=off` leaves it alone). Experimental: written from the firmware interface, not yet
+//!   seen on a board.
+//!
+//! Display lists: three slots per screen in HVS list memory far from the firmware's (which sits
+//! near word 0x664); each update fills a slot that is neither the one the HVS is using nor the
+//! one already asked for, then points the channel at it. The screen plane's words are those the firmware
 //! uses for its own framebuffer on this board (format, pixel order, alpha); the cursor plane is
 //! a copy with per-pixel premultiplied alpha. No enabled channel of the screen's size and the
 //! driver stays out of the way: a plain firmware framebuffer is used. `hvs=off` does the same.
@@ -39,7 +46,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use super::display::{
@@ -69,11 +76,15 @@ const fn dispctrl(chan: usize) -> usize {
 const DISPCTRL_ENABLE: u32 = 1 << 31;
 
 /// Our three lists: word offsets in list memory (well above the firmware's, near 0x664), and
-/// their size: the screen, the cursor and the end (15 words) and about 400 words of planes (a
+/// their size: the screen, the cursor and the end (17 words) and about 340 words of planes (a
 /// scaled video takes up to 32, an animating window's strip about 10).
 const SLOT_BASE: u32 = 0xb00;
-const SLOT_WORDS: u32 = 420;
+const SLOT_WORDS: u32 = 360;
 const SLOTS: usize = 3;
+/// The second screen's three lists, after the filter kernel: the screen, the cursor and the
+/// end, with room to spare (no video planes there). They end below word 4096.
+const SLOT_BASE_2: u32 = 0xf48;
+const SLOT_WORDS_2: u32 = 56;
 
 /// Plane control word 0 and position word 2 fields.
 const CTL0_END: u32 = 1 << 31;
@@ -127,6 +138,8 @@ mod gen5 {
 /// Room for the biggest screen plane (the HVS5's).
 const SCREEN_WORDS_MAX: usize = 8;
 
+/// The Pi 4's second HDMI port: HDMI 1.4's 340 MHz (4K at 30 Hz, never 60).
+const HDMI1_MAX_KHZ: u32 = 340_000;
 /// PixelValve control: enabled.
 const PV_CONTROL: usize = 0x00;
 const PV_CONTROL_EN: u32 = 1 << 0;
@@ -146,7 +159,11 @@ const MAX_MISSED: usize = 16;
 
 const CURSOR_BYTES: usize = (CURSOR_SIZE * CURSOR_SIZE * 4) as usize;
 
-static HVS: Once<&'static Hvs> = Once::new();
+/// The instance per firmware display (0: the screen; 1: the Pi 4's second HDMI port).
+static HVS: [Once<&'static Hvs>; 2] = [Once::new(), Once::new()];
+/// The HVS channel each instance drives (`usize::MAX`: none), so a size search never takes
+/// the other screen's channel.
+static CLAIMED: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX)];
 
 /// What the screen shows and what is in flight. Under a spinlock taken in IRQ context too.
 struct State {
@@ -196,6 +213,12 @@ struct Cursor {
 }
 
 pub struct Hvs {
+    /// The firmware's display number (EDID, timing), the HDMI port, and this instance's list
+    /// slots in list memory.
+    display: u32,
+    port: u8,
+    slot_base: u32,
+    slot_words: u32,
     hvs: MmioRegion,
     /// The Pi 4's HVS5 (plane layout, list memory, channel size), and where its list memory
     /// starts.
@@ -236,10 +259,10 @@ pub fn register(mode: ModeInfo) -> bool {
         info!("hvs: off (hvs=off): plain firmware framebuffer");
         return false;
     }
-    match Hvs::new(mode) {
+    match Hvs::new(0, mode) {
         Ok(h) => {
             let h: &'static Hvs = crate::drivers::virtio::leak(h);
-            let _ = HVS.set(h);
+            let _ = HVS[0].set(h);
             display::register(h)
         }
         Err(why) => {
@@ -249,16 +272,72 @@ pub fn register(mode: ModeInfo) -> bool {
     }
 }
 
-/// The enabled HVS channel showing `w x h` (the firmware may take a moment after a timing
-/// change: look for a second).
-fn find_channel(hvs: &MmioRegion, w: u32, h: u32, hvs5: bool) -> Option<usize> {
+/// The Pi 4's second HDMI port, after [`register`] took the first: when the firmware sees a
+/// second display, it is asked to drive it and a second instance takes that channel over,
+/// registered as another display. Nothing happens on the Pi 3 (one port), with one monitor,
+/// or with `hdmi1=off`.
+pub fn register_second() {
+    let Some(first) = HVS[0].get() else {
+        return;
+    };
+    if !first.hvs5 {
+        return;
+    }
+    if bootargs::value("hdmi1") == Some("off") {
+        info!("hvs: second HDMI port left alone (hdmi1=off)");
+        return;
+    }
+    let n = super::bcm2835_fb::display_count();
+    if n < 2 {
+        return;
+    }
+    let Some((w, h)) = super::bcm2835_fb::display_size(1) else {
+        info!("hvs: the firmware reports {} displays, display 1 has no size", n);
+        return;
+    };
+    let mode = ModeInfo {
+        width: w,
+        height: h,
+        stride: w * 4,
+        format: PixelFormat::Xrgb8888,
+    };
+    // The firmware may already run it (its boot screen); else it is asked to.
+    let hvs5 = first.hvs5;
+    if find_channel(&first.hvs, w, h, hvs5, CLAIMED[0].load(Ordering::Relaxed), 5).is_none()
+        && !super::bcm2835_fb::wake_display(1, w, h)
+    {
+        warn!("hvs: display 1 ({}x{}): the firmware would not drive it", w, h);
+        return;
+    }
+    match Hvs::new(1, mode) {
+        Ok(h) => {
+            let h: &'static Hvs = crate::drivers::virtio::leak(h);
+            let _ = HVS[1].set(h);
+            if !display::register_extra(h) {
+                warn!("hvs: display 1: no room for another display");
+            }
+        }
+        Err(why) => warn!("hvs: display 1 ({}x{}) not used: {}", w, h, why),
+    }
+}
+
+/// The enabled HVS channel showing `w x h`, other than `avoid` (the other screen's), checked
+/// `tries` times 20 ms apart (the firmware may take a moment after a timing change).
+fn find_channel(
+    hvs: &MmioRegion,
+    w: u32,
+    h: u32,
+    hvs5: bool,
+    avoid: usize,
+    tries: u32,
+) -> Option<usize> {
     let (size, mask) = if hvs5 {
         ((w << 16) | h, 0x1fff_0fff)
     } else {
         ((w << 12) | h, 0x00ff_ffff)
     };
-    for _ in 0..50 {
-        if let Some(c) = (0..3).find(|&c| {
+    for _ in 0..tries {
+        if let Some(c) = (0..3).filter(|&c| c != avoid).find(|&c| {
             let ctrl = hvs.read32(dispctrl(c));
             ctrl & DISPCTRL_ENABLE != 0 && ctrl & mask == size
         }) {
@@ -318,21 +397,27 @@ fn hvs_node<'a>(fdt: &'a vibe_fdt::Fdt<'a>) -> Option<dtb::Node<'a>> {
         .or_else(|| fdt.find_compatible("brcm,bcm2711-hvs").next())
 }
 
-/// The PixelValve that runs the screen and its interrupt: the Pi 3's PixelValve 2 (HDMI);
-/// on the Pi 4 the enabled one of PixelValve 2 (HDMI0) and 4 (HDMI1) whose active size is
-/// the screen's.
+/// The PixelValve that runs the screen, its interrupt and its HDMI port: the Pi 3's
+/// PixelValve 2 (HDMI); on the Pi 4 the enabled one of PixelValve 2 (HDMI0) and 4 (HDMI1)
+/// whose active size is the screen's, other than the port `skip` (the first screen's, when
+/// looking for the second).
 fn find_pixelvalve(
     fdt: &vibe_fdt::Fdt<'_>,
     hvs5: bool,
     w: u32,
     h: u32,
-) -> Result<(MmioRegion, dtb::IrqSpec), &'static str> {
+    skip: Option<u8>,
+) -> Result<(MmioRegion, dtb::IrqSpec, u8), &'static str> {
     let names: &[&str] = if hvs5 {
         &["brcm,bcm2711-pixelvalve2", "brcm,bcm2711-pixelvalve4"]
     } else {
         &["brcm,bcm2835-pixelvalve2"]
     };
     for name in names {
+        let port = u8::from(hvs5 && name.ends_with('4'));
+        if skip == Some(port) {
+            continue;
+        }
         let Some(node) = fdt.find_compatible(name).next() else {
             continue;
         };
@@ -344,12 +429,11 @@ fn find_pixelvalve(
         };
         let pv = crate::mm::ioremap(pa as usize, 0x100).map_err(|_| "cannot map PixelValve")?;
         if !hvs5 || (pv.read32(PV_CONTROL) & PV_CONTROL_EN != 0 && pv_shows(&pv, w, h, hvs5)) {
-            if hvs5 {
+            if hvs5 && skip.is_none() {
                 // Which HDMI port the screen is on: where the sound goes (`vibe_rt::audio`).
-                let port = if name.ends_with('4') { "1" } else { "0" };
-                crate::hwinfo::set("display.hdmi_port", port);
+                crate::hwinfo::set("display.hdmi_port", if port == 1 { "1" } else { "0" });
             }
-            return Ok((pv, irq));
+            return Ok((pv, irq, port));
         }
     }
     Err("no PixelValve running the screen")
@@ -378,7 +462,12 @@ fn ram_buffers(mode: ModeInfo) -> Option<([Framebuffer; 2], [u32; 2])> {
 }
 
 impl Hvs {
-    fn new(mode: ModeInfo) -> Result<Hvs, &'static str> {
+    /// Takes over firmware display `display`'s channel (0: the screen; 1: the second HDMI
+    /// port, after display 0's instance exists) at `mode`.
+    fn new(display: u32, mode: ModeInfo) -> Result<Hvs, &'static str> {
+        let second = display != 0;
+        let other = CLAIMED[usize::from(!second)].load(Ordering::Relaxed);
+        let skip = if second { HVS[0].get().map(|h| h.port) } else { None };
         let fdt = dtb::get();
         // `status` deliberately not checked: the firmware's tree says "disabled" for the HVS
         // and PixelValve 2 (they are Linux's vc4 driver's to take; the firmware drives the
@@ -392,8 +481,8 @@ impl Hvs {
             .ok_or("HVS without reg")?;
         let hvs = crate::mm::ioremap(hvs_pa as usize, dlist + DLIST_WORDS as usize * 4)
             .map_err(|_| "cannot map the HVS")?;
-        let (pv, pv_irq) = find_pixelvalve(fdt, hvs5, mode.width, mode.height)?;
-        let chan = find_channel(&hvs, mode.width, mode.height, hvs5)
+        let (pv, pv_irq, port) = find_pixelvalve(fdt, hvs5, mode.width, mode.height, skip)?;
+        let chan = find_channel(&hvs, mode.width, mode.height, hvs5, other, 50)
             .ok_or("no enabled HVS channel of the screen's size")?;
         let plane = screen_plane(mode, hvs5);
 
@@ -420,8 +509,13 @@ impl Hvs {
 
         // What the monitor and the link take: the table's modes the EDID names, within the
         // firmware's pixel clock limit, plus the boot mode (the monitor shows it).
-        let blocks = super::bcm2835_fb::edid_blocks();
-        let max_khz = super::bcm2835_fb::max_pixel_clock_khz();
+        let blocks = super::bcm2835_fb::edid_blocks_of(display);
+        // The Pi 4's second port is HDMI 1.4 (340 MHz: 4K at 30 Hz at most) whatever the
+        // firmware reports for the first.
+        let max_khz = match super::bcm2835_fb::max_pixel_clock_khz() {
+            k if hvs5 && port == 1 => k.min(HDMI1_MAX_KHZ),
+            k => k,
+        };
         let boot = edid::STANDARD
             .iter()
             .find(|t| (t.width as u32, t.height as u32) == (mode.width, mode.height))
@@ -437,7 +531,16 @@ impl Hvs {
             modes.sort_by_key(|t| (t.width as u32 * t.height as u32, t.width));
         }
 
+        let (slot_base, slot_words) = if second {
+            (SLOT_BASE_2, SLOT_WORDS_2)
+        } else {
+            (SLOT_BASE, SLOT_WORDS)
+        };
         let h = Hvs {
+            display,
+            port,
+            slot_base,
+            slot_words,
             hvs,
             hvs5,
             dlist,
@@ -482,12 +585,15 @@ impl Hvs {
         h.pv.write32(PV_INTEN, 0);
         h.pv.write32(PV_INTSTAT, 0xffff_ffff);
         // Shared on the Pi 4 (PixelValves 1 and 4 have one line); the handler reads its own.
-        if irq::register_shared(pv_irq, vblank_irq, 0).is_err() {
+        if irq::register_shared(pv_irq, vblank_irq, display as usize).is_err() {
             return Err("PixelValve interrupt taken");
         }
-        for (i, w) in video::filter_kernel().iter().enumerate() {
-            h.hvs.write32(dlist + (FILTER_AT as usize + i) * 4, *w);
+        if !second {
+            for (i, w) in video::filter_kernel().iter().enumerate() {
+                h.hvs.write32(dlist + (FILTER_AT as usize + i) * 4, *w);
+            }
         }
+        CLAIMED[display as usize].store(chan, Ordering::Relaxed);
         // Our own list for the same picture, so everything from now on is ours.
         {
             let mut st = h.st.lock();
@@ -499,9 +605,9 @@ impl Hvs {
             .map(|t| alloc::format!("{}x{}", t.width, t.height))
             .collect();
         info!(
-            "hvs: channel {} ({}x{}), two buffers in RAM at bus {:#x}/{:#x}, hardware cursor, \
-             vblank interrupt {}",
-            chan, mode.width, mode.height, bus[0], bus[1], pv_irq.intid
+            "hvs: display {} on HDMI {}: channel {} ({}x{}), two buffers in RAM at bus \
+             {:#x}/{:#x}, hardware cursor, vblank interrupt {}",
+            display, port, chan, mode.width, mode.height, bus[0], bus[1], pv_irq.intid
         );
         info!(
             "hvs: modes (link up to {} MHz{}): {}",
@@ -513,6 +619,10 @@ impl Hvs {
                 names.join(" ")
             }
         );
+        if second {
+            crate::hwinfo::set("display.second", "HDMI 1 (experimental)");
+            return Ok(h);
+        }
         crate::hwinfo::set(
             "display.engine",
             if hvs5 {
@@ -524,8 +634,8 @@ impl Hvs {
         Ok(h)
     }
 
-    fn slot_offset(slot: usize) -> u32 {
-        SLOT_BASE + slot as u32 * SLOT_WORDS
+    fn slot_offset(&self, slot: usize) -> u32 {
+        self.slot_base + slot as u32 * self.slot_words
     }
 
     /// Writes a list showing buffer `buf` (and the cursor) into a free slot and points the
@@ -537,9 +647,9 @@ impl Hvs {
         let chan = st.chan;
         let active = self.hvs.read32(DISPLACT[chan]);
         let asked = self.hvs.read32(DISPLIST[chan]);
-        let ours = (0..SLOTS).any(|s| Self::slot_offset(s) == asked);
+        let ours = (0..SLOTS).any(|s| self.slot_offset(s) == asked);
         let Some(slot) =
-            (0..SLOTS).find(|&s| Self::slot_offset(s) != active && Self::slot_offset(s) != asked)
+            (0..SLOTS).find(|&s| self.slot_offset(s) != active && self.slot_offset(s) != asked)
         else {
             return; // cannot happen with three slots and two in use
         };
@@ -552,7 +662,7 @@ impl Hvs {
         let p = st.plane;
         // Planes under the screen bottom to top, each with its line memory (the list keeps
         // room for the screen, the cursor and the end: planes that would not fit are left out).
-        let room = SLOT_WORDS as usize - 2 * SCREEN_WORDS_MAX - 1;
+        let room = self.slot_words as usize - 2 * SCREEN_WORDS_MAX - 1;
         let video = st.video.iter().any(|(p, _)| !p.above);
         let mut used = 0;
         let mut dropped = 0;
@@ -639,7 +749,7 @@ impl Hvs {
             push(CURSOR_SIZE * 4);
         }
         push(CTL0_END);
-        let off = Self::slot_offset(slot);
+        let off = self.slot_offset(slot);
         for (i, v) in w[..n].iter().enumerate() {
             self.hvs.write32(self.dlist + (off as usize + i) * 4, *v);
         }
@@ -692,7 +802,7 @@ impl Hvs {
             return false;
         };
         let active = self.hvs.read32(DISPLACT[st.chan]);
-        let Some(slot) = (0..SLOTS).find(|&s| Self::slot_offset(s) == active) else {
+        let Some(slot) = (0..SLOTS).find(|&s| self.slot_offset(s) == active) else {
             return false;
         };
         if st.slot_buf[slot] != buf {
@@ -752,8 +862,9 @@ impl Hvs {
         // Memory first, before the screen changes.
         let fresh = Framebuffer::new(w, h, mode.format).ok_or(DisplayError::NoMemory)?;
         let (bufs, bus) = ram_buffers(mode).ok_or(DisplayError::NoMemory)?;
-        super::bcm2835_fb::set_timing(t).map_err(|_| DisplayError::Device)?;
-        let chan = find_channel(&self.hvs, w, h, self.hvs5).ok_or(DisplayError::Device)?;
+        super::bcm2835_fb::set_timing(t, self.display).map_err(|_| DisplayError::Device)?;
+        let chan = find_channel(&self.hvs, w, h, self.hvs5, self.other_channel(), 50)
+            .ok_or(DisplayError::Device)?;
         // The firmware's timing on the display hardware (it answers without a status).
         if !pv_shows(&self.pv, w, h, self.hvs5) {
             let pv_h = self.pv.read32(PV_HORZB) & 0xffff;
@@ -767,6 +878,7 @@ impl Hvs {
         *scanout = bufs;
         *self.shadow.lock() = Arc::new(fresh);
         *self.timing.lock() = Some(*t);
+        CLAIMED[self.display as usize].store(chan, Ordering::Relaxed);
         let mut st = self.st.lock();
         st.chan = chan;
         st.plane = screen_plane(mode, self.hvs5);
@@ -788,17 +900,24 @@ impl Hvs {
         Ok(mode)
     }
 
+    /// The channel the other screen's instance drives (`usize::MAX`: none).
+    fn other_channel(&self) -> usize {
+        CLAIMED[usize::from(self.display == 0)].load(Ordering::Relaxed)
+    }
+
     /// Back to the mode on screen before a failed switch (its buffers are untouched).
     fn restore(&self) -> bool {
         let Some(t) = *self.timing.lock() else {
             return false;
         };
-        if super::bcm2835_fb::set_timing(&t).is_err() {
+        if super::bcm2835_fb::set_timing(&t, self.display).is_err() {
             return false;
         }
-        let Some(chan) = find_channel(&self.hvs, t.width as u32, t.height as u32, self.hvs5) else {
+        let (w, h) = (t.width as u32, t.height as u32);
+        let Some(chan) = find_channel(&self.hvs, w, h, self.hvs5, self.other_channel(), 50) else {
             return false;
         };
+        CLAIMED[self.display as usize].store(chan, Ordering::Relaxed);
         let mut st = self.st.lock();
         st.chan = chan;
         st.switching = false;
@@ -1056,6 +1175,20 @@ mod video {
     /// played steadily; three at 2:1 (17.7 KB) or two at 3.5..4:1 (21 KB) made HDMI drop out
     /// over and over. (Linux does no load tracking for this generation.)
     pub const HVS5_LINE_BYTES: u64 = 12_500;
+
+    /// [`HVS5_LINE_BYTES`] for another mode: the calibration's total rate (the video planes'
+    /// 12.5 KB plus the 1920-pixel screen line, 1125 lines a frame, 60 frames a second) shared
+    /// out over the mode's lines, less what its own screen plane reads per line. Larger modes
+    /// leave less for video (at 4K30 about 4.8 KB: one picture at 1:1); a mode whose screen
+    /// alone uses it all leaves nothing, and the compositor draws every video itself. Not yet
+    /// calibrated above 1080p on the board (the firmware may run the HVS faster for 4K60).
+    /// `others` is what other screens' planes read a second (the second HDMI port's screen):
+    /// taken off the total first.
+    pub fn hvs5_line_budget(width: u32, vtotal: u32, hz: u32, others: u64) -> u64 {
+        const RATE: u64 = (HVS5_LINE_BYTES + 1920 * 4) * 1125 * 60;
+        let lines = (vtotal as u64 * hz as u64).max(1);
+        (RATE.saturating_sub(others) / lines).saturating_sub(width as u64 * 4)
+    }
 
     /// What a plane reads per output line: a source line's bytes (YUV 4:2:0: 1.5 a pixel;
     /// ARGB: 4) times the source lines per output line. Counted as if every plane shared the
@@ -1317,8 +1450,8 @@ mod video {
     }
 }
 
-fn vblank_irq(_intid: u32, _ctx: usize) {
-    if let Some(h) = HVS.get() {
+fn vblank_irq(_intid: u32, ctx: usize) {
+    if let Some(h) = HVS.get(ctx).and_then(|o| o.get()) {
         h.vblank();
     }
 }
@@ -1561,7 +1694,9 @@ impl DisplayDevice for Hvs {
                     t.refresh_mhz() % 1000,
                     t.clock_khz
                 );
-                display::update_screen_size(m);
+                if self.display == 0 {
+                    display::update_screen_size(m);
+                }
                 Ok(m)
             }
             Err(e) => {
@@ -1583,7 +1718,8 @@ impl DisplayDevice for Hvs {
     }
 
     fn has_video_plane(&self) -> bool {
-        true
+        // The second screen's lists have no room for them, and the line memory is the first's.
+        self.display == 0
     }
 
     fn video_formats(&self) -> u32 {
@@ -1603,6 +1739,9 @@ impl DisplayDevice for Hvs {
     }
 
     fn set_video(&self, mut pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
+        if self.display != 0 {
+            return Err(DisplayError::Unsupported);
+        }
         if pics.len() > vibe_abi::display::VIDEO_PLANES_MAX {
             return Err(DisplayError::InvalidArgument);
         }
@@ -1626,10 +1765,9 @@ impl DisplayDevice for Hvs {
         // From the top down, each plane takes line memory and a share of what the HVS and the
         // memory bus can do per second; a plane that does not fit is left out (over budget,
         // the HVS cannot fetch the screen in time and the picture drops out altogether).
-        let hz = self
-            .timing
-            .lock()
-            .map_or(60, |t| (t.refresh_mhz() / 1000).max(1)) as u64;
+        let (hz, vtotal) = self.timing.lock().map_or((60, 0), |t| {
+            ((t.refresh_mhz() / 1000).max(1) as u64, t.vtotal())
+        });
         // The HVS could not keep up with the planes on screen: show one fewer from now on.
         let (mode, cap) = {
             let mut st = self.st.lock();
@@ -1650,6 +1788,20 @@ impl DisplayDevice for Hvs {
             (st.mode, st.video_cap)
         };
         let (mut bus, mut cycles) = video::screen_load(mode.width, mode.height);
+        // No timing known (a fixed firmware mode): the calibration's own figure.
+        // The second screen's scanout comes out of the same HVS: its screen line, every line.
+        let others = HVS[1].get().map_or(0, |h| {
+            let m = h.st.lock().mode;
+            let (t_hz, t_vtotal) = h.timing.lock().map_or((60, m.height as u64 * 1125 / 1080), |t| {
+                ((t.refresh_mhz() / 1000).max(1) as u64, t.vtotal() as u64)
+            });
+            m.width as u64 * 4 * t_vtotal * t_hz
+        });
+        let line_budget = if vtotal == 0 {
+            video::HVS5_LINE_BYTES.saturating_sub(others / (1125 * 60))
+        } else {
+            video::hvs5_line_budget(mode.width, vtotal, hz as u32, others)
+        };
         let mut placed = Vec::with_capacity(pics.len());
         let mut used = 0;
         let mut line_bytes = 0;
@@ -1662,7 +1814,7 @@ impl DisplayDevice for Hvs {
             // The HVS5 (Pi 4) by what its planes read per output line, calibrated on the board;
             // the Pi 3's HVS by Linux's per-second estimate.
             let fits = if self.hvs5 {
-                line_bytes + video::line_bytes(&p) <= video::HVS5_LINE_BYTES
+                line_bytes + video::line_bytes(&p) <= line_budget
             } else {
                 (bus + b) * hz <= video::MEMBUS_MAX && (cycles + c) * hz <= video::HVS_CYCLES_MAX
             };
@@ -1745,6 +1897,22 @@ crate::ktest!(
         let mut hidden = c(10, 10, 0, 0);
         hidden.visible = false;
         assert_eq!(cursor_plane(&hidden, 1920, 1080), None);
+    }
+);
+
+crate::ktest!(
+    fn hvs5_line_budget_by_mode() {
+        // The calibration's own mode gives the calibrated figure.
+        assert_eq!(video::hvs5_line_budget(1920, 1125, 60, 0), video::HVS5_LINE_BYTES);
+        // Bigger modes leave less for video; 4K60's screen takes all of it.
+        assert_eq!(video::hvs5_line_budget(2560, 1481, 60, 0), 5_089);
+        assert_eq!(video::hvs5_line_budget(3840, 2250, 30, 0), 4_820);
+        assert_eq!(video::hvs5_line_budget(3840, 2250, 60, 0), 0);
+        // Smaller ones leave more.
+        assert!(video::hvs5_line_budget(1280, 750, 60, 0) > video::HVS5_LINE_BYTES);
+        // A second 1080p60 screen takes its line every line: 7680 bytes less per line here.
+        let second = 1920 * 4 * 1125 * 60;
+        assert_eq!(video::hvs5_line_budget(1920, 1125, 60, second), video::HVS5_LINE_BYTES - 7680);
     }
 );
 

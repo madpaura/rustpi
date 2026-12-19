@@ -8,6 +8,8 @@
 //! | module | what |
 //! |---|---|
 //! | [`Client`] (`client`) | the RFC 8446 client state machine: handshake, record protection, KeyUpdate, alerts, closure |
+//! | [`Server`] (`server`) | the server side, for a device serving its own clients (the RDP server): one certificate and key, x25519, no PSKs or 0-RTT |
+//! | [`cert`] | a server's signing key and a self-signed certificate for it |
 //! | `record` | the record layer: one fixed receive buffer, length limits, AEAD before use |
 //! | [`suite`] | cipher suites, the key schedule (HKDF-Expand-Label, Derive-Secret), transcript hash, record keys |
 //! | [`x509`] | certificates: strict parsing, path building and validation, host names, name constraints |
@@ -102,6 +104,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod cert;
 mod client;
 mod codec;
 pub mod der;
@@ -109,6 +112,7 @@ pub mod error;
 pub mod pem;
 mod record;
 pub mod roots;
+mod server;
 pub mod suite;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -118,6 +122,8 @@ pub mod x509;
 #[cfg(test)]
 mod tests;
 
+pub use cert::{SigningKey, self_signed};
 pub use client::{Client, Config, Limits};
+pub use server::{Server, ServerConfig};
 pub use error::{Error, Result};
 pub use suite::CipherSuite;

@@ -5,17 +5,19 @@
 use alloc::format;
 use alloc::string::String;
 
-use vibe_app::{SOUND_AUTO, SOUND_HDMI, Settings};
+use vibe_app::{SOUND_AUTO, SOUND_LAST, Settings};
 use vibe_ui::*;
 
 use crate::Msg;
 use crate::pages::page;
 
 /// The outputs, in the order of [`vibe_proto::Settings::sound_output`] values.
-const OUTPUTS: [&str; 3] = [
+const OUTPUTS: [&str; 5] = [
     "Automatic \u{2014} HDMI when the monitor plays sound, else the headphone jack",
     "Headphone jack",
     "HDMI",
+    "Bluetooth \u{2014} the connected headphones or speaker (pair them on the Bluetooth page)",
+    "Remote desktop \u{2014} the speakers of the computer connected over RDP",
 ];
 
 #[derive(Default)]
@@ -49,7 +51,7 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut SoundIds, s: &Settings, pi: boo
             }
             b.card().spacing(10).children(|b| {
                 b.heading("Output");
-                b.radio(&OUTPUTS, Some(s.sound_output.min(SOUND_HDMI) as usize))
+                b.radio(&OUTPUTS, Some(s.sound_output.min(SOUND_LAST) as usize))
                     .on_select(Msg::SoundOutput)
                     .bind(&mut ids.output);
             });
@@ -82,7 +84,7 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut SoundIds, s: &Settings, pi: boo
 
 /// Shows what the compositor reports.
 pub fn apply(ui: &mut Ui<Msg>, ids: &SoundIds, s: &Settings) {
-    let out = if s.sound_output > SOUND_HDMI {
+    let out = if s.sound_output > SOUND_LAST {
         SOUND_AUTO
     } else {
         s.sound_output

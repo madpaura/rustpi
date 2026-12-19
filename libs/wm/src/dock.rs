@@ -345,7 +345,13 @@ impl Engine {
             Row::Sep,
             Row::Heading(String::from("Output")),
         ];
-        for o in [vibe_proto::SOUND_AUTO, vibe_proto::SOUND_HEADPHONES, vibe_proto::SOUND_HDMI] {
+        for o in [
+            vibe_proto::SOUND_AUTO,
+            vibe_proto::SOUND_HEADPHONES,
+            vibe_proto::SOUND_HDMI,
+            vibe_proto::SOUND_BLUETOOTH,
+            vibe_proto::SOUND_REMOTE,
+        ] {
             rows.push(Row::item(output_name(o), Act::Output(o)).mark(Mark::Check(self.sound_output == o)));
         }
         if self.apps.iter().any(|a| a.icon == Icon::Settings) {
@@ -480,7 +486,7 @@ impl Engine {
             }
             Act::Nothing => {}
             Act::NextOutput => {
-                let o = (self.sound_output + 1) % (vibe_proto::SOUND_HDMI + 1);
+                let o = (self.sound_output + 1) % (vibe_proto::SOUND_LAST + 1);
                 self.change_setting(Setting::SoundOutput(o));
                 self.refresh_popup();
             }
@@ -566,6 +572,8 @@ fn output_name(o: u8) -> &'static str {
     match o {
         vibe_proto::SOUND_HEADPHONES => "Headphone jack",
         vibe_proto::SOUND_HDMI => "HDMI",
+        vibe_proto::SOUND_BLUETOOTH => "Bluetooth",
+        vibe_proto::SOUND_REMOTE => "Remote desktop",
         _ => "Automatic",
     }
 }

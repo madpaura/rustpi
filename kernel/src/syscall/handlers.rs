@@ -89,6 +89,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
             crate::drivers::leds::set(which, mode).map(u64::from)
         }
         sys::HEVC_OPEN..=sys::HEVC_DECODE => super::hevc::call(nr, a),
+        sys::BT_AUDIO_OPEN..=sys::BT_AUDIO_CONTROL => super::bt_audio::call(nr, a),
         sys::VDEC_OPEN..=sys::VDEC_CONTROL => super::vdec::call(nr, a),
         _ => Err(Error::NOSYS),
     }

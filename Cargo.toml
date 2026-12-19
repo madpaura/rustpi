@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "boot/efi", "xtask", "libs/abi", "libs/gfx", "libs/brand", "libs/ui", "libs/proto", "libs/wm", "libs/term", "libs/fs", "libs/fdt", "libs/usb", "libs/mmc", "libs/gmac", "libs/vpu", "libs/vdec", "libs/bt", "libs/http", "libs/html", "libs/json", "libs/agent", "libs/net", "libs/crypto", "libs/ssh", "libs/tls", "libs/flate", "libs/png", "libs/archive", "libs/text", "libs/mp4", "libs/aac", "libs/hevc", "libs/fat", "libs/hevc-rpi", "libs/mmal", "libs/rt", "libs/app", "user/*"]
+members = ["kernel", "boot/efi", "xtask", "libs/abi", "libs/gfx", "libs/brand", "libs/ui", "libs/proto", "libs/wm", "libs/term", "libs/fs", "libs/fdt", "libs/usb", "libs/mmc", "libs/gmac", "libs/vpu", "libs/vdec", "libs/bt", "libs/http", "libs/html", "libs/json", "libs/agent", "libs/net", "libs/crypto", "libs/ssh", "libs/tls", "libs/flate", "libs/png", "libs/archive", "libs/text", "libs/mp4", "libs/aac", "libs/sbc", "libs/rdp", "libs/hevc", "libs/fat", "libs/hevc-rpi", "libs/mmal", "libs/rt", "libs/app", "user/*"]
 default-members = ["xtask"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.12.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -37,6 +37,8 @@ vibe-archive = { path = "libs/archive" }
 vibe-text = { path = "libs/text" }
 vibe-mp4 = { path = "libs/mp4" }
 vibe-aac = { path = "libs/aac" }
+vibe-sbc = { path = "libs/sbc" }
+vibe-rdp = { path = "libs/rdp" }
 vibe-hevc = { path = "libs/hevc" }
 vibe-fat = { path = "libs/fat" }
 vibe-hevc-rpi = { path = "libs/hevc-rpi" }

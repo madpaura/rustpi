@@ -117,11 +117,15 @@ fn msg(m: RemoteMsg) -> Msg {
     Msg::Remote(m)
 }
 
-pub fn build(b: &mut Builder<'_, Msg>, ids: &mut RemoteIds) -> WidgetId {
+pub fn build(
+    b: &mut Builder<'_, Msg>,
+    ids: &mut RemoteIds,
+    rdp: &mut crate::rdp::RdpIds,
+) -> WidgetId {
     page(
         b,
         "Remote Login",
-        "Lets another computer open a shell here over SSH, with a key you have authorized. Changes apply at once.",
+        "Lets another computer open a shell here over SSH, with a key you have authorized, or see and control this desktop with Remote Desktop. Changes apply at once.",
         |b| {
             b.card().spacing(10).children(|b| {
                 b.row()
@@ -274,6 +278,7 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut RemoteIds) -> WidgetId {
                     });
                 b.caption("").wrap().bind(&mut ids.host_note);
             });
+            crate::rdp::build(b, rdp);
         },
     )
 }

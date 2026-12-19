@@ -15,6 +15,7 @@ pub mod vc;
 mod bus;
 mod gpio;
 mod hevc;
+mod bt_audio;
 pub mod net;
 mod vdec;
 
@@ -155,6 +156,10 @@ pub fn name(nr: u64) -> &'static str {
         sys::LED => "led",
         sys::HEVC_OPEN => "hevc_open",
         sys::HEVC_DECODE => "hevc_decode",
+        sys::BT_AUDIO_OPEN => "bt_audio_open",
+        sys::BT_AUDIO_INFO => "bt_audio_info",
+        sys::BT_AUDIO_WRITE => "bt_audio_write",
+        sys::BT_AUDIO_CONTROL => "bt_audio_control",
         sys::VDEC_OPEN => "vdec_open",
         sys::VDEC_FEED => "vdec_feed",
         sys::VDEC_NEXT => "vdec_next",

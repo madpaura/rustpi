@@ -48,6 +48,17 @@ impl Display {
         process::take_startup_handle_of_type(obj::DISPLAY).map(Display)
     }
 
+    /// Display `index` (0: the primary) as a new handle with this one's rights; `None` past
+    /// the last display. Walk 0, 1, 2… to find every screen.
+    pub fn output(&self, index: u32) -> Result<Option<Display>> {
+        match sys::display_output(self.0.raw(), index) {
+            // SAFETY: fresh handle owned by us.
+            Ok(h) => Ok(Some(Display(unsafe { Handle::from_raw(h) }))),
+            Err(Error::NOT_FOUND) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A new handle with `rights` (`vibe_abi::rights::SAME` keeps them).
     pub fn duplicate(&self, rights: u32) -> Result<Display> {
         self.0.duplicate(rights).map(Display)

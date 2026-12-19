@@ -1,5 +1,12 @@
-//! virtio-gpu, 2D subset: one scanout backed by a guest framebuffer, damage-rectangle presents
-//! and a hardware cursor.
+//! virtio-gpu, 2D subset: scanouts backed by guest framebuffers, damage-rectangle presents
+//! and a hardware cursor on each.
+//!
+//! Every enabled scanout (QEMU `max_outputs`, at most [`MAX_OUTPUTS`]) is a display of its own
+//! ([`GpuOutput`]): the first is the primary (`display::register`), the others follow
+//! (`display::register_extra`). They share the device's two queues and the `ctrl` lock; each
+//! has its own framebuffer resource, present batches, pacing and cursor. `gpuoutputs=N` uses
+//! the first N scanouts even when the host has not enabled them (a headless QEMU enables only
+//! the first).
 //!
 //! Control queue commands are serialised by `ctrl` (a sleeping mutex). Synchronous commands
 //! (resource setup, cursor image upload) wait for their response; presents are asynchronous:
@@ -80,9 +87,23 @@ const CURSOR_BYTES: usize = (CURSOR_SIZE * CURSOR_SIZE * 4) as usize;
 
 const DEFAULT_MODE: (u32, u32) = (1280, 800);
 
+/// Scanouts used as displays, at most.
+pub const MAX_OUTPUTS: usize = display::MAX_DISPLAYS;
+
 struct Batch {
     buf: DmaBuf,
     heads: Vec<u16>,
+    seq: u64,
+}
+
+/// One scanout's state under `ctrl`.
+struct OutCtrl {
+    batches: [Batch; NBATCH],
+    next: usize,
+    fb: Arc<Framebuffer>,
+    fb_res: u32,
+    cursor_res: u32,
+    cursor_img: DmaBuf,
     seq: u64,
 }
 
@@ -90,41 +111,32 @@ struct Ctrl {
     cmd: DmaBuf,
     /// `virtio_gpu_mem_entry` list of a RESOURCE_ATTACH_BACKING (`display::MAX_RUNS` fit).
     entries: DmaBuf,
-    batches: [Batch; NBATCH],
-    next: usize,
-    fb: Arc<Framebuffer>,
-    fb_res: u32,
     next_res: u32,
-    cursor_res: u32,
-    cursor_img: DmaBuf,
-    seq: u64,
+    outs: Vec<OutCtrl>,
 }
 
 #[derive(Clone, Copy)]
 struct CursorCmd {
     ty: u32,
+    scanout: u32,
     x: u32,
     y: u32,
     res: u32,
     hot: (u32, u32),
 }
 
+/// The cursor queue (shared) and each scanout's cursor.
 struct Cursor {
     buf: DmaBuf,
     /// Bit i set = command slot i free.
     free: u64,
-    x: u32,
-    y: u32,
-    visible: bool,
-    pending: Option<CursorCmd>,
+    pos: [(u32, u32, bool); MAX_OUTPUTS],
+    pending: [Option<CursorCmd>; MAX_OUTPUTS],
 }
 
-pub struct VirtioGpu {
-    t: Transport,
-    ctrlq: Virtqueue,
-    cursorq: Virtqueue,
-    ctrl: Mutex<Ctrl>,
-    cursor: SpinLock<Cursor>,
+/// One scanout's state outside `ctrl` (read from IRQ context and lock-free paths).
+struct Out {
+    scanout: u32,
     cursor_res: AtomicU32,
     fb: SpinLock<Arc<Framebuffer>>,
     /// `(seq, last head)` of each in-flight batch (seq 0 = slot empty), for IRQ-side tracking.
@@ -133,10 +145,25 @@ pub struct VirtioGpu {
     mode_event: AtomicBool,
     preferred: AtomicU64,
     observer: ObserverSlot,
+}
+
+pub struct VirtioGpu {
+    t: Transport,
+    ctrlq: Virtqueue,
+    cursorq: Virtqueue,
+    ctrl: Mutex<Ctrl>,
+    cursor: SpinLock<Cursor>,
+    outs: Vec<Out>,
     indirect: bool,
     max_rects: usize,
     /// Commands the device answered with an error.
     errors: AtomicU64,
+}
+
+/// One scanout as a display.
+pub struct GpuOutput {
+    gpu: &'static VirtioGpu,
+    i: usize,
 }
 
 static GPU: Once<&'static VirtioGpu> = Once::new();
@@ -177,6 +204,9 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
     cursorq.disable_irq();
     let nslots = (cursorq.size() as usize).min(64);
     let no_mem = || VirtioError::NoMemory;
+    // State for every scanout we may use (output i = scanout i); which are used is decided once
+    // the device answers GET_DISPLAY_INFO, below.
+    let avail = (scanouts as usize).clamp(1, MAX_OUTPUTS);
     let batch = || -> Result<Batch, VirtioError> {
         Ok(Batch {
             buf: DmaBuf::new(MAX_RECTS * SLOT).ok_or(no_mem())?,
@@ -185,18 +215,35 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
         })
     };
     let placeholder = Arc::new(Framebuffer::new(1, 1, PixelFormat::Xrgb8888).ok_or(no_mem())?);
-    let g = leak(VirtioGpu {
-        ctrl: Mutex::new(Ctrl {
-            cmd: DmaBuf::new(4096).ok_or(no_mem())?,
-            entries: DmaBuf::new(display::MAX_RUNS * MEM_ENTRY).ok_or(no_mem())?,
+    let mut outs_ctrl = Vec::with_capacity(avail);
+    let mut outs = Vec::with_capacity(avail);
+    for scanout in 0..avail as u32 {
+        outs_ctrl.push(OutCtrl {
             batches: [batch()?, batch()?],
             next: 0,
             fb: placeholder.clone(),
             fb_res: 0,
-            next_res: 1,
             cursor_res: 0,
             cursor_img: DmaBuf::new(CURSOR_BYTES).ok_or(no_mem())?,
             seq: 0,
+        });
+        outs.push(Out {
+            scanout,
+            cursor_res: AtomicU32::new(0),
+            fb: SpinLock::new(placeholder.clone()),
+            inflight: SpinLock::new([(0, 0); NBATCH]),
+            presented: AtomicU64::new(0),
+            mode_event: AtomicBool::new(false),
+            preferred: AtomicU64::new(0),
+            observer: ObserverSlot::new(),
+        });
+    }
+    let g = leak(VirtioGpu {
+        ctrl: Mutex::new(Ctrl {
+            cmd: DmaBuf::new(4096).ok_or(no_mem())?,
+            entries: DmaBuf::new(display::MAX_RUNS * MEM_ENTRY).ok_or(no_mem())?,
+            next_res: 1,
+            outs: outs_ctrl,
         }),
         cursor: SpinLock::new(Cursor {
             buf: DmaBuf::new(nslots * CURSOR_SLOT).ok_or(no_mem())?,
@@ -205,18 +252,10 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
             } else {
                 (1u64 << nslots) - 1
             },
-            x: 0,
-            y: 0,
-            visible: false,
-            pending: None,
+            pos: [(0, 0, false); MAX_OUTPUTS],
+            pending: [None; MAX_OUTPUTS],
         }),
-        cursor_res: AtomicU32::new(0),
-        fb: SpinLock::new(placeholder),
-        inflight: SpinLock::new([(0, 0); NBATCH]),
-        presented: AtomicU64::new(0),
-        mode_event: AtomicBool::new(false),
-        preferred: AtomicU64::new(0),
-        observer: ObserverSlot::new(),
+        outs,
         errors: AtomicU64::new(0),
         indirect,
         max_rects,
@@ -226,21 +265,48 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
     });
     register_irq(&g.t, gpu_irq, g)?;
     g.t.driver_ok();
-    g.setup().map_err(|_| VirtioError::DeviceError)?;
-    let m = g.mode();
-    info!(
-        "virtio-gpu: display {}x{} (stride {}, {} scanout(s), queues {}/{}), framebuffer {} KiB at {}",
-        m.width,
-        m.height,
-        m.stride,
-        scanouts,
-        g.ctrlq.size(),
-        g.cursorq.size(),
-        g.framebuffer().page_count() * 4,
-        g.framebuffer().phys_base()
-    );
     let _ = GPU.set(g);
-    display::register(g);
+    // The enabled scanouts (the first always), or the first `gpuoutputs=N`.
+    let forced = crate::bootargs::value("gpuoutputs")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, avail));
+    let modes: Vec<Option<(u32, u32)>> = {
+        let mut c = g.ctrl.lock();
+        (0..avail as u32).map(|i| g.display_info(&mut c, i)).collect()
+    };
+    let chosen = modes.iter().enumerate().filter_map(|(i, m)| {
+        let want = match forced {
+            Some(n) => i < n,
+            None => i == 0 || m.is_some(),
+        };
+        want.then(|| (i as u32, m.unwrap_or(DEFAULT_MODE)))
+    });
+    for (scanout, (w, h)) in chosen {
+        let i = scanout as usize;
+        g.setup(i, w, h).map_err(|_| VirtioError::DeviceError)?;
+        let out = leak(GpuOutput { gpu: g, i });
+        let m = out.mode();
+        info!(
+            "virtio-gpu: scanout {} {}x{} (stride {}, {} scanout(s), queues {}/{}), framebuffer {} KiB at {}",
+            scanout,
+            m.width,
+            m.height,
+            m.stride,
+            scanouts,
+            g.ctrlq.size(),
+            g.cursorq.size(),
+            out.framebuffer().page_count() * 4,
+            out.framebuffer().phys_base()
+        );
+        let ok = if i == 0 {
+            display::register(out)
+        } else {
+            display::register_extra(out)
+        };
+        if !ok {
+            warn!("virtio-gpu: scanout {} not registered (too many displays)", scanout);
+        }
+    }
     Ok(())
 }
 
@@ -248,45 +314,54 @@ fn gpu_irq(_intid: u32, ctx: usize) {
     // SAFETY: registered by `probe` with a leaked `VirtioGpu`.
     let g: &VirtioGpu = unsafe { irq_ctx(ctx) };
     let s = g.t.ack_interrupt();
-    let mut notify = false;
+    let mut notify = [false; MAX_OUTPUTS];
     if s & INT_CONFIG_CHANGE != 0 {
         let ev = g.t.config_read32(CFG_EVENTS_READ);
         if ev & EVENT_DISPLAY != 0 {
             g.t.config_write32(CFG_EVENTS_CLEAR, EVENT_DISPLAY);
-            g.mode_event.store(true, Ordering::Release);
-            notify = true;
+            for (o, n) in g.outs.iter().zip(notify.iter_mut()) {
+                o.mode_event.store(true, Ordering::Release);
+                *n = true;
+            }
         }
     }
-    if g.ctrlq.complete_irq() > 0 && g.track_presented() {
-        notify = true;
+    if g.ctrlq.complete_irq() > 0 {
+        for (i, n) in notify.iter_mut().enumerate().take(g.outs.len()) {
+            if g.track_presented(i) {
+                *n = true;
+            }
+        }
     }
     g.cursor_irq();
-    if notify {
-        g.observer.notify();
+    for (o, n) in g.outs.iter().zip(notify) {
+        if n {
+            o.observer.notify();
+        }
     }
 }
 
 impl VirtioGpu {
-    /// Initial display setup: mode, scanout framebuffer (presented once, black), cursor
+    /// Initial setup of output `i`: mode, scanout framebuffer (presented once, black), cursor
     /// resource.
-    fn setup(&self) -> Result<(), DisplayError> {
+    fn setup(&self, i: usize, w: u32, h: u32) -> Result<(), DisplayError> {
         let mut c = self.ctrl.lock();
-        let (w, h) = self.display_info(&mut c).unwrap_or(DEFAULT_MODE);
-        let (fb, res) = self.create_scanout(&mut c, w, h)?;
-        c.fb = fb.clone();
-        c.fb_res = res;
-        *self.fb.lock() = fb;
-        display::update_screen_size(c.fb.mode());
+        let (fb, res) = self.create_scanout(&mut c, i, w, h)?;
+        c.outs[i].fb = fb.clone();
+        c.outs[i].fb_res = res;
+        *self.outs[i].fb.lock() = fb;
+        if i == 0 {
+            display::update_screen_size(c.outs[0].fb.mode());
+        }
         let cres = c.next_res;
         c.next_res += 1;
         self.create_resource(&mut c, cres, FORMAT_B8G8R8A8, CURSOR_SIZE, CURSOR_SIZE)?;
-        let run = (c.cursor_img.pa(0), CURSOR_BYTES);
+        let run = (c.outs[i].cursor_img.pa(0), CURSOR_BYTES);
         self.attach_backing(&mut c, cres, [run].into_iter())?;
-        c.cursor_res = cres;
-        self.cursor_res.store(cres, Ordering::Relaxed);
+        c.outs[i].cursor_res = cres;
+        self.outs[i].cursor_res.store(cres, Ordering::Relaxed);
         drop(c);
-        self.present(&[Rect::new(0, 0, w, h)])?;
-        self.wait_presented();
+        self.present(i, &[Rect::new(0, 0, w, h)])?;
+        self.wait_presented(i);
         Ok(())
     }
 
@@ -326,15 +401,18 @@ impl VirtioGpu {
         }
     }
 
-    /// Frees at least `n` control-queue descriptors by reclaiming in-flight presents (oldest
-    /// first). Every descriptor in use belongs to one of them: synchronous commands complete
+    /// Frees at least `n` control-queue descriptors by reclaiming in-flight presents of every
+    /// output. Every descriptor in use belongs to one of them: synchronous commands complete
     /// before `ctrl` is released.
     fn make_room(&self, c: &mut Ctrl, n: u16) {
-        for k in 0..NBATCH {
-            if self.ctrlq.num_free() >= n {
-                return;
+        for o in 0..c.outs.len() {
+            for k in 0..NBATCH {
+                if self.ctrlq.num_free() >= n {
+                    return;
+                }
+                let bi = (c.outs[o].next + k) % NBATCH;
+                self.reclaim(c, o, bi);
             }
-            self.reclaim(c, (c.next + k) % NBATCH);
         }
     }
 
@@ -362,12 +440,13 @@ impl VirtioGpu {
         }
     }
 
-    fn display_info(&self, c: &mut Ctrl) -> Option<(u32, u32)> {
+    /// Scanout `scanout`'s size if the host enabled it.
+    fn display_info(&self, c: &mut Ctrl, scanout: u32) -> Option<(u32, u32)> {
         hdr(&c.cmd, 0, cmd::GET_DISPLAY_INFO);
         if self.sync_cmd(c, HDR, DISPLAY_INFO_LEN) != cmd::RESP_OK_DISPLAY_INFO {
             return None;
         }
-        let p = RESP_OFF + HDR; // pmodes[0]
+        let p = RESP_OFF + HDR + scanout as usize * 24; // pmodes[scanout]
         let (w, h) = (c.cmd.read::<u32>(p + 8), c.cmd.read::<u32>(p + 12));
         let enabled = c.cmd.read::<u32>(p + 16) != 0;
         (enabled && w > 0 && h > 0).then_some((w, h))
@@ -415,10 +494,10 @@ impl VirtioGpu {
         self.check("RESOURCE_ATTACH_BACKING", ty)
     }
 
-    fn set_scanout(&self, c: &mut Ctrl, res: u32, r: Rect) -> Result<(), DisplayError> {
+    fn set_scanout(&self, c: &mut Ctrl, scanout: u32, res: u32, r: Rect) -> Result<(), DisplayError> {
         hdr(&c.cmd, 0, cmd::SET_SCANOUT);
         rect(&c.cmd, HDR, r);
-        c.cmd.write::<u32>(HDR + 16, 0); // scanout id
+        c.cmd.write::<u32>(HDR + 16, scanout);
         c.cmd.write::<u32>(HDR + 20, res);
         self.check("SET_SCANOUT", self.sync_cmd(c, HDR + 24, HDR))
     }
@@ -445,10 +524,11 @@ impl VirtioGpu {
         self.check("TRANSFER_TO_HOST_2D", self.sync_cmd(c, HDR + 32, HDR))
     }
 
-    /// New framebuffer + resource attached to scanout 0.
+    /// New framebuffer + resource attached to output `i`'s scanout.
     fn create_scanout(
         &self,
         c: &mut Ctrl,
+        i: usize,
         w: u32,
         h: u32,
     ) -> Result<(Arc<Framebuffer>, u32), DisplayError> {
@@ -467,9 +547,10 @@ impl VirtioGpu {
             left -= len;
             (pa, len)
         });
+        let scanout = self.outs[i].scanout;
         let r = self
             .attach_backing(c, res, runs)
-            .and_then(|()| self.set_scanout(c, res, Rect::new(0, 0, w, h)));
+            .and_then(|()| self.set_scanout(c, scanout, res, Rect::new(0, 0, w, h)));
         if let Err(e) = r {
             let _ = self.unref(c, res);
             return Err(e);
@@ -489,21 +570,22 @@ impl VirtioGpu {
 
     // --- presents --------------------------------------------------------------------------
 
-    /// Waits for batch `bi` (if in flight), checks its responses and frees its descriptors.
-    fn reclaim(&self, c: &mut Ctrl, bi: usize) {
-        let Some(&last) = c.batches[bi].heads.last() else {
+    /// Waits for output `o`'s batch `bi` (if in flight), checks its responses and frees its
+    /// descriptors.
+    fn reclaim(&self, c: &mut Ctrl, o: usize, bi: usize) {
+        let Some(&last) = c.outs[o].batches[bi].heads.last() else {
             return;
         };
         self.ctrlq.wait_done(last);
+        let out = &self.outs[o];
         let advanced = {
-            let mut inf = self.inflight.lock();
+            let mut inf = out.inflight.lock();
             inf[bi] = (0, 0);
-            self.presented
-                .fetch_max(c.batches[bi].seq, Ordering::AcqRel)
-                < c.batches[bi].seq
+            let seq = c.outs[o].batches[bi].seq;
+            out.presented.fetch_max(seq, Ordering::AcqRel) < seq
         };
         let mut errors = 0;
-        let b = &mut c.batches[bi];
+        let b = &mut c.outs[o].batches[bi];
         for (i, &h) in b.heads.iter().enumerate() {
             self.ctrlq.wait(h);
             if b.buf.read::<u32>((i / 2) * SLOT + 64 + (i % 2) * 128) != cmd::RESP_OK_NODATA {
@@ -518,118 +600,27 @@ impl VirtioGpu {
             );
         }
         if advanced {
-            self.observer.notify();
+            out.observer.notify();
         }
     }
 
-    /// IRQ side: advances `presented` for batches whose last command completed.
-    fn track_presented(&self) -> bool {
+    /// IRQ side: advances output `o`'s `presented` for batches whose last command completed.
+    fn track_presented(&self, o: usize) -> bool {
+        let out = &self.outs[o];
         let mut adv = false;
-        let mut inf = self.inflight.lock();
+        let mut inf = out.inflight.lock();
         for e in inf.iter_mut() {
             if e.0 != 0 && self.ctrlq.is_done(e.1) {
-                adv |= self.presented.fetch_max(e.0, Ordering::AcqRel) < e.0;
+                adv |= out.presented.fetch_max(e.0, Ordering::AcqRel) < e.0;
                 *e = (0, 0);
             }
         }
         adv
     }
 
-    /// Queues a cursor command without ever blocking. When all command slots are in flight
-    /// (the device drains the cursor queue asynchronously), the command is kept as `pending`,
-    /// coalesced with later ones (a move updates a pending update's position; an update
-    /// replaces anything pending), and the cursor-queue interrupt is armed to send it.
-    fn cursor_cmd(&self, mut cmd: CursorCmd) -> Result<(), DisplayError> {
-        let mut cs = self.cursor.lock();
-        cs.x = cmd.x;
-        cs.y = cmd.y;
-        if cmd.ty == cmd::UPDATE_CURSOR {
-            cs.visible = cmd.res != 0;
-        }
-        if let Some(p) = cs.pending.take()
-            && p.ty == cmd::UPDATE_CURSOR
-            && cmd.ty == cmd::MOVE_CURSOR
-        {
-            cmd = CursorCmd {
-                x: cmd.x,
-                y: cmd.y,
-                ..p
-            };
-        }
-        let sent = self.cursor_submit(&mut cs, cmd);
-        drop(cs);
-        if sent {
-            self.cursorq.kick();
-        }
-        Ok(())
-    }
-
-    /// Submits `cmd` or parks it in `pending`. Returns whether it was submitted.
-    fn cursor_submit(&self, cs: &mut Cursor, cmd: CursorCmd) -> bool {
-        loop {
-            while let Some((slot, _)) = self.cursorq.pop_used() {
-                cs.free |= 1 << slot;
-            }
-            if cs.free != 0 {
-                let slot = cs.free.trailing_zeros() as usize;
-                let off = slot * CURSOR_SLOT;
-                hdr(&cs.buf, off, cmd.ty);
-                cs.buf.write::<u32>(off + 24, 0); // scanout
-                cs.buf.write::<u32>(off + 28, cmd.x);
-                cs.buf.write::<u32>(off + 32, cmd.y);
-                cs.buf.write::<u32>(off + 36, 0);
-                cs.buf.write::<u32>(off + 40, cmd.res);
-                cs.buf.write::<u32>(off + 44, cmd.hot.0);
-                cs.buf.write::<u32>(off + 48, cmd.hot.1);
-                cs.buf.write::<u32>(off + 52, 0);
-                let b = [Buf::out(cs.buf.pa(off), 56)];
-                if self.cursorq.add(&b, slot).is_ok() {
-                    cs.free &= !(1 << slot);
-                    return true;
-                }
-            }
-            cs.pending = Some(cmd);
-            if self.cursorq.enable_irq() {
-                return false;
-            }
-            // The device used slots while we armed the interrupt: reclaim and retry.
-            cs.pending = None;
-        }
-    }
-
-    /// IRQ side of the cursor queue: sends a parked command, disarms when nothing is left.
-    fn cursor_irq(&self) {
-        let mut cs = self.cursor.lock();
-        let sent = match cs.pending.take() {
-            Some(p) => self.cursor_submit(&mut cs, p),
-            None => false,
-        };
-        if cs.pending.is_none() {
-            self.cursorq.disable_irq();
-        }
-        drop(cs);
-        if sent {
-            self.cursorq.kick();
-        }
-    }
-}
-
-impl DisplayDevice for VirtioGpu {
-    fn name(&self) -> &'static str {
-        "virtio-gpu"
-    }
-
-    fn mode(&self) -> ModeInfo {
-        self.fb.lock().mode()
-    }
-
-    fn framebuffer(&self) -> Arc<Framebuffer> {
-        self.fb.lock().clone()
-    }
-
-    fn present(&self, damage: &[Rect]) -> Result<u64, DisplayError> {
+    fn present(&self, o: usize, damage: &[Rect]) -> Result<u64, DisplayError> {
         let mut c = self.ctrl.lock();
-        let m = c.fb.mode();
+        let m = c.outs[o].fb.mode();
         let mut rects = [Rect::default(); MAX_RECTS];
         let max = self.max_rects;
         let mut n = 0;
@@ -642,16 +633,16 @@ impl DisplayDevice for VirtioGpu {
             }
         }
         if n == 0 {
-            return Ok(c.seq);
+            return Ok(c.outs[o].seq);
         }
-        let bi = c.next;
-        c.next = (bi + 1) % NBATCH;
-        self.reclaim(&mut c, bi);
+        let bi = c.outs[o].next;
+        c.outs[o].next = (bi + 1) % NBATCH;
+        self.reclaim(&mut c, o, bi);
         let per_cmd = if self.indirect { 1 } else { 2 };
         self.make_room(&mut c, (2 * n * per_cmd) as u16);
-        c.seq += 1;
-        let (seq, res) = (c.seq, c.fb_res);
-        let b = &mut c.batches[bi];
+        c.outs[o].seq += 1;
+        let (seq, res) = (c.outs[o].seq, c.outs[o].fb_res);
+        let b = &mut c.outs[o].batches[bi];
         b.seq = seq;
         for (i, r) in rects[..n].iter().enumerate() {
             let base = i * SLOT;
@@ -681,23 +672,126 @@ impl DisplayDevice for VirtioGpu {
             }
         }
         let last = *b.heads.last().unwrap_or(&0);
-        self.inflight.lock()[bi] = (seq, last);
+        self.outs[o].inflight.lock()[bi] = (seq, last);
         self.ctrlq.defer_irq_to_last();
         self.ctrlq.kick();
         Ok(seq)
     }
 
+    fn wait_presented(&self, o: usize) {
+        let mut c = self.ctrl.lock();
+        // Oldest first.
+        let first = c.outs[o].next;
+        for k in 0..NBATCH {
+            self.reclaim(&mut c, o, (first + k) % NBATCH);
+        }
+    }
+
+    /// Queues a cursor command without ever blocking. When all command slots are in flight
+    /// (the device drains the cursor queue asynchronously), the command is kept as the output's
+    /// `pending` one, coalesced with later ones (a move updates a pending update's position; an
+    /// update replaces anything pending), and the cursor-queue interrupt is armed to send it.
+    fn cursor_cmd(&self, o: usize, mut cmd: CursorCmd) -> Result<(), DisplayError> {
+        let mut cs = self.cursor.lock();
+        cs.pos[o].0 = cmd.x;
+        cs.pos[o].1 = cmd.y;
+        if cmd.ty == cmd::UPDATE_CURSOR {
+            cs.pos[o].2 = cmd.res != 0;
+        }
+        if let Some(p) = cs.pending[o].take()
+            && p.ty == cmd::UPDATE_CURSOR
+            && cmd.ty == cmd::MOVE_CURSOR
+        {
+            cmd = CursorCmd {
+                x: cmd.x,
+                y: cmd.y,
+                ..p
+            };
+        }
+        let sent = self.cursor_submit(&mut cs, o, cmd);
+        drop(cs);
+        if sent {
+            self.cursorq.kick();
+        }
+        Ok(())
+    }
+
+    /// Submits `cmd` or parks it as output `o`'s pending command. Returns whether it was
+    /// submitted.
+    fn cursor_submit(&self, cs: &mut Cursor, o: usize, cmd: CursorCmd) -> bool {
+        loop {
+            while let Some((slot, _)) = self.cursorq.pop_used() {
+                cs.free |= 1 << slot;
+            }
+            if cs.free != 0 {
+                let slot = cs.free.trailing_zeros() as usize;
+                let off = slot * CURSOR_SLOT;
+                hdr(&cs.buf, off, cmd.ty);
+                cs.buf.write::<u32>(off + 24, cmd.scanout);
+                cs.buf.write::<u32>(off + 28, cmd.x);
+                cs.buf.write::<u32>(off + 32, cmd.y);
+                cs.buf.write::<u32>(off + 36, 0);
+                cs.buf.write::<u32>(off + 40, cmd.res);
+                cs.buf.write::<u32>(off + 44, cmd.hot.0);
+                cs.buf.write::<u32>(off + 48, cmd.hot.1);
+                cs.buf.write::<u32>(off + 52, 0);
+                let b = [Buf::out(cs.buf.pa(off), 56)];
+                if self.cursorq.add(&b, slot).is_ok() {
+                    cs.free &= !(1 << slot);
+                    return true;
+                }
+            }
+            cs.pending[o] = Some(cmd);
+            if self.cursorq.enable_irq() {
+                return false;
+            }
+            // The device used slots while we armed the interrupt: reclaim and retry.
+            cs.pending[o] = None;
+        }
+    }
+
+    /// IRQ side of the cursor queue: sends parked commands, disarms when nothing is left.
+    fn cursor_irq(&self) {
+        let mut cs = self.cursor.lock();
+        let mut sent = false;
+        for o in 0..self.outs.len() {
+            if let Some(p) = cs.pending[o].take() {
+                sent |= self.cursor_submit(&mut cs, o, p);
+            }
+        }
+        if cs.pending.iter().all(Option::is_none) {
+            self.cursorq.disable_irq();
+        }
+        drop(cs);
+        if sent {
+            self.cursorq.kick();
+        }
+    }
+}
+
+impl DisplayDevice for GpuOutput {
+    fn name(&self) -> &'static str {
+        "virtio-gpu"
+    }
+
+    fn mode(&self) -> ModeInfo {
+        self.gpu.outs[self.i].fb.lock().mode()
+    }
+
+    fn framebuffer(&self) -> Arc<Framebuffer> {
+        self.gpu.outs[self.i].fb.lock().clone()
+    }
+
+    fn present(&self, damage: &[Rect]) -> Result<u64, DisplayError> {
+        self.gpu.present(self.i, damage)
+    }
+
     fn presented_seq(&self) -> u64 {
-        self.presented.load(Ordering::Acquire)
+        self.gpu.outs[self.i].presented.load(Ordering::Acquire)
     }
 
     fn wait_presented(&self) {
-        let mut c = self.ctrl.lock();
-        // Oldest first.
-        let first = c.next;
-        for k in 0..NBATCH {
-            self.reclaim(&mut c, (first + k) % NBATCH);
-        }
+        self.gpu.wait_presented(self.i);
     }
 
     fn set_cursor(&self, image: &[u32], hot_x: u32, hot_y: u32) -> Result<(), DisplayError> {
@@ -707,96 +801,113 @@ impl DisplayDevice for VirtioGpu {
         {
             return Err(DisplayError::InvalidArgument);
         }
-        let mut c = self.ctrl.lock();
+        let g = self.gpu;
+        let mut c = g.ctrl.lock();
         for (i, px) in image.iter().enumerate() {
-            c.cursor_img.write::<u32>(i * 4, *px);
+            c.outs[self.i].cursor_img.write::<u32>(i * 4, *px);
         }
         let full = Rect::new(0, 0, CURSOR_SIZE, CURSOR_SIZE);
-        let cres = c.cursor_res;
-        self.transfer_sync(&mut c, cres, full, 0)?;
-        let (x, y) = {
-            let cs = self.cursor.lock();
-            (cs.x, cs.y)
-        };
-        let res = c.cursor_res;
+        let cres = c.outs[self.i].cursor_res;
+        g.transfer_sync(&mut c, cres, full, 0)?;
         drop(c);
-        self.cursor_cmd(CursorCmd {
-            ty: cmd::UPDATE_CURSOR,
-            x,
-            y,
-            res,
-            hot: (hot_x, hot_y),
-        })
+        let (x, y, _) = g.cursor.lock().pos[self.i];
+        g.cursor_cmd(
+            self.i,
+            CursorCmd {
+                ty: cmd::UPDATE_CURSOR,
+                scanout: g.outs[self.i].scanout,
+                x,
+                y,
+                res: cres,
+                hot: (hot_x, hot_y),
+            },
+        )
     }
 
     fn hide_cursor(&self) -> Result<(), DisplayError> {
-        let (x, y) = {
-            let cs = self.cursor.lock();
-            (cs.x, cs.y)
-        };
-        self.cursor_cmd(CursorCmd {
-            ty: cmd::UPDATE_CURSOR,
-            x,
-            y,
-            res: 0,
-            hot: (0, 0),
-        })
+        let g = self.gpu;
+        let (x, y, _) = g.cursor.lock().pos[self.i];
+        g.cursor_cmd(
+            self.i,
+            CursorCmd {
+                ty: cmd::UPDATE_CURSOR,
+                scanout: g.outs[self.i].scanout,
+                x,
+                y,
+                res: 0,
+                hot: (0, 0),
+            },
+        )
     }
 
     fn move_cursor(&self, x: u32, y: u32) -> Result<(), DisplayError> {
+        let g = self.gpu;
         // QEMU treats MOVE_CURSOR's resource id as "visible": pass the current state along.
-        let res = if self.cursor.lock().visible {
-            self.cursor_res.load(Ordering::Relaxed)
+        let res = if g.cursor.lock().pos[self.i].2 {
+            g.outs[self.i].cursor_res.load(Ordering::Relaxed)
         } else {
             0
         };
-        self.cursor_cmd(CursorCmd {
-            ty: cmd::MOVE_CURSOR,
-            x,
-            y,
-            res,
-            hot: (0, 0),
-        })
+        g.cursor_cmd(
+            self.i,
+            CursorCmd {
+                ty: cmd::MOVE_CURSOR,
+                scanout: g.outs[self.i].scanout,
+                x,
+                y,
+                res,
+                hot: (0, 0),
+            },
+        )
     }
 
     fn set_mode(&self, width: u32, height: u32) -> Result<ModeInfo, DisplayError> {
-        let mut c = self.ctrl.lock();
+        let g = self.gpu;
+        let o = self.i;
+        let mut c = g.ctrl.lock();
         // In-flight presents reference the old resource, which is unreferenced below.
-        let first = c.next;
+        let first = c.outs[o].next;
         for k in 0..NBATCH {
-            self.reclaim(&mut c, (first + k) % NBATCH);
+            g.reclaim(&mut c, o, (first + k) % NBATCH);
         }
-        let (fb, res) = self.create_scanout(&mut c, width, height)?;
-        let old = c.fb_res;
-        c.fb = fb.clone();
-        c.fb_res = res;
-        *self.fb.lock() = fb;
-        let m = c.fb.mode();
-        display::update_screen_size(m);
-        let _ = self.unref(&mut c, old);
-        info!("virtio-gpu: mode set to {}x{}", m.width, m.height);
+        let (fb, res) = g.create_scanout(&mut c, o, width, height)?;
+        let old = c.outs[o].fb_res;
+        c.outs[o].fb = fb.clone();
+        c.outs[o].fb_res = res;
+        *g.outs[o].fb.lock() = fb;
+        let m = c.outs[o].fb.mode();
+        if o == 0 {
+            display::update_screen_size(m);
+        }
+        let _ = g.unref(&mut c, old);
+        info!(
+            "virtio-gpu: scanout {} mode set to {}x{}",
+            g.outs[o].scanout, m.width, m.height
+        );
         Ok(m)
     }
 
     fn preferred_mode(&self) -> Option<(u32, u32)> {
-        if self.mode_event.swap(false, Ordering::AcqRel) {
-            let mut c = self.ctrl.lock();
-            if let Some((w, h)) = self.display_info(&mut c) {
-                self.preferred
+        let g = self.gpu;
+        let out = &g.outs[self.i];
+        if out.mode_event.swap(false, Ordering::AcqRel) {
+            let mut c = g.ctrl.lock();
+            if let Some((w, h)) = g.display_info(&mut c, out.scanout) {
+                out.preferred
                     .store((w as u64) << 32 | h as u64, Ordering::Relaxed);
             }
         }
-        let p = self.preferred.load(Ordering::Relaxed);
+        let p = out.preferred.load(Ordering::Relaxed);
         let (w, h) = ((p >> 32) as u32, p as u32);
         let m = self.mode();
         (p != 0 && (w, h) != (m.width, m.height)).then_some((w, h))
     }
 
     fn set_observer(&self, obs: Option<Observer>) {
-        self.observer.set(obs);
+        self.gpu.outs[self.i].observer.set(obs);
     }
 
     fn mode_event_pending(&self) -> bool {
-        self.mode_event.load(Ordering::Acquire)
+        self.gpu.outs[self.i].mode_event.load(Ordering::Acquire)
     }
 }

@@ -30,6 +30,8 @@ struct Ctx<'a> {
     focus: Option<u32>,
     /// Animating windows are on the display's planes, not drawn here.
     anim_planes: bool,
+    /// A window drawn without its shadow ([`Engine::paint_without_shadow`]).
+    no_shadow: Option<u32>,
 }
 
 struct Scene<'a> {
@@ -46,6 +48,8 @@ struct Scene<'a> {
     switcher: &'a Switcher,
     snap: Option<Rect>,
     cursor: Option<(&'a CursorImage, Point)>,
+    /// The screen being drawn, in desktop coordinates (the target canvas's bounds).
+    screen: Rect,
 }
 
 /// Paints a window's frame and content (no shadow) with its frame's top-left at `at`.
@@ -156,7 +160,11 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
         let d = w.decor(ctx.look);
         let blur = ctx.look.px(SHADOW_BLUR_IDLE);
         let mask = ctx.shadows.get(d.radius as f32, blur);
-        if dst.w >= mask.min_size() && dst.h >= mask.min_size() && w.mode != crate::Mode::Fullscreen {
+        if dst.w >= mask.min_size()
+            && dst.h >= mask.min_size()
+            && w.mode != crate::Mode::Fullscreen
+            && ctx.no_shadow != Some(w.id)
+        {
             c.draw_shadow(mask, dst.translate(0, ctx.look.px(SHADOW_OFF_IDLE)), ctx.look.shadow_idle.fade(op));
         }
         let src = if dst.size() == w.frame.size() { w.snap.as_ref() } else { w.scaled.as_ref() };
@@ -167,7 +175,7 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
         return;
     }
     let d = w.decor(ctx.look);
-    if w.mode != crate::Mode::Fullscreen {
+    if w.mode != crate::Mode::Fullscreen && ctx.no_shadow != Some(w.id) {
         let focused = ctx.focus == Some(w.id);
         let (blur, off, col) = if focused {
             (SHADOW_BLUR_FOCUS, SHADOW_OFF_FOCUS, ctx.look.shadow_focus)
@@ -182,11 +190,40 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
     draw_body(c, w, w.frame.origin(), ctx.look, (ctx.corner, ctx.corner_r), clip, w.geo.is_none());
 }
 
+/// The wallpaper under `r`, on the screen being drawn (`s.screen`): the primary screen's picture,
+/// placed at that screen's top-left. Where a larger screen goes past it, the picture's last
+/// row and column are repeated (each screen getting its own picture is still to do).
+fn wallpaper(c: &mut Canvas<'_>, s: &Scene<'_>, r: Rect) {
+    let o = s.screen.origin();
+    let w = s.wallpaper.size();
+    let local = r.translate(-o.x, -o.y);
+    let inside = local.intersect(&Rect::new(0, 0, w.w, w.h));
+    if !inside.is_empty() {
+        c.blit(&s.wallpaper.view(), inside, inside.origin().offset(o.x, o.y), BlitMode::Copy);
+    }
+    if inside == local || w.w == 0 || w.h == 0 {
+        return;
+    }
+    // Past the picture: stretch its edge pixels.
+    let view = s.wallpaper.view();
+    for y in local.y..local.bottom() {
+        let sy = y.clamp(0, w.h - 1);
+        for x in local.x..local.right() {
+            if inside.contains(Point::new(x, y)) {
+                continue;
+            }
+            let sx = x.clamp(0, w.w - 1);
+            let px = view.pixel(sx, sy).unwrap_or(0xff00_0000);
+            c.fill_rect(Rect::new(x + o.x, y + o.y, 1, 1), vibe_gfx::Color(px));
+        }
+    }
+}
+
 /// Paints `r` starting from window index `start` (`None`: from the wallpaper up).
 fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: Option<usize>) {
     c.set_clip(r);
     if start.is_none() {
-        c.blit(&s.wallpaper.view(), r, r.origin(), BlitMode::Copy);
+        wallpaper(c, s, r);
     }
     for w in &s.wins[start.unwrap_or(0)..] {
         if !w.drawn() {
@@ -429,6 +466,19 @@ impl Engine {
     }
 
     pub(crate) fn compose(&mut self, target: &mut Canvas<'_>, damage: &Region) {
+        self.compose_with(target, damage, None);
+    }
+
+    /// Paints `region` of the scene as it is into `target` (screen-sized), window `win`
+    /// without its shadow, with no other effect (no animation step, no frame callbacks, no
+    /// damage taken). For a remote viewer's copy of the screen while `win` is dragged: its
+    /// soft shadow cannot be moved like the window, so it would be sent again every frame.
+    pub fn paint_without_shadow(&mut self, target: &mut Canvas<'_>, region: &Region, win: u32) {
+        self.prepare();
+        self.compose_with(target, region, Some(win));
+    }
+
+    fn compose_with(&mut self, target: &mut Canvas<'_>, damage: &Region, no_shadow: Option<u32>) {
         if damage.is_empty() {
             return;
         }
@@ -448,6 +498,7 @@ impl Engine {
             switcher: &self.switcher,
             snap: self.snap.map(|(_, r)| r),
             cursor,
+            screen: target.bounds(),
         };
         let mut ctx = Ctx {
             look: &self.look,
@@ -457,6 +508,7 @@ impl Engine {
             now: self.now,
             focus: self.focus,
             anim_planes: self.anim_planes,
+            no_shadow,
         };
         for r in damage.iter() {
             compose_rect(target, &mut ctx, &scene, *r, 0);

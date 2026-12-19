@@ -50,6 +50,7 @@ extern crate alloc;
 mod animplanes;
 mod clients;
 mod input;
+mod mirror;
 mod options;
 mod prefs;
 mod probe;
@@ -200,6 +201,16 @@ struct ThemeProbe {
     presenting: bool,
 }
 
+/// A screen besides the primary one.
+struct Screen {
+    display: Display,
+    fb: Framebuffer,
+    /// Where it sits in the desktop.
+    at: vibe_gfx::Rect,
+    /// A present not yet known to be done (wait before drawing into `fb` again).
+    pending: bool,
+}
+
 struct Compositor {
     opts: Options,
     /// The desktop fonts (the boot animation's wordmark).
@@ -253,6 +264,12 @@ struct Compositor {
     enc: Vec<u8>,
     enc_h: Vec<u32>,
     cursor: Box<[u32; 64 * 64]>,
+    /// The cursor image's hotspot and whether it is shown (to put it on another screen).
+    cursor_hot: Option<(u32, u32)>,
+    /// Screens besides the primary one (`display`), placed to its right; empty: one screen.
+    extra: Vec<Screen>,
+    /// The screen showing the hardware cursor: 0 the primary, `k` `extra[k - 1]`.
+    cursor_on: usize,
     first_frame: bool,
     /// The kernel moves the hardware cursor from pointer input (`DISPLAY_TRACK_CURSOR` on).
     kernel_cursor: bool,
@@ -283,6 +300,9 @@ struct Compositor {
     /// Where the screencast's channel is in `items` (after the clients and the loader).
     #[cfg(feature = "screencast")]
     cast_item: Option<usize>,
+    /// The remote desktop server's view of the desktop, while it runs ([`mirror`]).
+    mirror: Option<mirror::Mirror>,
+    mirror_item: Option<usize>,
     /// Wallpaper pictures, decoded on a thread.
     wall: wallload::Loader,
     /// Where the loader's thread is in `items`, while it runs.
@@ -377,6 +397,21 @@ fn main() -> i32 {
             return 1;
         }
     };
+    // More screens (a second HDMI port, more virtio-gpu heads): to the primary's right, in
+    // order, top-aligned. Each keeps the mode it booted in.
+    let mut extra = Vec::new();
+    let mut x = screen.w;
+    for i in 1..4 {
+        let Ok(Some(d)) = display.output(i) else { break };
+        match (d.info(), d.map_framebuffer()) {
+            (Ok(inf), Ok(f)) => {
+                let at = vibe_gfx::Rect::new(x, 0, inf.width as i32, inf.height as i32);
+                x += at.w;
+                extra.push(Screen { display: d, fb: f, at, pending: false });
+            }
+            (Err(e), _) | (_, Err(e)) => println!("compositor: screen {}: {:?}, not used", i, e),
+        }
+    }
     let listener = match service::register("compositor") {
         Ok(l) => l,
         Err(e) => {
@@ -407,6 +442,8 @@ fn main() -> i32 {
         window_style: settings.window_style,
         accent: settings.accent,
         gpu_anim: settings.gpu_anim,
+        mirror: settings.mirror,
+        screen_side: settings.screen_side,
         dock_pins: settings.dock_pins.clone(),
         apps: if identity.is_some() {
             // The About entry opens "About RustPi" there.
@@ -467,6 +504,7 @@ fn main() -> i32 {
         (t_engine - t_setup) / 1000,
     );
     eng.set_video_formats(video_formats(&info));
+    eng.set_screens_connected(1 + extra.len() as u8);
     let pacer = (info.flags & vibe_rt::abi::display::FLAG_VSYNC != 0).then(|| {
         println!(
             "compositor: presents complete at vertical sync, {}.{:03} Hz: frames start {}",
@@ -520,6 +558,9 @@ fn main() -> i32 {
         enc: Vec::with_capacity(256),
         enc_h: Vec::new(),
         cursor: Box::new([0; 64 * 64]),
+        cursor_hot: None,
+        extra,
+        cursor_on: 0,
         first_frame: true,
         kernel_cursor: false,
         resyncs: 0,
@@ -538,6 +579,8 @@ fn main() -> i32 {
         cast: screencast::Cast::start(),
         #[cfg(feature = "screencast")]
         cast_item: None,
+        mirror: None,
+        mirror_item: None,
         wall: wallload::Loader::default(),
         wall_item: None,
         net: vibe_rt::net::Watch::new().ok(),
@@ -561,6 +604,11 @@ fn main() -> i32 {
         println!("compositor: window animations can run on the display's planes (Settings -> Appearance; gpuanim=off: never)");
     }
     c.net_changed();
+    if !c.extra.is_empty() {
+        c.arrange_screens();
+    }
+    // The remote desktop server, when its settings turn it on.
+    c.reload_remote_desktop();
     c.setup_cursor();
     c.run()
 }
@@ -581,6 +629,14 @@ impl Compositor {
             let _ = self.display.hide_cursor();
             let _ = self.display.track_cursor(false);
             let _ = self.eng.take_cursor();
+        } else if !self.extra.is_empty() {
+            // The kernel tracks a cursor on one screen only: with several the compositor puts
+            // it on the screen under the pointer itself.
+            let _ = self.display.track_cursor(false);
+            for s in &self.extra {
+                let _ = s.display.hide_cursor();
+            }
+            self.kernel_cursor = false;
         } else {
             self.kernel_cursor = self.display.track_cursor(true).is_ok();
         }
@@ -836,10 +892,52 @@ impl Compositor {
             self.fb.height() as i32,
             self.fb.stride(),
         );
-        let Some(mut canvas) = Canvas::new(self.fb.pixels(), w, h, stride) else {
-            return true;
+        // The other screens: their previous present must be done before drawing again.
+        for s in &mut self.extra {
+            if core::mem::take(&mut s.pending) {
+                let _ = s.display.wait_present_done(Some(Instant::after(
+                    vibe_rt::time::Duration::from_millis(100),
+                )));
+            }
+        }
+        let mirror = self.eng.screen_arrangement().0;
+        let damage = {
+            let Some(canvas) = Canvas::new(self.fb.pixels(), w, h, stride) else {
+                return true;
+            };
+            let mut targets = alloc::vec![canvas];
+            for s in self.extra.iter_mut().filter(|_| !mirror) {
+                let (sw, sh, ss) = (s.fb.width() as i32, s.fb.height() as i32, s.fb.stride());
+                if let Some(c) = Canvas::new_at(s.fb.pixels(), sw, sh, ss, s.at.x, s.at.y) {
+                    targets.push(c);
+                }
+            }
+            self.eng.render_outputs(now, &mut targets)
         };
-        let damage = self.eng.render(now, &mut canvas);
+        if mirror {
+            self.mirror_screens(&damage);
+        }
+        for s in self.extra.iter_mut().filter(|_| !mirror) {
+            let rects: Vec<display::Rect> = damage
+                .iter()
+                .map(|r| r.intersect(&s.at))
+                .filter(|r| !r.is_empty())
+                .map(|r| {
+                    display::Rect::new(
+                        (r.x - s.at.x) as u32,
+                        (r.y - s.at.y) as u32,
+                        r.w as u32,
+                        r.h as u32,
+                    )
+                })
+                .collect();
+            if !rects.is_empty() {
+                match s.display.present(&rects) {
+                    Ok(_) => s.pending = true,
+                    Err(e) => println!("compositor: present on another screen failed: {:?}", e),
+                }
+            }
+        }
         self.draw_fallback(w, h, stride);
         let t1 = Instant::now().as_nanos();
         for c in &mut self.clients {
@@ -855,6 +953,12 @@ impl Compositor {
             }
         }
         if self.rects.is_empty() {
+            // An update the remote desktop server let through while this frame was due
+            // waits for nothing more.
+            let stride = self.fb.stride();
+            if let Some(m) = self.mirror.as_mut() {
+                m.update(self.fb.pixels(), stride, &mut self.eng);
+            }
             return true;
         }
         if let Some(p) = &mut self.theme_probe
@@ -886,6 +990,16 @@ impl Compositor {
                 }
             }
             Err(e) => println!("compositor: present failed: {:?}", e),
+        }
+        if let Some(m) = self.mirror.as_mut()
+            && m.watching
+        {
+            let rs: Vec<(u32, u32, u32, u32)> =
+                self.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
+            let stride = self.fb.stride();
+            m.presented(self.fb.pixels(), stride, &rs, &mut self.eng);
+            let (text, seq) = self.eng.clipboard();
+            m.clipboard(text, seq);
         }
         #[cfg(feature = "screencast")]
         if let Some(c) = &mut self.cast {
@@ -1146,6 +1260,13 @@ impl Compositor {
             self.items.push(wait_item(w, vibe_rt::net::Watch::SIGNAL));
             self.items.len() - 1
         });
+        self.mirror_item = self.mirror.as_ref().map(|m| {
+            self.items.push(wait_item(
+                m.channel(),
+                signals::READABLE | signals::PEER_CLOSED,
+            ));
+            self.items.len() - 1
+        });
         #[cfg(feature = "screencast")]
         {
             self.cast_item = self.cast.as_ref().map(|c| {
@@ -1177,6 +1298,13 @@ impl Compositor {
                     let _ = self.display.move_cursor(p.x, p.y);
                 }
             }
+        }
+        if self
+            .mirror_item
+            .and_then(|k| self.items.get(k))
+            .is_some_and(|i| i.observed != 0)
+        {
+            self.mirror_asked();
         }
         let (_, now) = self.now();
         if self.items[3].observed & signals::PRESENT_DONE != 0
@@ -1239,6 +1367,7 @@ impl Compositor {
                 }
             }
             self.follow_kernel_cursor(now);
+            self.place_cursor();
             if self.decoder.debug_chord && self.opts.debug_keys {
                 println!("compositor: debug chord, crashing on purpose");
                 panic!("debug chord");
@@ -1522,6 +1651,20 @@ impl Compositor {
                     let mem = Memory(&self.clients);
                     self.eng.client_request(now, id, req, &mem);
                 }
+                Ok(Request::RemoteAudio) => {
+                    // A channel to the remote desktop server's sound, when it runs.
+                    let ch = self.mirror.as_mut().and_then(|m| m.audio_connector());
+                    let raw = ch
+                        .as_ref()
+                        .map(|c| vibe_rt::handle::AsHandle::as_handle(c).raw());
+                    let ev = vibe_proto::Event::RemoteAudio { channel: raw };
+                    if ev.encode(&mut self.enc, &mut self.enc_h).is_ok() {
+                        match ch {
+                            Some(c) => self.clients[k].send_handle(&self.enc, c.into_handle()),
+                            None => self.clients[k].send(&self.enc),
+                        }
+                    }
+                }
                 Ok(req) => {
                     if let Request::VideoStop { window } = req {
                         self.clients[k].videos.retain(|v| v.window != window);
@@ -1642,6 +1785,13 @@ impl Compositor {
                     if matches!(setting, vibe_proto::Setting::Scale(_)) {
                         self.log_display();
                     }
+                    if matches!(
+                        setting,
+                        vibe_proto::Setting::Mirror(_) | vibe_proto::Setting::ScreenSide(_)
+                    ) && !self.extra.is_empty()
+                    {
+                        self.arrange_screens();
+                    }
                     self.store.changed(&setting, now)
                 }
                 HostAction::LoadWallpaper { path, size } => {
@@ -1657,6 +1807,7 @@ impl Compositor {
                 HostAction::SetResolution { width, height } => {
                     self.switch_mode(width, height, now);
                 }
+                HostAction::ReloadRemoteDesktop => self.reload_remote_desktop(),
                 HostAction::WifiPower { on } => {
                     // The root resource reduced to network administration; the kernel returns
                     // at once (saving the choice and rejoining run in its own thread).
@@ -1733,6 +1884,9 @@ impl Compositor {
             Ok(fb) => {
                 // The old mapping is unmapped here.
                 self.fb = fb;
+                if let Some(m) = self.mirror.as_mut() {
+                    m.resized(self.fb.width(), self.fb.height());
+                }
                 // The display dropped the video planes with the old mode.
                 self.video.clear();
                 let size = Size::new(self.fb.width() as i32, self.fb.height() as i32);
@@ -1742,9 +1896,17 @@ impl Compositor {
                     (p.x as i64 * size.w as i64 / old.w.max(1) as i64) as i32,
                     (p.y as i64 * size.h as i64 / old.h.max(1) as i64) as i32,
                 );
+                // The other screens move with the primary's new size.
+                if !self.extra.is_empty() {
+                    self.arrange_screens();
+                }
                 self.eng.pointer_motion(now, x, y);
                 let p = self.eng.pointer();
-                let _ = self.display.move_cursor(p.x, p.y);
+                if self.extra.is_empty() {
+                    let _ = self.display.move_cursor(p.x, p.y);
+                } else {
+                    self.place_cursor();
+                }
                 println!(
                     "compositor: mode {}x{} in {} us",
                     size.w,
@@ -1805,12 +1967,155 @@ impl Compositor {
         self.wm_seen = (wins, l, s);
     }
 
+    /// Places the other screens as the settings say: extended to one side of the primary (in
+    /// order, aligned on the shared edge), or mirrored (the desktop is the primary alone and its
+    /// picture is copied onto them, scaled to fit). Repaints everything.
+    fn arrange_screens(&mut self) {
+        let (mirror, side) = self.eng.screen_arrangement();
+        let p = self.eng.screen_size();
+        let (mut along, rects): (i32, Vec<vibe_gfx::Rect>) = (0, Vec::new());
+        let mut rects = rects;
+        for s in &mut self.extra {
+            let (w, h) = (s.at.w, s.at.h);
+            s.at = match side {
+                vibe_proto::SCREEN_LEFT => {
+                    along += w;
+                    vibe_gfx::Rect::new(-along, 0, w, h)
+                }
+                vibe_proto::SCREEN_ABOVE => {
+                    along += h;
+                    vibe_gfx::Rect::new(0, -along, w, h)
+                }
+                vibe_proto::SCREEN_BELOW => {
+                    let r = vibe_gfx::Rect::new(0, p.h + along, w, h);
+                    along += h;
+                    r
+                }
+                _ => {
+                    let r = vibe_gfx::Rect::new(p.w + along, 0, w, h);
+                    along += w;
+                    r
+                }
+            };
+            rects.push(s.at);
+        }
+        if mirror {
+            self.eng.set_outputs(&[]);
+            // The borders around a picture of another shape: cleared once.
+            for s in &mut self.extra {
+                s.fb.pixels().fill(0xff00_0000);
+            }
+            self.cursor_on = 0;
+        } else {
+            self.eng.set_outputs(&rects);
+        }
+        for s in &self.extra {
+            println!(
+                "compositor: another screen, {}x{}, {}",
+                s.at.w,
+                s.at.h,
+                if mirror {
+                    alloc::string::String::from("mirroring the primary one")
+                } else {
+                    alloc::format!("at ({}, {})", s.at.x, s.at.y)
+                }
+            );
+        }
+        self.eng.damage_all();
+        self.place_cursor();
+    }
+
+    /// Mirrored screens: the primary's damaged pixels copied onto each, scaled (nearest pixel)
+    /// to fit and centred, then presented.
+    fn mirror_screens(&mut self, damage: &vibe_gfx::Region) {
+        let src = self.eng.screen_size();
+        let (sw, sstride) = (self.fb.width() as i32, self.fb.stride());
+        for s in &mut self.extra {
+            if core::mem::take(&mut s.pending) {
+                let _ = s.display.wait_present_done(Some(Instant::after(
+                    vibe_rt::time::Duration::from_millis(100),
+                )));
+            }
+            let (m, ox, oy) = mirror_fit(src, s.at.w, s.at.h);
+            let (dw, dstride) = (s.fb.width() as i32, s.fb.stride());
+            let dst = s.fb.pixels();
+            let from = self.fb.pixels();
+            let mut rects = Vec::new();
+            for r in damage.iter() {
+                // The destination pixels whose source falls in `r`.
+                let x0 = ox + r.x * m / 4096;
+                let y0 = oy + r.y * m / 4096;
+                let x1 = (ox + (r.right() * m + 4095) / 4096).min(ox + src.w * m / 4096).min(dw);
+                let y1 = (oy + (r.bottom() * m + 4095) / 4096).min(oy + src.h * m / 4096).min(s.at.h);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    let sy = ((y - oy) * 4096 / m).clamp(0, src.h - 1) as usize;
+                    let srow = &from[sy * sstride..][..sw as usize];
+                    let drow = &mut dst[y as usize * dstride..][..dw as usize];
+                    for x in x0..x1 {
+                        let sx = ((x - ox) * 4096 / m).clamp(0, src.w - 1) as usize;
+                        drow[x as usize] = srow[sx];
+                    }
+                }
+                rects.push(display::Rect::new(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32));
+            }
+            if !rects.is_empty() {
+                match s.display.present(&rects) {
+                    Ok(_) => s.pending = true,
+                    Err(e) => println!("compositor: present on a mirrored screen failed: {:?}", e),
+                }
+            }
+        }
+    }
+
+    /// The display screen `k` is (0: the primary).
+    fn screen_display(&self, k: usize) -> &Display {
+        if k == 0 { &self.display } else { &self.extra[k - 1].display }
+    }
+
+    /// With several screens: the hardware cursor on the screen under the pointer (moved there,
+    /// with its image, and hidden on the one it left), at the pointer's place on it.
+    fn place_cursor(&mut self) {
+        if self.extra.is_empty() || self.opts.sw_cursor {
+            return;
+        }
+        let p = self.eng.pointer();
+        if self.eng.screen_arrangement().0 {
+            // Mirrored: the cursor on every screen, where the picture shows the pointer.
+            let _ = self.display.move_cursor(p.x, p.y);
+            let src = self.eng.screen_size();
+            for s in &self.extra {
+                let (m, ox, oy) = mirror_fit(src, s.at.w, s.at.h);
+                let _ = s.display.move_cursor(ox + p.x * m / 4096, oy + p.y * m / 4096);
+            }
+            return;
+        }
+        let k = self
+            .extra
+            .iter()
+            .position(|s| s.at.contains(p))
+            .map_or(0, |i| i + 1);
+        let origin = if k == 0 { vibe_gfx::Point::new(0, 0) } else { self.extra[k - 1].at.origin() };
+        if k != self.cursor_on {
+            let _ = self.screen_display(self.cursor_on).hide_cursor();
+            self.cursor_on = k;
+            if let Some((hx, hy)) = self.cursor_hot {
+                let _ = self.screen_display(k).move_cursor(p.x - origin.x, p.y - origin.y);
+                let _ = self.screen_display(k).set_cursor(&self.cursor[..], hx, hy);
+            }
+        }
+        let _ = self.screen_display(k).move_cursor(p.x - origin.x, p.y - origin.y);
+    }
+
     fn upload_cursor(&mut self, kind: Option<vibe_wm::CursorKind>) {
         if self.opts.sw_cursor {
             return;
         }
         let Some(kind) = kind else {
-            let _ = self.display.hide_cursor();
+            self.cursor_hot = None;
+            let _ = self.screen_display(self.cursor_on).hide_cursor();
             return;
         };
         let img = self.eng.cursor_image(kind);
@@ -1826,8 +2131,82 @@ impl Compositor {
         }
         let hx = img.hotspot.x.clamp(0, n as i32 - 1) as u32;
         let hy = img.hotspot.y.clamp(0, n as i32 - 1) as u32;
-        if let Err(e) = self.display.set_cursor(&self.cursor[..], hx, hy) {
+        self.cursor_hot = Some((hx, hy));
+        if self.eng.screen_arrangement().0 {
+            for s in &self.extra {
+                let _ = s.display.set_cursor(&self.cursor[..], hx, hy);
+            }
+        }
+        if let Err(e) = self.screen_display(self.cursor_on).set_cursor(&self.cursor[..], hx, hy) {
             println!("compositor: set_cursor: {:?}", e);
+        }
+        if let Some(m) = self.mirror.as_mut() {
+            m.cursor(&self.cursor[..], n as u32, n as u32, (hx, hy));
+        }
+    }
+
+    /// Starts or stops the remote desktop server as its settings file says.
+    fn reload_remote_desktop(&mut self) {
+        let on = mirror::enabled();
+        match (&self.mirror, on) {
+            (None, true) => {
+                self.mirror = mirror::Mirror::start(self.fb.width(), self.fb.height());
+            }
+            (Some(_), false) => {
+                // Our end closing tells the server to go.
+                self.mirror = None;
+                println!("compositor: remote desktop server stopped");
+            }
+            _ => {}
+        }
+    }
+
+    /// What the remote desktop server asked for: a full copy, input, the clipboard.
+    fn mirror_asked(&mut self) {
+        let Some(m) = self.mirror.as_mut() else { return };
+        let asked = m.take();
+        if m.is_gone() {
+            println!("compositor: the remote desktop server exited");
+            self.mirror = None;
+            return;
+        }
+        for a in asked {
+            match a {
+                mirror::Asked::Full => {
+                    let (w, h, stride) = (self.fb.width(), self.fb.height(), self.fb.stride());
+                    if let Some(m) = self.mirror.as_mut() {
+                        m.presented(self.fb.pixels(), stride, &[(0, 0, w, h)], &mut self.eng);
+                    }
+                    let kind = self.eng.cursor();
+                    self.upload_cursor(kind);
+                }
+                mirror::Asked::Update => {
+                    // With a frame on its way the engine is ahead of the framebuffer: that
+                    // frame's present sends the update.
+                    let stride = self.fb.stride();
+                    if let Some(m) = self.mirror.as_mut()
+                        && !self.eng.wants_frame()
+                    {
+                        m.update(self.fb.pixels(), stride, &mut self.eng);
+                    }
+                }
+                mirror::Asked::Input(evs) => {
+                    let (_, now) = self.now();
+                    self.decoder.feed(&mut self.eng, now, &evs);
+                    // The kernel moves the hardware cursor from real devices only.
+                    if !self.opts.sw_cursor {
+                        let p = self.eng.pointer();
+                        let _ = self.display.move_cursor(p.x, p.y);
+                    }
+                }
+                mirror::Asked::Clipboard(t) => {
+                    self.eng.set_clipboard(t);
+                    let seq = self.eng.clipboard().1;
+                    if let Some(m) = self.mirror.as_mut() {
+                        m.clipboard_from_client(seq);
+                    }
+                }
+            }
         }
     }
 
@@ -1969,6 +2348,13 @@ fn launch(command: &str, extra: &[alloc::string::String], caps: Vec<Handle>) -> 
             None
         }
     }
+}
+
+/// How the primary screen's `src` picture fits a `w` x `h` screen when mirrored: the scale in
+/// 1/4096 (never above 1:1 one way and fitting both ways) and the offset that centres it.
+fn mirror_fit(src: Size, w: i32, h: i32) -> (i32, i32, i32) {
+    let m = (w * 4096 / src.w.max(1)).min(h * 4096 / src.h.max(1)).max(1);
+    (m, (w - src.w * m / 4096) / 2, (h - src.h * m / 4096) / 2)
 }
 
 /// The picture formats the display's video plane takes from clients, as the protocol's

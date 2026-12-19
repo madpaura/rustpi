@@ -1,6 +1,6 @@
 //! The Bluetooth host above HCI, as an LE central: scanning, connections, legacy pairing with
 //! bonding (SMP), HID over GATT, input into the kernel input stream, and reconnecting paired
-//! devices when they advertise again.
+//! devices when they advertise again. Classic (BR/EDR) links, for audio devices: [`classic`].
 //!
 //! One thread, one loop: requests from the `BT` system call, then the packets that arrived,
 //! then timers; then a snapshot for the system call. Everything a connection does is driven by
@@ -19,6 +19,11 @@ use vibe_bt::{BdAddr, att, cmd, h4, smp};
 use vibe_usb::hid::{Decoder, Event as HidEvent, ReportDescriptor, Role};
 
 use super::bond::{self, Bond};
+
+#[path = "classic.rs"]
+mod classic;
+#[path = "a2dp.rs"]
+mod a2dp;
 use super::hci::{Hci, Packet};
 use super::{Request, SHARED};
 use crate::drivers::input::{self, DeviceKind, InputDeviceInfo, InputEvent};
@@ -96,6 +101,8 @@ struct Conn {
     /// (diagnostics).
     acl_in: u32,
     last_att: u8,
+    /// A classic link's state (`None`: an LE link).
+    classic: Option<alloc::boxed::Box<classic::Link>>,
 }
 
 struct SeenDevice {
@@ -103,6 +110,12 @@ struct SeenDevice {
     name: Option<String>,
     kind: u8,
     rssi: i8,
+    /// Classic: class of device, and page scan mode and clock offset for paging it.
+    class: Option<u32>,
+    paging: Option<(u8, u16)>,
+    /// LE: a public address whose adverts say it does classic too and is no input device
+    /// (earbuds, speakers): it is paired on its classic side, where audio is.
+    classic_too: bool,
 }
 
 struct Connecting {
@@ -130,6 +143,14 @@ pub struct Host {
     backoff: Vec<(BtAddr, Instant)>,
     /// Input device ids by (identity, service index): reconnections keep their device.
     input_ids: Vec<(BtAddr, usize, u8)>,
+    /// A classic inquiry is running.
+    inquiring: bool,
+    /// Paired classic devices still to call (start-up).
+    reconnect: Vec<BtAddr>,
+    /// The class of device of the connection request just accepted.
+    incoming_class: Option<(BdAddr, u32)>,
+    /// When the audio streams next need the thread.
+    audio_next: Option<Instant>,
 }
 
 fn aes(key: &[u8; 16], block: &mut [u8; 16]) {
@@ -172,9 +193,14 @@ fn kind_code(k: Option<&str>) -> u8 {
 
 impl Host {
     pub fn new(hci: Hci) -> Self {
+        let bonds = bond::load();
         Self {
             hci,
-            bonds: bond::load(),
+            reconnect: Self::classic_bonds(&bonds),
+            inquiring: false,
+            incoming_class: None,
+            audio_next: None,
+            bonds,
             seen: Vec::new(),
             conns: Vec::new(),
             scanning: false,
@@ -198,7 +224,10 @@ impl Host {
                 self.packet(p);
             }
             self.timers();
+            self.audio_next = self.a2dp_all();
             self.update_scan();
+            self.update_inquiry();
+            self.reconnect_next();
             self.publish();
             let deadline = self.next_deadline();
             self.hci.poll(deadline);
@@ -208,6 +237,24 @@ impl Host {
     // ---- requests ----
 
     fn request(&mut self, r: Request) {
+        // A dual-mode device found by its LE adverts: pair its classic side (A2DP lives there;
+        // over LE only input devices are used).
+        let r = match r {
+            Request::Pair(a)
+                if a.addr_type == 0
+                    && self
+                        .seen
+                        .iter()
+                        .any(|s| s.addr == a && s.classic_too) =>
+            {
+                info!(
+                    "bt: {} also does classic Bluetooth (no input service): pairing there",
+                    addr_of(&a)
+                );
+                Request::Pair(classic::classic_addr(BdAddr(a.addr)))
+            }
+            r => r,
+        };
         match r {
             Request::Scan(on) => {
                 self.user_scan_until = on.then(|| Instant::now() + USER_SCAN);
@@ -215,6 +262,22 @@ impl Host {
                     self.seen.clear();
                     // Restart, so the duplicate filter reports everything again.
                     self.set_scan(false);
+                }
+            }
+            Request::Pair(a) if a.addr_type == abi::ADDR_CLASSIC => {
+                self.forget(a, false);
+                self.pair_addr = a;
+                self.pair_reason = abi::REASON_NONE;
+                self.passkey = 0;
+                self.pair_phase = abi::PAIR_CONNECTING;
+                info!("bt: pairing with {} (classic)", addr_of(&a));
+                if self.conns.iter().any(|c| c.peer.addr == a.addr) {
+                    // Connected already (it called us): pair on that link.
+                    if let Some(c) = self.conns.iter_mut().find(|c| c.peer.addr == a.addr) {
+                        c.user = true;
+                    }
+                } else if !self.classic_connect(a, true) {
+                    self.pair_failed(abi::REASON_ERROR);
                 }
             }
             Request::Pair(a) => {
@@ -267,10 +330,11 @@ impl Host {
     /// back); not while a connection is being made.
     fn update_scan(&mut self) {
         let user = self.user_scan_until.is_some();
-        let waiting = self
-            .bonds
-            .iter()
-            .any(|b| !self.conns.iter().any(|c| c.bond == Some(b.addr)));
+        // Paired LE devices advertise when they want us back; classic ones call us.
+        let waiting = self.bonds.iter().any(|b| {
+            b.addr.addr_type != abi::ADDR_CLASSIC
+                && !self.conns.iter().any(|c| c.bond == Some(b.addr))
+        });
         let want = (user || waiting) && self.connecting.is_none();
         if want != self.scanning {
             self.set_scan(want);
@@ -361,6 +425,9 @@ impl Host {
     }
 
     fn event(&mut self, e: &HciEvent<'_>) {
+        if self.classic_event(e) {
+            return;
+        }
         let p = e.params;
         let h16 = |at: usize| {
             p.get(at..at + 2)
@@ -404,6 +471,7 @@ impl Host {
             ENCRYPTION_CHANGE if p.len() >= 4 => {
                 self.encryption(h16(1).unwrap_or(0), p[0], p[3] != 0);
             }
+            event::INQUIRY_COMPLETE => self.inquiring = false,
             ENCRYPTION_KEY_REFRESH if p.len() >= 3 => {
                 self.encryption(h16(1).unwrap_or(0), p[0], true);
             }
@@ -436,12 +504,25 @@ impl Host {
         if self.user_scan_until.is_none() {
             return;
         }
+        // A classic device (from an inquiry): its classic address.
+        let a = if d.le_event.is_none() {
+            classic::classic_addr(d.addr)
+        } else {
+            a
+        };
         let name = d.name().map(String::from);
         let kind = kind_code(d.kind());
         let rssi = d.rssi.unwrap_or(0);
+        let classic_too =
+            d.le_event.is_some() && d.addr_type == 0 && d.classic_too() && !d.offers_hid();
         match self.seen.iter().position(|s| s.addr.addr == a.addr) {
             Some(i) => {
                 let s = &mut self.seen[i];
+                if d.le_event.is_none() {
+                    s.addr = a;
+                    s.class = d.class.or(s.class);
+                    s.paging = d.paging.or(s.paging);
+                }
                 if name.is_some() {
                     s.name = name;
                 }
@@ -451,12 +532,16 @@ impl Host {
                 if rssi != 0 {
                     s.rssi = rssi;
                 }
+                s.classic_too |= classic_too;
             }
             None if self.seen.len() < MAX_SEEN => self.seen.push(SeenDevice {
                 addr: a,
                 name,
                 kind,
                 rssi,
+                class: d.class,
+                paging: d.paging,
+                classic_too,
             }),
             None => {}
         }
@@ -503,6 +588,7 @@ impl Host {
             hid: Vec::new(),
             acl_in: 0,
             last_att: 0,
+            classic: None,
         };
         if let Some(i) = bond {
             let k = self.bonds[i].keys;
@@ -529,6 +615,12 @@ impl Host {
         let mut c = self.conns.swap_remove(i);
         for h in c.hid.iter_mut() {
             release(h);
+        }
+        if let Some(l) = c.classic.as_mut() {
+            l.chans.link_lost(&mut Vec::new());
+            if l.a2dp.is_some() {
+                super::audio::set_state(vibe_abi::bt_audio::STATE_NONE);
+            }
         }
         info!(
             "bt: {} disconnected ({:#04x} {})",
@@ -570,6 +662,11 @@ impl Host {
         };
         let ok = status == 0 && on;
         let mut c = self.conns.swap_remove(i);
+        if c.classic.is_some() {
+            self.classic_encrypted(&mut c, status, on);
+            self.conns.push(c);
+            return;
+        }
         c.encrypted = ok;
         if let Some(p) = c.pairing.as_mut()
             && p.stk
@@ -619,6 +716,11 @@ impl Host {
         };
         let payload = payload.to_vec();
         let mut c = self.conns.swap_remove(i);
+        if c.classic.is_some() {
+            self.classic_frame(&mut c, cid, &payload);
+            self.conns.push(c);
+            return;
+        }
         match cid {
             l2cap::CID_ATT => self.att(&mut c, &payload),
             l2cap::CID_SMP => self.smp(&mut c, &payload),
@@ -878,12 +980,29 @@ impl Host {
         }
     }
 
-    fn discovery_failed(&mut self, c: &Conn, why: &str) {
+    fn discovery_failed(&mut self, c: &mut Conn, why: &str) {
         info!("bt: {}: {}", addr_of(&c.peer), why);
+        self.disconnect(c.handle);
+        // Paired over LE but not an input device, with a public identity: dual-mode earbuds
+        // whose adverts did not say so. Their classic side has the same address: drop the LE
+        // bond (of no use here) and pair there; if nothing answers the page, pairing fails.
+        let public = c.bond.unwrap_or(c.peer);
+        if c.user && why == vibe_bt::gatt::NO_HID && public.addr_type == 0 {
+            // Its LE link ending is not the pairing failing.
+            c.user = false;
+            self.forget(public, false);
+            let a = classic::classic_addr(BdAddr(public.addr));
+            info!("bt: {}: trying its classic side (audio devices pair there)", addr_of(&a));
+            self.pair_addr = a;
+            self.pair_phase = abi::PAIR_CONNECTING;
+            if !self.classic_connect(a, true) {
+                self.pair_failed(abi::REASON_NOT_HID);
+            }
+            return;
+        }
         if c.user {
             self.pair_failed(abi::REASON_NOT_HID);
         }
-        self.disconnect(c.handle);
     }
 
     fn use_hid(&mut self, c: &mut Conn, services: Vec<HidService>) {
@@ -1033,11 +1152,18 @@ impl Host {
             && !c.cancelled
         {
             c.cancelled = true;
+            let a = c.addr;
             // The controller then reports the attempt as failed (Connection Complete).
-            if self.hci.command(LE_CREATE_CONNECTION_CANCEL, &[]).is_err() {
+            let ok = if a.addr_type == abi::ADDR_CLASSIC {
+                self.classic_cancel(&a)
+            } else {
+                self.hci.command(LE_CREATE_CONNECTION_CANCEL, &[]).is_ok()
+            };
+            if !ok {
                 self.connecting = None;
             }
         }
+        self.classic_timers(now);
         let expired: Vec<u16> = self
             .conns
             .iter()
@@ -1099,6 +1225,12 @@ impl Host {
             if let Some(t) = c.att_deadline {
                 at(t);
             }
+        }
+        if let Some(t) = self.classic_deadline() {
+            at(t);
+        }
+        if let Some(t) = self.audio_next {
+            at(t);
         }
         // A backoff ending may let a paired device reconnect at its next advert: nothing to do
         // at that moment itself.

@@ -45,6 +45,10 @@ enum Phase {
     Done,
 }
 
+/// [`Next::Fail`] when the device has no HID service: not an input device (dual-mode audio
+/// devices are paired on their classic side instead).
+pub const NO_HID: &str = "no HID service (not a keyboard, mouse or other input device)";
+
 /// What to do after a response.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Next {
@@ -214,7 +218,7 @@ impl Discovery {
     fn after_services(&mut self) -> Next {
         if self.services.is_empty() {
             self.phase = Phase::Done;
-            return Next::Fail("no HID service (not a keyboard, mouse or other input device)");
+            return Next::Fail(NO_HID);
         }
         self.maps = self.services.iter().map(|_| Vec::new()).collect();
         let (start, end) = self.services[0];

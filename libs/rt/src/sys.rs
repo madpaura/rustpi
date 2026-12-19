@@ -395,6 +395,19 @@ pub fn display_framebuffer(h: u32, cache: u32) -> Result<u32> {
     .map(|v| v as u32)
 }
 
+pub fn display_output(h: u32, index: u32) -> Result<u32> {
+    ret(raw(
+        sys::DISPLAY_OUTPUT,
+        h as u64,
+        index as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
 pub fn display_present(h: u32, rects: &[vibe_abi::DisplayRect]) -> Result<u64> {
     ret(raw(
         sys::DISPLAY_PRESENT,
@@ -951,6 +964,38 @@ pub fn hevc_decode(h: u32, job: &vibe_abi::hevc::Job) -> Result<u64> {
         0,
         0,
     ))
+}
+
+pub fn bt_audio_open(resource: u32) -> Result<u64> {
+    ret(raw(sys::BT_AUDIO_OPEN, resource as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn bt_audio_info(h: u32, out: &mut vibe_abi::BtAudioInfo) -> Result<u64> {
+    ret(raw(
+        sys::BT_AUDIO_INFO,
+        h as u64,
+        out as *mut vibe_abi::BtAudioInfo as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn bt_audio_write(h: u32, generation: u32, frames: &[u8]) -> Result<u64> {
+    ret(raw(
+        sys::BT_AUDIO_WRITE,
+        h as u64,
+        generation as u64,
+        frames.as_ptr() as u64,
+        frames.len() as u64,
+        0,
+        0,
+    ))
+}
+
+pub fn bt_audio_control(h: u32, op: u32) -> Result<u64> {
+    ret(raw(sys::BT_AUDIO_CONTROL, h as u64, op as u64, 0, 0, 0, 0))
 }
 
 pub fn uart_open(port: u32, flags: u64) -> Result<u64> {

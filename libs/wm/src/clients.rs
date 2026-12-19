@@ -247,7 +247,12 @@ impl Engine {
                     t.truncate(cut);
                 }
                 self.clipboard = t;
+                self.clipboard_seq += 1;
             }
+            Request::ReloadRemoteDesktop => self.actions.push_back(HostAction::ReloadRemoteDesktop),
+            // The compositor answers this one itself (it carries a channel to the remote
+            // desktop server); the engine alone has none to give.
+            Request::RemoteAudio => self.send(client, Event::RemoteAudio { channel: None }),
             Request::GetClipboard => {
                 let text = self.clipboard.clone();
                 self.send(client, Event::Clipboard { text });

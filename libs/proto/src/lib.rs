@@ -100,12 +100,16 @@
 //! by `VideoSupport` (event 18; the display's formats, a `u32`, at its end: optional when
 //! decoding, absent means I420), `VideoBuffer` (21, one handle; its last byte the picture
 //! format: I420, the HEVC block's SAND or NV12), `VideoShow` (22; with a
-//! slot: several videos per window), `VideoStop` (23). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
+//! slot: several videos per window), `VideoStop` (23). Remote desktop sound: `RemoteAudio`
+//! (request 25) answered by `RemoteAudio` (event 19, one handle when the server runs), and
+//! [`SOUND_REMOTE`] (sound output 4). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
 //! end of `FullSettings`. Wallpaper: [`Setting::Wallpaper`] / [`Setting::WallpaperMinutes`]
 //! (tags 9 and 10), after them. Window style: [`Setting::WindowStyle`] (tag 11), after those;
 //! the Bay dock's pinned apps: [`Setting::DockPins`] (tag 12), then the accent colour
 //! ([`Setting::Accent`], tag 13), then the display-animation switch ([`Setting::GpuAnim`],
-//! tag 14) and whether the display can ([`Settings::gpu_anim_available`]), last. The accent also rides on `Welcome` and `ThemeChanged`
+//! tag 14) and whether the display can ([`Settings::gpu_anim_available`]), then the screens:
+//! mirrored or extended ([`Setting::Mirror`], tag 15), where the others sit
+//! ([`Setting::ScreenSide`], tag 16) and how many there are ([`Settings::screens`]), last. The accent also rides on `Welcome` and `ThemeChanged`
 //! (a byte after `dark`), so every client's toolkit follows it.
 //!
 //! ## Display: resolution and UI scale
@@ -710,7 +714,8 @@ pub struct Settings {
     /// The modes the display lists (a monitor behind firmware: what it and the link support),
     /// at most [`MAX_DISPLAY_MODES`]; empty: any of [`MODES`].
     pub modes: Vec<Resolution>,
-    /// Where sound goes: one of [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`].
+    /// Where sound goes: one of [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`],
+    /// [`SOUND_BLUETOOTH`], [`SOUND_REMOTE`].
     pub sound_output: u8,
     /// Sound volume in percent, `0..=100` (0: silent).
     pub volume: u8,
@@ -731,7 +736,24 @@ pub struct Settings {
     pub gpu_anim: bool,
     /// The display can animate windows itself (reported by the compositor; not a preference).
     pub gpu_anim_available: bool,
+    /// With several screens: all show the primary one's picture (else the desktop extends over
+    /// them).
+    pub mirror: bool,
+    /// Where the other screens sit, extended: [`SCREEN_RIGHT`], [`SCREEN_LEFT`],
+    /// [`SCREEN_ABOVE`] or [`SCREEN_BELOW`] of the primary one, in order.
+    pub screen_side: u8,
+    /// How many screens are connected (reported by the compositor; not a preference).
+    pub screens: u8,
 }
+
+/// [`Settings::screen_side`]: the other screens to the primary one's right.
+pub const SCREEN_RIGHT: u8 = 0;
+/// … to its left.
+pub const SCREEN_LEFT: u8 = 1;
+/// … above it.
+pub const SCREEN_ABOVE: u8 = 2;
+/// … below it.
+pub const SCREEN_BELOW: u8 = 3;
 
 /// Longest [`Settings::dock_pins`] text.
 pub const MAX_DOCK_PINS: usize = 1024;
@@ -799,6 +821,13 @@ pub const SOUND_AUTO: u8 = 0;
 pub const SOUND_HEADPHONES: u8 = 1;
 /// [`Settings::sound_output`]: HDMI.
 pub const SOUND_HDMI: u8 = 2;
+/// [`Settings::sound_output`]: the connected Bluetooth headset or speaker (else automatic).
+pub const SOUND_BLUETOOTH: u8 = 3;
+/// [`Settings::sound_output`]: the remote desktop client's speakers, while one with sound
+/// is logged in (else automatic). Apps reach it through [`Request::RemoteAudio`].
+pub const SOUND_REMOTE: u8 = 4;
+/// The highest [`Settings::sound_output`] value.
+pub const SOUND_LAST: u8 = SOUND_REMOTE;
 
 impl Default for Settings {
     /// The built-in defaults: light, US layout, UTC, animations on, 24-hour clock, 100 %,
@@ -824,6 +853,9 @@ impl Default for Settings {
             accent: 0,
             gpu_anim: true,
             gpu_anim_available: false,
+            mirror: false,
+            screen_side: SCREEN_RIGHT,
+            screens: 1,
         }
     }
 }
@@ -847,6 +879,8 @@ impl Settings {
             Setting::DockPins(v) => self.dock_pins = v.clone(),
             Setting::Accent(v) => self.accent = *v,
             Setting::GpuAnim(v) => self.gpu_anim = *v,
+            Setting::Mirror(v) => self.mirror = *v,
+            Setting::ScreenSide(v) => self.screen_side = *v,
         }
     }
 
@@ -884,8 +918,8 @@ pub enum Setting {
         /// Height.
         h: u16,
     },
-    /// Where sound goes: [`SOUND_AUTO`], [`SOUND_HEADPHONES`] or [`SOUND_HDMI`] (others are
-    /// rejected).
+    /// Where sound goes: [`SOUND_AUTO`], [`SOUND_HEADPHONES`], [`SOUND_HDMI`],
+    /// [`SOUND_BLUETOOTH`] or [`SOUND_REMOTE`] (others are rejected).
     SoundOutput(u8),
     /// Sound volume in percent, `0..=100` (more is rejected).
     Volume(u8),
@@ -904,6 +938,10 @@ pub enum Setting {
     Accent(u8),
     /// Window animations on the display's hardware where it can ([`Settings::gpu_anim`]).
     GpuAnim(bool),
+    /// Several screens show the same picture ([`Settings::mirror`]).
+    Mirror(bool),
+    /// Where the other screens sit ([`Settings::screen_side`]; others are rejected).
+    ScreenSide(u8),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1123,6 +1161,12 @@ pub enum Request {
         /// Window id.
         window: u32,
     },
+    /// The remote desktop settings (`/data/etc/rdpd.conf`) changed: the compositor starts or
+    /// stops the remote desktop server as they now say (Settings -> Remote Login).
+    ReloadRemoteDesktop,
+    /// Asks for a channel to the remote desktop server's sound (`vibe_rt::remoteaudio`):
+    /// answered by [`Event::RemoteAudio`].
+    RemoteAudio,
 }
 
 /// [`Request::VideoBuffer`] format: I420 (three planes).
@@ -1300,6 +1344,12 @@ pub enum Event {
         /// The formats it takes ([`video_format_bit`]). Encoded after `ok`; a message without
         /// it (the first encoding) means I420 when `ok`.
         formats: u32,
+    },
+    /// Answer to [`Request::RemoteAudio`]: a connector channel to the remote desktop server
+    /// (travels out-of-band), or none when the server is not running.
+    RemoteAudio {
+        /// The channel handle, if any.
+        channel: Option<u32>,
     },
 }
 
@@ -1587,6 +1637,14 @@ impl Setting {
                 w.u8(14);
                 w.bool(*v);
             }
+            Setting::Mirror(v) => {
+                w.u8(15);
+                w.bool(*v);
+            }
+            Setting::ScreenSide(v) => {
+                w.u8(16);
+                w.u8(*v);
+            }
         }
         Ok(())
     }
@@ -1608,6 +1666,8 @@ impl Setting {
             12 => Setting::DockPins(r.str(MAX_DOCK_PINS)?),
             13 => Setting::Accent(r.u8()?),
             14 => Setting::GpuAnim(r.bool()?),
+            15 => Setting::Mirror(r.bool()?),
+            16 => Setting::ScreenSide(r.u8()?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1774,6 +1834,8 @@ impl Request {
                 w.u8(23);
                 w.u32(*window);
             }
+            Request::ReloadRemoteDesktop => w.u8(24),
+            Request::RemoteAudio => w.u8(25),
         }
         Ok(())
     }
@@ -1896,6 +1958,8 @@ impl Request {
                 Request::VideoShow { window, slot, index, area, crop }
             }
             23 => Request::VideoStop { window: r.u32()? },
+            24 => Request::ReloadRemoteDesktop,
+            25 => Request::RemoteAudio,
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;
@@ -2054,11 +2118,19 @@ impl Event {
                 w.u8(settings.accent);
                 w.bool(settings.gpu_anim);
                 w.bool(settings.gpu_anim_available);
+                w.bool(settings.mirror);
+                w.u8(settings.screen_side);
+                w.u8(settings.screens);
             }
             Event::VideoSupport { ok, formats } => {
                 w.u8(18);
                 w.bool(*ok);
                 w.u32(*formats);
+            }
+            Event::RemoteAudio { channel } => {
+                w.u8(19);
+                w.bool(channel.is_some());
+                handles.extend(channel.iter());
             }
         }
         Ok(())
@@ -2067,7 +2139,9 @@ impl Event {
     /// Decodes a message. Total: any input gives `Ok` or `Err`, never a panic.
     pub fn decode(bytes: &[u8], handles: &[u32]) -> Result<Event, DecodeError> {
         check_sizes(bytes, handles)?;
-        no_handles(handles)?;
+        if bytes[0] != 19 {
+            no_handles(handles)?;
+        }
         let mut r = R { b: bytes, pos: 1 };
         let m = match bytes[0] {
             1 => Event::Welcome {
@@ -2150,6 +2224,9 @@ impl Event {
                     accent: r.u8()?,
                     gpu_anim: r.bool()?,
                     gpu_anim_available: r.bool()?,
+                    mirror: r.bool()?,
+                    screen_side: r.u8()?,
+                    screens: r.u8()?,
                 },
             },
             18 => {
@@ -2164,12 +2241,24 @@ impl Event {
                 };
                 Event::VideoSupport { ok, formats }
             }
+            19 => {
+                let ok = r.bool()?;
+                if handles.len() != ok as usize {
+                    return Err(DecodeError::HandleCount);
+                }
+                Event::RemoteAudio {
+                    channel: handles.first().copied(),
+                }
+            }
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;
         Ok(m)
     }
 }
+
+/// The desktop mirror protocol between the compositor and the remote desktop server.
+pub mod mirror;
 
 #[cfg(test)]
 mod tests;

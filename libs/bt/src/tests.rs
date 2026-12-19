@@ -147,10 +147,45 @@ fn le_advertising_reports() {
     assert_eq!(a.rssi, Some(-60));
     assert_eq!((a.addr_type, a.le_event), (1, Some(4)));
     assert_eq!(a.addr.0, [1, 2, 3, 4, 5, 6]);
+    assert!(a.offers_hid());
+    assert_eq!(a.flags(), None);
+    assert!(!a.classic_too());
     let b = it.next().unwrap();
     assert_eq!(b.name(), None);
     assert_eq!(b.rssi, None);
+    // Flags 0x06: LE general discoverable, BR/EDR not supported.
+    assert_eq!(b.flags(), Some(0x06));
+    assert!(!b.classic_too());
+    assert!(!b.offers_hid());
     assert!(it.next().is_none());
+}
+
+#[test]
+fn dual_mode_and_hid_adverts() {
+    let disc = |data: &'static [u8]| event::Discovery {
+        addr: BdAddr([1, 2, 3, 4, 5, 6]),
+        addr_type: 0,
+        le_event: Some(0),
+        rssi: None,
+        class: None,
+        paging: None,
+        data,
+    };
+    // Earbuds: LE general discoverable + simultaneous LE and BR/EDR, a Fast Pair service.
+    let buds = disc(&[2, 0x01, 0x1a, 3, 0x03, 0x2c, 0xfe]);
+    assert!(buds.classic_too());
+    assert!(!buds.offers_hid());
+    // A keyboard that also does classic: the HID service among others.
+    let kb = disc(&[2, 0x01, 0x02, 5, 0x02, 0x0f, 0x18, 0x12, 0x18]);
+    assert!(kb.classic_too());
+    assert!(kb.offers_hid());
+    // An odd-length UUID list is read up to its last whole UUID.
+    let odd = disc(&[4, 0x03, 0x12, 0x18, 0x00]);
+    assert!(odd.offers_hid());
+    // HID appearance category (gamepad 0x03c4) without a service list.
+    assert!(disc(&[3, 0x19, 0xc4, 0x03]).offers_hid());
+    // Empty flags structure: no flags.
+    assert_eq!(disc(&[1, 0x01]).flags(), None);
 }
 
 #[test]
@@ -473,7 +508,7 @@ fn hogp_discovery_asks_for_security_and_reports_no_hid() {
     );
     let (mut d, _) = Discovery::start();
     let r = d.on_response(&[0x11, 6, 1, 0, 0xff, 0xff, 0x00, 0x18]);
-    assert!(matches!(r, Next::Fail(_)));
+    assert_eq!(r, Next::Fail(crate::gatt::NO_HID));
 }
 
 #[test]

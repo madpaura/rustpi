@@ -64,6 +64,8 @@ pub(crate) struct Inner<M> {
     pub(crate) outbox: Vec<Request>,
     /// Requests carrying a handle (`VideoBuffer`), sent with it.
     pub(crate) outbox_handles: Vec<(Request, vibe_rt::Handle)>,
+    /// A remote desktop sound connector was asked for and not answered yet.
+    pub(crate) remote_audio_asked: bool,
     /// The answer to [`Context::video_query`] / [`Context::video_formats`]: the display's
     /// video formats (`vibe_proto::video_format_bit`, 0: no video plane).
     pub(crate) on_video: Option<Box<dyn FnMut(u32) -> M>>,
@@ -157,6 +159,7 @@ impl<M: Clone + 'static> Context<M> {
                 on_visibility: None,
                 outbox: Vec::new(),
                 outbox_handles: Vec::new(),
+                remote_audio_asked: false,
                 on_video: None,
             })),
         }
@@ -304,6 +307,15 @@ impl<M: Clone + 'static> Context<M> {
             .borrow_mut()
             .outbox
             .push(Request::SetSetting { setting: s });
+    }
+
+    /// Asks the compositor to start or stop the remote desktop server as
+    /// `/data/etc/rdpd.conf` now says (Settings -> Remote Login).
+    pub fn reload_remote_desktop(&self) {
+        self.inner
+            .borrow_mut()
+            .outbox
+            .push(Request::ReloadRemoteDesktop);
     }
 
     /// Sends `f(visible)` to `update` when the window is minimized (`false`) or restored

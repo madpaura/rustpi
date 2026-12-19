@@ -21,6 +21,12 @@ const TAG_GET_PITCH: u32 = 0x0004_0008;
 const TAG_GET_OVERSCAN: u32 = 0x0004_000a;
 const TAG_SET_OVERSCAN: u32 = 0x0004_800a;
 const TAG_GET_EDID_BLOCK: u32 = 0x0003_0020;
+/// A given display's EDID block (block, display number, then the bytes).
+const TAG_GET_EDID_BLOCK_DISPLAY: u32 = 0x0003_0023;
+/// How many displays the firmware drives, and which one the framebuffer tags that follow
+/// apply to (it stays chosen for later messages too: put back to 0 after use).
+const TAG_GET_NUM_DISPLAYS: u32 = 0x0004_0013;
+const TAG_SET_DISPLAY_NUM: u32 = 0x0004_8013;
 /// Pixel order 0: blue in the lowest byte (the firmware calls it "BGR").
 const PIXEL_ORDER_BGR: u32 = 0;
 const DEFAULT_SIZE: (u32, u32) = (1280, 800);
@@ -42,6 +48,8 @@ pub fn probe() -> bool {
         format: PixelFormat::Xrgb8888,
     };
     if super::bcm2835_hvs::register(mode) {
+        // The Pi 4's second HDMI port, when a monitor is on it.
+        super::bcm2835_hvs::register_second();
         return true;
     }
     match allocate(w, h) {
@@ -165,19 +173,103 @@ fn edid_block(n: u32) -> Option<[u8; 128]> {
     Some(b)
 }
 
+/// Block `n` of display `display`'s EDID (the Pi 4's second HDMI port is display 1).
+fn edid_block_of(display: u32, n: u32) -> Option<[u8; 128]> {
+    if display == 0 {
+        return edid_block(n);
+    }
+    let mut msg = [0u32; 48];
+    let mut req = [0u32; 34]; // block number, display, 128 bytes
+    req[0] = n;
+    req[1] = display;
+    let v = mbox::build(&mut msg, &[(TAG_GET_EDID_BLOCK_DISPLAY, &req)])
+        .and_then(|k| mbox::property(&mut msg[..k]).map(|_| k))
+        .ok()
+        .and_then(|k| {
+            mbox::find(&msg[..k], TAG_GET_EDID_BLOCK_DISPLAY).map(|v| v.to_vec())
+        })?;
+    if v.len() < 34 || v[0] != n {
+        return None;
+    }
+    let mut b = [0u8; 128];
+    for (i, w) in v[2..34].iter().enumerate() {
+        b[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    // A display that is not there reads as zeros.
+    (b[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]).then_some(b)
+}
+
 /// The display's EDID: the base block and its extensions (up to 3).
 pub(super) fn edid_blocks() -> alloc::vec::Vec<[u8; 128]> {
+    edid_blocks_of(0)
+}
+
+/// Display `display`'s EDID: the base block and its extensions (up to 3).
+pub(super) fn edid_blocks_of(display: u32) -> alloc::vec::Vec<[u8; 128]> {
     let mut v = alloc::vec::Vec::new();
-    let Some(b0) = edid_block(0) else { return v };
+    let Some(b0) = edid_block_of(display, 0) else {
+        return v;
+    };
     let ext = (b0[126] as u32).min(3);
     v.push(b0);
     for n in 1..=ext {
-        match edid_block(n) {
+        match edid_block_of(display, n) {
             Some(b) => v.push(b),
             None => break,
         }
     }
     v
+}
+
+/// How many displays the firmware drives (1 if it cannot say).
+pub(super) fn display_count() -> u32 {
+    let mut msg = [0u32; 16];
+    mbox::build(&mut msg, &[(TAG_GET_NUM_DISPLAYS, &[0])])
+        .and_then(|n| mbox::property(&mut msg[..n]).map(|_| n))
+        .ok()
+        .and_then(|n| mbox::find(&msg[..n], TAG_GET_NUM_DISPLAYS).and_then(|v| v.first().copied()))
+        .filter(|&n| (1..=8).contains(&n))
+        .unwrap_or(1)
+}
+
+/// Display `display`'s size: its HDMI mode, overscan included (as [`size`] for display 0).
+pub(super) fn display_size(display: u32) -> Option<(u32, u32)> {
+    let mut msg = [0u32; 32];
+    let n = mbox::build(
+        &mut msg,
+        &[
+            (TAG_SET_DISPLAY_NUM, &[display]),
+            (TAG_GET_PHYSICAL_SIZE, &[0, 0]),
+            (TAG_GET_OVERSCAN, &[0; 4]),
+            (TAG_SET_DISPLAY_NUM, &[0]),
+        ],
+    )
+    .ok()?;
+    mbox::property(&mut msg[..n]).ok()?;
+    let (w, h) = mbox::find(&msg[..n], TAG_GET_PHYSICAL_SIZE).map(|v| (v[0], v[1]))?;
+    let (t, b, l, r) = mbox::find(&msg[..n], TAG_GET_OVERSCAN)
+        .filter(|v| v.len() >= 4 && v.iter().all(|&x| x <= 512))
+        .map_or((0, 0, 0, 0), |v| (v[0], v[1], v[2], v[3]));
+    let (w, h) = (w + l + r, h + t + b);
+    ((16..=MAX_SIDE).contains(&w) && (16..=MAX_SIDE).contains(&h)).then_some((w, h))
+}
+
+/// Has the firmware turn display `display` on at `w x h`: a framebuffer of that size from it
+/// (in GPU memory, kept: the display goes dark without one), which the HVS driver then takes
+/// the channel of. Display 0 is chosen again afterwards.
+pub(super) fn wake_display(display: u32, w: u32, h: u32) -> bool {
+    let chosen = |d: u32| {
+        let mut msg = [0u32; 16];
+        mbox::build(&mut msg, &[(TAG_SET_DISPLAY_NUM, &[d])])
+            .and_then(|n| mbox::property(&mut msg[..n]))
+            .is_ok()
+    };
+    if !chosen(display) {
+        return false;
+    }
+    let ok = allocate(w, h).is_ok();
+    chosen(0);
+    ok
 }
 
 /// The highest pixel clock the firmware drives the HDMI link at (`hdmi_pixel_freq_limit`; the
@@ -197,16 +289,16 @@ pub(super) fn max_pixel_clock_khz() -> u32 {
 /// Asks the firmware to drive the HDMI output with timing `t` (the tag Linux's firmware-KMS
 /// driver uses). The firmware answers without a status: [`super::bcm2835_hvs`] checks the
 /// result on the display hardware.
-pub(super) fn set_timing(t: &super::edid::Timing) -> Result<(), MboxError> {
+pub(super) fn set_timing(t: &super::edid::Timing, display: u32) -> Result<(), MboxError> {
     const TAG_GET_DISPLAY_ID: u32 = 0x0004_0016;
     const TAG_SET_TIMING: u32 = 0x0004_8017;
-    // The firmware's id of display 0 (2: HDMI 0 on the Pi 3).
+    // The firmware's id of the display (2: HDMI 0, 7: HDMI 1 on the Pi 4).
     let mut msg = [0u32; 24];
-    let id = mbox::build(&mut msg, &[(TAG_GET_DISPLAY_ID, &[0, 0])])
+    let id = mbox::build(&mut msg, &[(TAG_GET_DISPLAY_ID, &[display, 0])])
         .and_then(|n| mbox::property(&mut msg[..n]).map(|_| n))
         .ok()
         .and_then(|n| mbox::find(&msg[..n], TAG_GET_DISPLAY_ID).and_then(|v| v.first().copied()))
-        .unwrap_or(2);
+        .unwrap_or(if display == 0 { 2 } else { 7 });
     let (w, h) = (t.width as u32, t.height as u32);
     let hs = w + t.hfp as u32;
     let he = hs + t.hsync as u32;

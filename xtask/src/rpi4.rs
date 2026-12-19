@@ -137,6 +137,10 @@ pub fn write_jtag_card(out: &Path, system: &Path, cmdline: &str) -> Result<(), S
 /// it, the PL011 on GPIO 14/15 as the console (`disable-bt`). 256 MiB for the VideoCore (the
 /// Pi 3's 128 leave room for three 1080p decoders at about 35 MiB each; every Pi 4 has 1 GiB
 /// or more, and the kernel's device memory still has most of the first GiB).
+/// `hdmi_enable_4kp60`: the first HDMI port may run 3840x2160 at 60 Hz (a 594 MHz pixel clock;
+/// the firmware raises the core clock for it); without it 4K is offered at 30 Hz only.
+/// `max_framebuffers=2`: the firmware drives a monitor on the second HDMI port too (the kernel's
+/// second screen, `bcm2835_hvs::register_second`).
 pub const CONFIG_TXT_CARD: &str = "\
 arm_64bit=1
 kernel=kernel8.img
@@ -145,6 +149,8 @@ enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=256
 disable_splash=1
+hdmi_enable_4kp60=1
+max_framebuffers=2
 ";
 
 /// The Pi 4 card's command line: the Pi 3's (`/data` on the card or a stick, Bluetooth on).
@@ -208,6 +214,8 @@ enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=256
 disable_splash=1
+hdmi_enable_4kp60=1
+max_framebuffers=2
 ";
 
 /// The Pi 4's firmware files a network boot fetches (from `firmware/rpi/boot`).

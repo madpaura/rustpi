@@ -192,7 +192,17 @@ pub fn init() {
         crate::drivers::net::first()
     };
     let ram = crate::mm::frame::managed_pages() * crate::mm::PAGE_SIZE;
+    // `tcptx=KiB`: every TCP connection's send buffer (16..=4096, default 64), charged to the
+    // buffer budget per connection. Measured with the remote desktop over WiFi: 512 KiB kept
+    // the same ~10 MB/s and only absorbed bursts, so the default stays small.
+    let mut tcp = vibe_net::tcp::Params::default();
+    if let Some(k) = bootargs::value("tcptx").and_then(|v| v.parse::<usize>().ok()) {
+        let k = k.clamp(16, 4096);
+        tcp.tx_buf = k * 1024;
+        info!("net: TCP send buffer {} KiB (tcptx=)", k);
+    }
     let cfg = Config {
+        tcp,
         mac: dev.map(|d| vibe_net::MacAddr(d.mac())),
         mtu: dev.map_or(1500, |d| d.mtu()),
         max_sockets: vibe_abi::net::SOCKETS_MAX,

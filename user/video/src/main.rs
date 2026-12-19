@@ -49,7 +49,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use vibe_app::dialogs::{DialogMsg, Dialogs, FileDialog};
-use vibe_app::{Context, SOUND_HDMI, SOUND_HEADPHONES, Setting, Settings, WindowOptions};
+use vibe_app::{
+    Context, SOUND_BLUETOOTH, SOUND_HDMI, SOUND_HEADPHONES, SOUND_LAST, SOUND_REMOTE, Setting,
+    Settings,
+    WindowOptions,
+};
 use vibe_gfx::yuv::{I420, draw_i420};
 use vibe_rt::abi::obj;
 use vibe_rt::time::{Duration, Instant};
@@ -911,7 +915,7 @@ impl Player {
             Key::Char('m') | Key::Char('M') => self.toggle_mute(ui),
             Key::Char('o') | Key::Char('O') => {
                 if let Some((out, _)) = self.sound {
-                    self.cx.set_setting(Setting::SoundOutput((out + 1) % 3));
+                    self.cx.set_setting(Setting::SoundOutput((out + 1) % (SOUND_LAST + 1)));
                 }
             }
             Key::Char('f') | Key::Char('F') => self.cx.set_fullscreen(!self.cx.fullscreen()),
@@ -1066,6 +1070,8 @@ fn sound_text((out, _): (u8, u8)) -> &'static str {
     match out {
         SOUND_HEADPHONES => "headphone jack",
         SOUND_HDMI => "HDMI",
+        SOUND_BLUETOOTH => "Bluetooth",
+        SOUND_REMOTE => "remote desktop",
         _ => "automatic",
     }
 }

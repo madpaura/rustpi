@@ -25,6 +25,7 @@ mod clock;
 mod network;
 mod pages;
 mod preview;
+mod rdp;
 mod remote;
 mod sound;
 mod wallpaper;
@@ -73,6 +74,8 @@ pub enum Msg {
     Accent(CanvasEvent),
     Motion(bool),
     GpuAnim(bool),
+    Mirror(bool),
+    ScreenSide(usize),
     WindowStyle(usize),
     Layout(usize),
     Typed,
@@ -88,6 +91,7 @@ pub enum Msg {
     Wall(wallpaper::WallMsg),
     Net(network::NetMsg),
     Remote(remote::RemoteMsg),
+    Rdp(rdp::RdpMsg),
     Bt(bluetooth::BtMsg),
     Dialog(DialogMsg),
     AboutLogo(CanvasEvent),
@@ -120,6 +124,7 @@ struct SettingsApp {
     pending_res: Option<Resolution>,
     net: network::NetPage,
     remote: remote::RemotePage,
+    rdp: rdp::RdpPage,
     bt: bluetooth::BtPage,
     wall: wallpaper::WallPage,
     dialogs: Dialogs<Msg>,
@@ -141,6 +146,7 @@ impl SettingsApp {
         let mut ids = pages::build(ui, &settings);
         let net = network::NetPage::new(core::mem::take(&mut ids.net), cx);
         let remote = remote::RemotePage::new(core::mem::take(&mut ids.remote), cx);
+        let rdp = rdp::RdpPage::new(core::mem::take(&mut ids.rdp));
         let bt = bluetooth::BtPage::new(core::mem::take(&mut ids.bt), cx, net.admin());
         let identity = pages::identity();
         let wall = wallpaper::WallPage::new(core::mem::take(&mut ids.wall), identity, net.media());
@@ -164,6 +170,7 @@ impl SettingsApp {
             pending_res: None,
             net,
             remote,
+            rdp,
             bt,
             wall,
             dialogs: Dialogs::new(),
@@ -195,6 +202,7 @@ impl SettingsApp {
         }
         if self.section == REMOTE {
             self.remote.refresh(ui);
+            self.rdp.refresh(ui);
         }
         if self.section == APPEARANCE && self.known {
             // Pictures added from elsewhere (a terminal, SSH) show up.
@@ -327,6 +335,11 @@ impl SettingsApp {
         if let Some(k) = self.modes.iter().position(|m| *m == res) {
             ui.set_selected(self.ids.resolution, Some(k));
         }
+        // Several screens: mirrored or where the others sit (the side means nothing mirrored).
+        ui.set_visible(self.ids.screens_card, s.screens > 1);
+        ui.set_checked(self.ids.mirror, s.mirror);
+        ui.set_selected(self.ids.screen_side, Some((s.screen_side as usize).min(3)));
+        ui.set_enabled(self.ids.screen_side, !s.mirror);
         // Scales that would leave less than the minimum logical screen are disabled.
         let allowed = pages::SCALES.map(|p| vibe_proto::scale_allowed(res, p));
         ui.set_items_enabled(self.ids.scale, &allowed);
@@ -614,6 +627,12 @@ impl App for SettingsApp {
             Msg::AboutLogo(_) => {}
             Msg::Motion(on) => self.set(Setting::ReduceMotion(on)),
             Msg::GpuAnim(on) => self.set(Setting::GpuAnim(on)),
+            Msg::Mirror(on) => self.set(Setting::Mirror(on)),
+            Msg::ScreenSide(i) => {
+                if i <= vibe_proto::SCREEN_BELOW as usize && i as u8 != self.settings.screen_side {
+                    self.set(Setting::ScreenSide(i as u8));
+                }
+            }
             Msg::WindowStyle(i) => {
                 if i <= vibe_proto::WINDOW_BAY as usize && i as u8 != self.settings.window_style {
                     self.set(Setting::WindowStyle(i as u8));
@@ -665,7 +684,7 @@ impl App for SettingsApp {
                 }
             }
             Msg::SoundOutput(i) => {
-                if i <= vibe_app::SOUND_HDMI as usize && i as u8 != self.settings.sound_output {
+                if i <= vibe_app::SOUND_LAST as usize && i as u8 != self.settings.sound_output {
                     vibe_rt::println!("settings: sound output {} requested", i);
                     self.set(Setting::SoundOutput(i as u8));
                 }
@@ -684,6 +703,7 @@ impl App for SettingsApp {
                 }
             }
             Msg::Remote(m) => self.remote.update(ui, &mut self.dialogs, m),
+            Msg::Rdp(m) => self.rdp.update(ui, &self.cx, m),
             Msg::Wall(m) => self.wall.update(ui, &mut self.dialogs, &self.cx, m),
             Msg::Bt(m) => self.bt.update(ui, &mut self.dialogs, m),
             Msg::Dialog(m) => self.dialogs.update(ui, m),
