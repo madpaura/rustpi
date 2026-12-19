@@ -35,6 +35,9 @@ pub const CTRL_REQUEST_CONTROL: u16 = 1;
 pub const CTRL_GRANTED_CONTROL: u16 = 2;
 pub const CTRL_COOPERATE: u16 = 4;
 
+/// The screen-to-screen copy's index in the order capability's support array.
+const ORDER_SCRBLT: usize = 2;
+
 /// The share id of our one share.
 pub const SHARE_ID: u32 = 0x0001_03ea;
 
@@ -62,6 +65,8 @@ pub struct ClientCaps {
     pub large_pointer: bool,
     /// Its pointer cache size (color pointers).
     pub pointer_cache: u16,
+    /// It takes the screen-to-screen copy order (order capability, `TS_NEG_SCRBLT_INDEX`).
+    pub scrblt: bool,
 }
 
 fn cap(out: &mut Vec<u8>, typ: u16, body: &[u8]) {
@@ -109,7 +114,8 @@ pub fn demand_active(c: &ServerCaps) -> Vec<u8> {
     b.u16(1);
     b.u16(0);
     add(2, &b);
-    // Order: no drawing orders (bitmaps only).
+    // Order: the screen-to-screen copy only (a dragged window's pixels move on the client).
+    // Clients drop the orders a server does not list, and FreeRDP refuses those it dropped.
     let mut o = alloc::vec![0u8; 16];
     o.u32(0);
     o.u16(1);
@@ -118,7 +124,9 @@ pub fn demand_active(c: &ServerCaps) -> Vec<u8> {
     o.u16(1);
     o.u16(0);
     o.u16(0x0022);
-    o.extend_from_slice(&[0u8; 32]);
+    let mut support = [0u8; 32];
+    support[ORDER_SCRBLT] = 1;
+    o.extend_from_slice(&support);
     o.u16(0);
     o.u16(0);
     o.u32(0);
@@ -343,6 +351,11 @@ fn confirm_active(r: &mut Reader<'_>) -> Res<ClientCaps> {
             8 => {
                 b.u16()?;
                 c.pointer_cache = b.u16().unwrap_or(0);
+            }
+            3 => {
+                // terminalDescriptor .. orderFlags, then orderSupport[32].
+                b.skip(32)?;
+                c.scrblt = b.take(32).is_ok_and(|s| s[ORDER_SCRBLT] != 0);
             }
             26 => c.max_request = b.u32().unwrap_or(0),
             27 => c.large_pointer = b.u16().map(|f| f != 0).unwrap_or(false),

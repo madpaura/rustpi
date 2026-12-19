@@ -189,6 +189,8 @@ fn main() -> i32 {
     let mut conn: Option<conn::Conn> = None;
     let mut connectors: Vec<Channel> = Vec::new();
     let mut stream: Option<Stream> = None;
+    // An update from the compositor is being read (its `Done` not sent yet).
+    let mut reading = false;
     let mut buf = Vec::new();
     let mut hs = Vec::new();
     loop {
@@ -236,10 +238,18 @@ fn main() -> i32 {
                         Err(e) => println!("rdpd: cannot map the screen: {:?}", e),
                     }
                 }
+                Ok(ToServer::Copy { x, y, w, h, dx, dy }) => {
+                    if let Some(c) = conn.as_mut() {
+                        c.copied(x, y, w, h, dx, dy);
+                    }
+                }
                 Ok(ToServer::Damage(rects)) => {
                     if let Some(c) = conn.as_mut() {
                         c.damage(&rects);
                     }
+                    // An update ends here: the compositor writes no more until we are done
+                    // reading the copy.
+                    reading = true;
                 }
                 Ok(ToServer::Cursor {
                     w,
@@ -336,13 +346,17 @@ fn main() -> i32 {
         // The client.
         if let Some(c) = conn.as_mut() {
             let f = screen.as_ref().map(|s| s.frame());
-            c.step(f.as_ref());
+            c.step(f.as_ref(), &chan);
             for m in c.to_desktop.drain(..) {
                 send(&chan, &m);
             }
             if c.dead {
                 conn = None;
             }
+        }
+        if reading && conn.as_ref().is_none_or(|c| c.idle()) {
+            send(&chan, &ToDesktop::Done);
+            reading = false;
         }
         // Wait for any of them.
         let mut items = Vec::with_capacity(4 + connectors.len());

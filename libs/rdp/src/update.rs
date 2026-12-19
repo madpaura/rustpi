@@ -16,6 +16,7 @@ pub const TILE: u32 = 64;
 pub const MAX_PDU: usize = 16 * 1024;
 
 /// Fast-path update codes.
+const UPDATE_ORDERS: u8 = 0x0;
 const UPDATE_BITMAP: u8 = 0x1;
 const UPDATE_PTR_NULL: u8 = 0x5;
 const UPDATE_PTR_DEFAULT: u8 = 0x6;
@@ -93,6 +94,130 @@ pub fn tiles(damage: &[Rect], width: u32, height: u32) -> Vec<Rect> {
     v
 }
 
+/// Damage waiting to be sent, kept on the [`TILE`] grid: each cell holds the bounding box of
+/// what changed inside it. Damage arriving faster than it can be sent (a dragged window: every
+/// frame its old and new places) then merges instead of piling up, and what is sent is each
+/// changed area once, as it is now, however many frames touched it.
+pub struct Dirty {
+    width: u32,
+    height: u32,
+    cols: u32,
+    /// Per cell: `(x0, y0, x1, y1)` inside the cell, or `x0 == x1` when clean.
+    cells: Vec<[u16; 4]>,
+    count: usize,
+}
+
+impl Dirty {
+    pub fn new(width: u32, height: u32) -> Dirty {
+        let mut d = Dirty {
+            width: 0,
+            height: 0,
+            cols: 0,
+            cells: Vec::new(),
+            count: 0,
+        };
+        d.resize(width, height);
+        d
+    }
+
+    /// A new screen size: nothing is dirty.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (w, h) = (width.min(u16::MAX as u32), height.min(u16::MAX as u32));
+        self.width = w;
+        self.height = h;
+        self.cols = w.div_ceil(TILE);
+        self.cells.clear();
+        self.cells.resize((self.cols * h.div_ceil(TILE)) as usize, [0; 4]);
+        self.count = 0;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Marks `r` (clipped to the screen).
+    pub fn add(&mut self, r: Rect) {
+        let (x0, y0) = (r.x.min(self.width), r.y.min(self.height));
+        let x1 = r.x.saturating_add(r.w).min(self.width);
+        let y1 = r.y.saturating_add(r.h).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for cy in y0 / TILE..y1.div_ceil(TILE) {
+            let (ty0, ty1) = ((cy * TILE).max(y0), ((cy + 1) * TILE).min(y1));
+            for cx in x0 / TILE..x1.div_ceil(TILE) {
+                let (tx0, tx1) = ((cx * TILE).max(x0), ((cx + 1) * TILE).min(x1));
+                let c = &mut self.cells[(cy * self.cols + cx) as usize];
+                if c[0] == c[2] {
+                    *c = [tx0 as u16, ty0 as u16, tx1 as u16, ty1 as u16];
+                    self.count += 1;
+                } else {
+                    *c = [
+                        c[0].min(tx0 as u16),
+                        c[1].min(ty0 as u16),
+                        c[2].max(tx1 as u16),
+                        c[3].max(ty1 as u16),
+                    ];
+                }
+            }
+        }
+    }
+
+    /// The client copied `dst` from `dx, dy` pixels up and left of it (a screen-to-screen
+    /// copy): what was waiting in the source waits where it landed too. (Waiting areas inside
+    /// `dst` stay marked: sending them again costs a little, never shows a wrong pixel.)
+    pub fn copied(&mut self, dst: Rect, dx: i32, dy: i32) {
+        if self.count == 0 {
+            return;
+        }
+        let (x0, y0) = (dst.x as i32, dst.y as i32);
+        let (x1, y1) = (x0 + dst.w as i32, y0 + dst.h as i32);
+        let mut moved = Vec::new();
+        for c in self.cells.iter().filter(|c| c[0] != c[2]) {
+            let a = (c[0] as i32 + dx).max(x0);
+            let b = (c[1] as i32 + dy).max(y0);
+            let e = (c[2] as i32 + dx).min(x1);
+            let f = (c[3] as i32 + dy).min(y1);
+            if a < e && b < f {
+                moved.push(Rect {
+                    x: a as u32,
+                    y: b as u32,
+                    w: (e - a) as u32,
+                    h: (f - b) as u32,
+                });
+            }
+        }
+        for r in moved {
+            self.add(r);
+        }
+    }
+
+    /// Marks the whole screen.
+    pub fn all(&mut self) {
+        let (w, h) = (self.width, self.height);
+        self.add(Rect { x: 0, y: 0, w, h });
+    }
+
+    /// The dirty areas, top to bottom, at most one per cell (none larger than a tile and none
+    /// crossing the grid), and all clean again.
+    pub fn take(&mut self) -> Vec<Rect> {
+        let mut v = Vec::with_capacity(self.count);
+        if self.count > 0 {
+            for c in self.cells.iter_mut().filter(|c| c[0] != c[2]) {
+                v.push(Rect {
+                    x: c[0] as u32,
+                    y: c[1] as u32,
+                    w: (c[2] - c[0]) as u32,
+                    h: (c[3] - c[1]) as u32,
+                });
+                *c = [0; 4];
+            }
+        }
+        self.count = 0;
+        v
+    }
+}
+
 /// One tile's TS_BITMAP_DATA: compressed with the planar codec when that is smaller, else
 /// raw (width rounded up to 4 pixels as clients expect; the destination clips it).
 fn bitmap_data(f: &Frame<'_>, t: &Rect, planar: bool, out: &mut Vec<u8>) {
@@ -109,7 +234,10 @@ fn bitmap_data(f: &Frame<'_>, t: &Rect, planar: bool, out: &mut Vec<u8>) {
         f.px[y as usize * f.stride + x as usize]
     };
     if planar {
-        let c = crate::planar::encode(aw, t.h, at);
+        let c = crate::planar::encode_rows(aw, t.h, |y| {
+            let at = (t.y + y) as usize * f.stride + t.x as usize;
+            &f.px[at..at + t.w as usize]
+        });
         if c.len() < (aw * t.h * 4) as usize {
             // Compressed, no compression header (we said NO_BITMAP_COMPRESSION_HDR).
             out.u16(0x0001 | 0x0400);
@@ -162,6 +290,76 @@ pub fn bitmaps(
         count += 1;
     }
     flush(&mut data, &mut count, out);
+}
+
+/// The largest fast-path PDU (its length field has 15 bits).
+const MAX_FASTPATH: usize = 0x7fff;
+
+/// A screen-to-screen copy's order (MS-RDPEGDI 2.2.2.2.1.1.2.7, ScrBlt with SRCCOPY) as an
+/// orders update's data: the client copies `dst`'s size from `(sx, sy)` to `dst`. Every field
+/// is sent, with the order type, so no earlier order's state is relied on.
+fn scrblt_data(dst: Rect, sx: u32, sy: u32) -> Vec<u8> {
+    let mut d = Vec::with_capacity(20);
+    d.u16(1); // numberOrders
+    d.push(0x01 | 0x08); // TS_STANDARD | TS_TYPE_CHANGE
+    d.push(0x02); // TS_ENC_SCRBLT_ORDER
+    d.push(0x7f); // all seven fields
+    for v in [dst.x, dst.y, dst.w, dst.h] {
+        d.u16(v as u16);
+    }
+    d.push(0xcc); // SRCCOPY
+    d.u16(sx as u16);
+    d.u16(sy as u16);
+    d
+}
+
+/// A screen-to-screen copy alone, as one fast-path orders update.
+pub fn scrblt(dst: Rect, sx: u32, sy: u32) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    pdus(UPDATE_ORDERS, &scrblt_data(dst, sx, sy), &mut out);
+    out
+}
+
+/// A screen-to-screen copy and the bitmaps of `damage` (what the move uncovered) as one
+/// fast-path PDU holding two updates. Clients paint a PDU as a whole (FreeRDP: one
+/// begin/end paint per PDU), so the window moves and the area it left is repainted at once;
+/// apart, the client shows the old window's pixels in that area until the bitmaps arrive,
+/// trails while a slow link carries them. `None` when they do not fit one PDU.
+pub fn scrblt_and_bitmaps(
+    f: &Frame<'_>,
+    dst: Rect,
+    sx: u32,
+    sy: u32,
+    damage: &[Rect],
+    planar: bool,
+) -> Option<Vec<u8>> {
+    let o = scrblt_data(dst, sx, sy);
+    let mut body = Vec::with_capacity(MAX_FASTPATH);
+    body.push(UPDATE_ORDERS);
+    body.u16(o.len() as u16);
+    body.extend_from_slice(&o);
+    let ts = tiles(damage, f.width, f.height);
+    if !ts.is_empty() {
+        let mut u = Vec::new();
+        u.u16(0x0001); // UPDATETYPE_BITMAP
+        u.u16(ts.len() as u16);
+        let mut tile = Vec::new();
+        for t in &ts {
+            tile.clear();
+            bitmap_data(f, t, planar, &mut tile);
+            if 3 + body.len() + 3 + u.len() + tile.len() > MAX_FASTPATH {
+                return None;
+            }
+            u.extend_from_slice(&tile);
+        }
+        body.push(UPDATE_BITMAP);
+        body.u16(u.len() as u16);
+        body.extend_from_slice(&u);
+    }
+    let mut pdu = Vec::with_capacity(3 + body.len());
+    fastpath_header(0x00, body.len(), &mut pdu);
+    pdu.extend_from_slice(&body);
+    Some(pdu)
 }
 
 /// A new pointer shape: `w x h` premultiplied `0xAARRGGBB` pixels (row-major), its hotspot,

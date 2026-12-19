@@ -57,7 +57,13 @@ sound, apps fall back to the Pi's own output.
 - TLS 1.3 only, so Windows 10's client (TLS 1.2) cannot connect; no NLA (CredSSP), no
   standard RDP security.
 - Bitmaps are sent losslessly (planar compression): fine on a local network, heavy over slow
-  links.
+  links. A dragged window is sent as a screen-to-screen copy (the client moves the pixels it
+  has) plus the 64×64 tiles that really changed, without its shadow until it is dropped; frames
+  the network cannot take yet are merged, never queued. Over WiFi a fast drag peaks near
+  10 MB/s; a larger TCP send buffer (`tcptx=512`) did not raise that.
+- While a large update is being drawn, Remmina may for an instant show part of the old picture
+  next to the new one (it paints its buffer while FreeRDP is still writing into it); the final
+  picture is always right.
 - No drive, printer or microphone redirection (the device channel is answered, every device
   refused).
 

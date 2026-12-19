@@ -11,9 +11,10 @@ use vibe_rdp::clip::{Clip, Out};
 use vibe_rdp::rdpdr::{self, Rdpdr};
 use vibe_rdp::sound::{self, Format, Sound};
 use vibe_rdp::input::Input;
-use vibe_rdp::update::{Frame, Rect};
+use vibe_rdp::update::{Dirty, Frame, Rect};
 use vibe_rdp::{Event, Session};
 use vibe_rt::Error;
+use vibe_rt::channel::Channel;
 use vibe_rt::handle::AsHandle;
 use vibe_rt::net::TcpStream;
 use vibe_rt::println;
@@ -65,8 +66,12 @@ pub struct Conn {
     sound_started: bool,
     /// Our clock for the sound PDUs' timestamps.
     t0: Instant,
-    /// Damage waiting for the output to drain.
-    dirty: Vec<Rect>,
+    /// Damage waiting for the output to drain, merged on the tile grid: a dragged window's
+    /// frames pile up there as one area each, never as a growing list encoded again and again.
+    dirty: Dirty,
+    /// A screen-to-screen copy waiting for the flush: it goes with the bitmaps of what it
+    /// uncovered, in one PDU (destination, source).
+    copy: Option<(Rect, u32, u32)>,
     pub dead: bool,
     /// What the main loop must tell the compositor.
     pub to_desktop: Vec<ToDesktop>,
@@ -102,7 +107,8 @@ impl Conn {
             rdpdr: Rdpdr::new(),
             sound_started: false,
             t0: Instant::now(),
-            dirty: Vec::new(),
+            dirty: Dirty::new(width, height),
+            copy: None,
             dead: false,
             to_desktop: Vec::new(),
         }
@@ -135,8 +141,10 @@ impl Conn {
         }
     }
 
-    /// Moves bytes and handles events; call after any wake-up.
-    pub fn step(&mut self, frame: Option<&Frame<'_>>) {
+    /// Moves bytes and handles events; call after any wake-up. Input goes to the desktop
+    /// (`desk`) as soon as it is read, before any screen update is encoded: held behind an
+    /// encode, a drag's pointer moves reached the desktop in bunches and the window jumped.
+    pub fn step(&mut self, frame: Option<&Frame<'_>>, desk: &Channel) {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return self.end("did not log in in time");
         }
@@ -146,6 +154,9 @@ impl Conn {
             }
             let moved = self.read();
             self.events(frame);
+            for m in self.to_desktop.drain(..) {
+                let _ = desk.write(&m.encode(), &mut Vec::new());
+            }
             self.flush_damage(frame);
             let sent = self.write();
             if !moved && !sent {
@@ -316,7 +327,9 @@ impl Conn {
                 Event::Input(v) => self.input(&v),
                 Event::Refresh(rects) => {
                     if self.mode == Mode::Desktop {
-                        self.dirty.extend(rects);
+                        for r in rects {
+                            self.dirty.add(r);
+                        }
                     } else {
                         self.send_login();
                     }
@@ -511,7 +524,7 @@ impl Conn {
             return;
         }
         for &(x, y, w, h) in rects {
-            self.dirty.push(Rect {
+            self.dirty.add(Rect {
                 x: x as u32,
                 y: y as u32,
                 w: w as u32,
@@ -520,30 +533,70 @@ impl Conn {
         }
     }
 
-    /// The whole screen is new (a mode change).
-    pub fn full(&mut self, w: u32, h: u32) {
-        self.dirty.clear();
-        self.dirty.push(Rect { x: 0, y: 0, w, h });
-    }
-
-    /// Sends the waiting damage when the output has room, merged when there is much of it.
-    fn flush_damage(&mut self, frame: Option<&Frame<'_>>) {
-        let Some(f) = frame else { return };
-        if self.dirty.is_empty() || self.mode != Mode::Desktop || self.backlog() > BACKLOG {
+    /// An area moved unchanged (a dragged window): the client moves the pixels it has, when
+    /// it takes screen-to-screen copies; else it is damage like any other.
+    pub fn copied(&mut self, x: u16, y: u16, w: u16, h: u16, dx: i16, dy: i16) {
+        if self.mode != Mode::Desktop {
             return;
         }
-        if self.dirty.len() > 64 {
-            let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
-            for r in &self.dirty {
-                x0 = x0.min(r.x);
-                y0 = y0.min(r.y);
-                x1 = x1.max(r.x + r.w);
-                y1 = y1.max(r.y + r.h);
+        let dst = Rect {
+            x: x as u32,
+            y: y as u32,
+            w: w as u32,
+            h: h as u32,
+        };
+        let (sx, sy) = (x as i32 - dx as i32, y as i32 - dy as i32);
+        if self.session.can_copy() && sx >= 0 && sy >= 0 {
+            // One copy per update; an earlier one not flushed yet goes first, alone.
+            if let Some((d, x, y)) = self.copy.take() {
+                self.session.send_copy(d, x, y);
             }
-            self.dirty = alloc::vec![Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }];
+            self.copy = Some((dst, sx as u32, sy as u32));
+            self.dirty.copied(dst, dx as i32, dy as i32);
+        } else {
+            self.dirty.add(dst);
         }
-        let d = core::mem::take(&mut self.dirty);
-        self.session.send_bitmaps(f, &d);
+    }
+
+    /// Nothing waits to be read from the screen copy (the compositor may write it again).
+    pub fn idle(&self) -> bool {
+        (self.dirty.is_empty() && self.copy.is_none()) || self.mode != Mode::Desktop
+    }
+
+    /// The whole screen is new (a mode change).
+    pub fn full(&mut self, w: u32, h: u32) {
+        self.dirty.resize(w, h);
+        self.dirty.all();
+        self.copy = None;
+    }
+
+    /// Sends the waiting damage when the output has room: each changed area once, as it is
+    /// now (frames that came meanwhile are skipped, not queued), in as few updates as the
+    /// client takes, so it paints a frame at once.
+    fn flush_damage(&mut self, frame: Option<&Frame<'_>>) {
+        let Some(f) = frame else { return };
+        if (self.dirty.is_empty() && self.copy.is_none())
+            || self.mode != Mode::Desktop
+            || self.backlog() > BACKLOG
+        {
+            return;
+        }
+        let d = self.dirty.take();
+        match self.copy.take() {
+            Some((dst, sx, sy)) => {
+                // What the copy uncovered (the tiles over its source) travels with it; the
+                // rest (the shadow's ring) after.
+                let src = Rect { x: sx, y: sy, w: dst.w, h: dst.h };
+                let (near, rest): (Vec<Rect>, Vec<Rect>) =
+                    d.iter().partition(|r| overlaps(r, &src));
+                if !self.session.send_copy_and_bitmaps(f, dst, sx, sy, &near) {
+                    self.session.send_copy(dst, sx, sy);
+                    self.session.send_bitmaps(f, &near);
+                }
+                self.session.send_bitmaps(f, &rest);
+            }
+            None => self.session.send_bitmaps(f, &d),
+        }
     }
 
     pub fn cursor(&mut self, w: u16, h: u16, hot: (u16, u16), px: &[u32]) {
@@ -565,4 +618,8 @@ impl Conn {
         let _ = self.write();
         self.end("server stopping");
     }
+}
+
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }

@@ -1083,6 +1083,23 @@ impl Engine {
         self.compose(target, &all);
     }
 
+    /// The window being dragged by its title bar, if one is: its id and the part of its frame
+    /// whose pixels are its own, less the side columns where its rounded corners and
+    /// translucent border show what is behind. A hint for a remote viewer, which can move the
+    /// pixels it already has instead of receiving them again (the compositor checks that they
+    /// really moved unchanged).
+    pub fn dragged_window(&self) -> Option<(u32, Rect)> {
+        let Grab::Move { win, moved: true, .. } = self.grab else { return None };
+        let w = &self.wins[self.idx(win)?];
+        let d = w.decor(&self.look);
+        Some((win, w.frame.inset(d.radius.max(d.border), 0)))
+    }
+
+    /// Where window `id` draws, its shadow included.
+    pub fn window_bounds(&self, id: u32) -> Option<Rect> {
+        self.idx(id).map(|i| self.wins[i].visual_bounds())
+    }
+
     /// Marks the whole screen for repainting (e.g. the framebuffer was lost).
     pub fn damage_all(&mut self) {
         self.damage.add(Rect::new(0, 0, self.screen.w, self.screen.h));
