@@ -97,8 +97,9 @@
 //! 6 of `SetSetting`). A client subscribed with `GetFullSettings` gets `FullSettings` (never
 //! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
 //! (request 19) lets a client resize its own window. Video: `VideoQuery` (request 20) answered
-//! by `VideoSupport` (event 18), `VideoBuffer` (21, one handle; its last byte the picture
-//! format: I420 or the HEVC block's SAND), `VideoShow` (22; with a
+//! by `VideoSupport` (event 18; the display's formats, a `u32`, at its end: optional when
+//! decoding, absent means I420), `VideoBuffer` (21, one handle; its last byte the picture
+//! format: I420, the HEVC block's SAND or NV12), `VideoShow` (22; with a
 //! slot: several videos per window), `VideoStop` (23). Remote desktop sound: `RemoteAudio`
 //! (request 25) answered by `RemoteAudio` (event 19, one handle when the server runs), and
 //! [`SOUND_REMOTE`] (sound output 4). Sound: [`Setting::SoundOutput`] / [`Setting::Volume`] (tags 7 and 8), carried at the
@@ -1104,12 +1105,16 @@ pub enum Request {
         height: u32,
     },
     /// Asks whether the display has a video plane (hardware scaling and colour conversion of
-    /// YUV pictures under the desktop): answered by [`Event::VideoSupport`].
+    /// YUV pictures under the desktop) and which formats it takes: answered by
+    /// [`Event::VideoSupport`].
     VideoQuery,
-    /// Registers a picture buffer for a window's video (one handle: a `VC_BUFFER` VMO) as
-    /// number `index` (replacing a buffer of that number): a picture of `width × height` in
-    /// `format` ([`VIDEO_I420`]: planes at `offsets`, rows `pitches` bytes apart; [`VIDEO_SAND8`],
-    /// [`VIDEO_SAND10`]: the HEVC block's columns, as `vibe_abi::display::VIDEO_SAND8`).
+    /// Registers a picture buffer for a window's video (one handle: a VMO of the kind the
+    /// display takes, a `VC_BUFFER` on the Raspberry Pi, a physically contiguous one on the
+    /// Amlogic boards) as number `index` (replacing a buffer of that number): a picture of
+    /// `width × height` in `format` ([`VIDEO_I420`], [`VIDEO_NV12`]: planes at `offsets`, rows
+    /// `pitches` bytes apart; [`VIDEO_SAND8`], [`VIDEO_SAND10`]: the HEVC block's columns, as
+    /// `vibe_abi::display::VIDEO_SAND8`). A format the display does not take is refused with
+    /// [`ErrorCode::BadValue`].
     VideoBuffer {
         /// Window id.
         window: u32,
@@ -1121,13 +1126,15 @@ pub enum Request {
         width: u32,
         /// Picture height.
         height: u32,
-        /// Byte offsets of the Y, U and V planes.
+        /// Byte offsets of the planes: Y, U, V ([`VIDEO_I420`]) or Y, CbCr and 0
+        /// ([`VIDEO_NV12`]).
         offsets: [u32; 3],
-        /// Row pitches of the Y, U and V planes.
+        /// Row pitches of the planes, as `offsets`.
         pitches: [u32; 3],
         /// BT.709 colours (else BT.601).
         bt709: bool,
-        /// [`VIDEO_I420`], [`VIDEO_SAND8`] or [`VIDEO_SAND10`].
+        /// [`VIDEO_I420`], [`VIDEO_SAND8`], [`VIDEO_SAND10`] or [`VIDEO_NV12`] (this
+        /// protocol's numbers, not the kernel's `display::VIDEO_*`).
         format: u8,
     },
     /// Shows buffer `index` scaled into `area` (content coordinates) as the window's video
@@ -1168,6 +1175,14 @@ pub const VIDEO_I420: u8 = 0;
 pub const VIDEO_SAND8: u8 = 1;
 /// [`Request::VideoBuffer`] format: the HEVC block's 10-bit SAND columns.
 pub const VIDEO_SAND10: u8 = 2;
+/// [`Request::VideoBuffer`] format: NV12 (Y, then one plane of interleaved Cb, Cr pairs at
+/// half resolution both ways; the third `offsets`/`pitches` entry zero): what the Amlogic
+/// boards' decoder writes.
+pub const VIDEO_NV12: u8 = 3;
+/// The bit of `format` in [`Event::VideoSupport`]'s `formats`.
+pub const fn video_format_bit(format: u8) -> u32 {
+    if format < 16 { 1 << format } else { 0 }
+}
 
 /// Buffers a window's videos may register ([`Request::VideoBuffer`]), all slots together.
 pub const MAX_VIDEO_BUFFERS: u8 = 96;
@@ -1326,6 +1341,9 @@ pub enum Event {
         /// The display has a video plane: [`Request::VideoBuffer`] and
         /// [`Request::VideoShow`] work.
         ok: bool,
+        /// The formats it takes ([`video_format_bit`]). Encoded after `ok`; a message without
+        /// it (the first encoding) means I420 when `ok`.
+        formats: u32,
     },
     /// Answer to [`Request::RemoteAudio`]: a connector channel to the remote desktop server
     /// (travels out-of-band), or none when the server is not running.
@@ -1923,7 +1941,7 @@ impl Request {
                 let pitches = [r.u32()?, r.u32()?, r.u32()?];
                 let bt709 = r.bool()?;
                 let format = r.u8()?;
-                if format > VIDEO_SAND10 {
+                if format > VIDEO_NV12 {
                     return Err(DecodeError::BadValue);
                 }
                 Request::VideoBuffer { window, index, buffer: handles[0], width, height, offsets, pitches, bt709, format }
@@ -2104,9 +2122,10 @@ impl Event {
                 w.u8(settings.screen_side);
                 w.u8(settings.screens);
             }
-            Event::VideoSupport { ok } => {
+            Event::VideoSupport { ok, formats } => {
                 w.u8(18);
                 w.bool(*ok);
+                w.u32(*formats);
             }
             Event::RemoteAudio { channel } => {
                 w.u8(19);
@@ -2210,7 +2229,18 @@ impl Event {
                     screens: r.u8()?,
                 },
             },
-            18 => Event::VideoSupport { ok: r.bool()? },
+            18 => {
+                let ok = r.bool()?;
+                // The formats came later: their absence is the first encoding's I420.
+                let formats = if r.pos < r.b.len() {
+                    r.u32()?
+                } else if ok {
+                    video_format_bit(VIDEO_I420)
+                } else {
+                    0
+                };
+                Event::VideoSupport { ok, formats }
+            }
             19 => {
                 let ok = r.bool()?;
                 if handles.len() != ok as usize {

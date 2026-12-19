@@ -19,10 +19,12 @@
 //! Pixels are `u32` `0xAARRGGBB` (little-endian B,G,R,A bytes). The scanout ignores alpha.
 //!
 //! Drivers, in order of preference ([`init`], late-init stage `display`, after virtio): virtio-gpu
-//! (registers itself while virtio devices are probed), a firmware `simple-framebuffer` from the
-//! device tree, a framebuffer from the Raspberry Pi firmware's mailbox ([`super::bcm2835_fb`]),
-//! QEMU `ramfb` (through fw_cfg), else headless. `display=virtio|simplefb|bcm2835|ramfb|none`
-//! on the kernel command line forces one (or none). The two framebuffer drivers
+//! (registers itself while virtio devices are probed), the Amlogic VPU taking over the picture its
+//! boot loader left ([`super::meson_vpu`], page flips; it declines to `simplefb` when anything does
+//! not fit), a firmware `simple-framebuffer` from the device tree, a framebuffer from the
+//! Raspberry Pi firmware's mailbox ([`super::bcm2835_fb`]), QEMU `ramfb` (through fw_cfg), else
+//! headless. `display=virtio|meson|simplefb|bcm2835|ramfb|none` on the kernel command line forces
+//! one (or none; `meson` still falls back to `simplefb`). The two framebuffer drivers
 //! ([`super::lfb`]) have no hardware cursor ([`DisplayDevice::has_hw_cursor`]) and the firmware
 //! one cannot change mode ([`DisplayDevice::fixed_mode`]).
 
@@ -118,6 +120,8 @@ pub enum DisplayError {
     Device,
     /// The device cannot do this (no hardware cursor, fixed mode).
     Unsupported,
+    /// A video picture in memory of a kind the display's plane cannot read.
+    WrongMemory,
 }
 
 /// Cursor images are `CURSOR_SIZE x CURSOR_SIZE` `0xAARRGGBB` premultiplied pixels.
@@ -419,13 +423,77 @@ impl Framebuffer {
     }
 }
 
-/// A YUV picture for the video plane, checked against its buffer and the screen.
+/// Physically contiguous memory holding a picture: `size` bytes at `base`, kept alive by
+/// `owner` (a VMO, or the driver's own pages) for as long as the picture is held.
+#[derive(Clone)]
+pub struct ContiguousMemory {
+    pub base: PhysAddr,
+    pub size: usize,
+    pub owner: Arc<dyn core::any::Any + Send + Sync>,
+}
+
+/// The memory behind a video picture: what each display's video plane can read.
+#[derive(Clone)]
+pub enum PictureMemory {
+    /// Memory given to the Raspberry Pi's firmware (`VC_BUFFER`): the HVS reads it by bus
+    /// address.
+    Vc(Arc<crate::drivers::vcsm::VcBuffer>),
+    /// Physically contiguous RAM (the Amlogic VPU reads it through canvas entries).
+    Contiguous(ContiguousMemory),
+}
+
+/// Which [`PictureMemory`] a display takes (`DisplayInfo::video_caps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryKind {
+    Vc,
+    Contiguous,
+}
+
+impl PictureMemory {
+    pub fn kind(&self) -> MemoryKind {
+        match self {
+            PictureMemory::Vc(_) => MemoryKind::Vc,
+            PictureMemory::Contiguous(_) => MemoryKind::Contiguous,
+        }
+    }
+
+    /// Bytes the picture's planes may span.
+    pub fn size(&self) -> usize {
+        match self {
+            PictureMemory::Vc(b) => b.size(),
+            PictureMemory::Contiguous(c) => c.size,
+        }
+    }
+
+    /// The firmware buffer, if that is the kind.
+    pub fn vc(&self) -> Option<&crate::drivers::vcsm::VcBuffer> {
+        match self {
+            PictureMemory::Vc(b) => Some(b),
+            PictureMemory::Contiguous(_) => None,
+        }
+    }
+
+    /// The contiguous memory, if that is the kind.
+    pub fn contiguous(&self) -> Option<&ContiguousMemory> {
+        match self {
+            PictureMemory::Contiguous(c) => Some(c),
+            PictureMemory::Vc(_) => None,
+        }
+    }
+}
+
+/// A picture for a video plane (YUV video, or the ARGB snapshot of an animating window),
+/// checked against its buffer and the screen.
 #[derive(Clone)]
 pub struct VideoPicture {
     /// The memory (kept alive while shown).
-    pub buffer: Arc<crate::drivers::vcsm::VcBuffer>,
+    pub buffer: PictureMemory,
+    /// `vibe_abi::display::VIDEO_I420`, `VIDEO_NV12`, `VIDEO_SAND8`, `VIDEO_SAND10` or
+    /// `VIDEO_ARGB`.
+    pub format: u32,
     pub bt709: bool,
-    /// One premultiplied ARGB plane (`offsets[0]`, `pitches[0]`), else I420 or SAND.
+    /// One premultiplied ARGB plane (`offsets[0]`, `pitches[0]`; `format` is `VIDEO_ARGB`),
+    /// else YUV (I420, NV12 or SAND).
     pub argb: bool,
     /// SAND (0: not; else the bit depth, 8 or 10): columns of `pitches[0]` rows, luma rows
     /// from `offsets[0]`, chroma rows from `offsets[1]`.
@@ -434,7 +502,8 @@ pub struct VideoPicture {
     pub above: bool,
     /// The plane's own opacity, multiplied with its per-pixel alpha (255: as drawn).
     pub alpha: u8,
-    /// Picture size; Y, U, V byte offsets in the buffer and their pitches.
+    /// Picture size; the planes' byte offsets in the buffer and their pitches (Y, U, V for
+    /// I420; Y, CbCr and a zero entry for NV12; one plane for ARGB).
     pub width: u32,
     pub height: u32,
     pub offsets: [u32; 3],
@@ -464,6 +533,14 @@ pub trait DisplayDevice: Send + Sync {
     /// The framebuffer is scanned out directly: presents complete before they return.
     fn direct_scanout(&self) -> bool {
         false
+    }
+
+    /// Presents complete at a vertical sync of a real display, which refreshes at this rate
+    /// (millihertz, as measured where the driver can): `vibe_abi::display::FLAG_VSYNC`, and the
+    /// rate reported to userspace instead of the 60 Hz hint. `None` (the default): no vertical
+    /// sync to pace by (virtio-gpu, plain framebuffers, a driver that gave up on its interrupt).
+    fn vsync_refresh_mhz(&self) -> Option<u32> {
+        None
     }
 
     /// Current mode of the framebuffer.
@@ -518,9 +595,23 @@ pub trait DisplayDevice: Send + Sync {
         false
     }
 
+    /// The formats [`set_video`](Self::set_video) takes: bit `f` for
+    /// `vibe_abi::display::VIDEO_*` format `f` (`video_format_bit`).
+    fn video_formats(&self) -> u32 {
+        0
+    }
+
+    /// The picture memory [`set_video`](Self::set_video) takes (meaningful with
+    /// [`has_video_plane`](Self::has_video_plane)).
+    fn video_memory(&self) -> MemoryKind {
+        MemoryKind::Vc
+    }
+
     /// Shows `pics` (bottom to top) on video planes under the framebuffer (which then blends
     /// with per-pixel alpha); empty removes them. Takes effect at the next frame. Returns how
-    /// many are shown (the topmost ones the hardware has room for).
+    /// many are shown (the topmost ones the hardware has room for). Pictures in another
+    /// memory kind than [`video_memory`](Self::video_memory) or another format than
+    /// [`video_formats`](Self::video_formats) are refused (`WrongMemory`, `InvalidArgument`).
     fn set_video(&self, pics: Vec<VideoPicture>) -> Result<usize, DisplayError> {
         let _ = pics;
         Err(DisplayError::Unsupported)
@@ -595,7 +686,7 @@ pub(crate) fn update_screen_size(m: ModeInfo) {
 }
 
 /// Display drivers `display=` may name.
-const KINDS: [&str; 5] = ["virtio", "simplefb", "bcm2835", "ramfb", "none"];
+const KINDS: [&str; 6] = ["virtio", "meson", "simplefb", "bcm2835", "ramfb", "none"];
 
 /// May the driver of kind `kind` (`virtio`, `simplefb`, `ramfb`) take the display? Yes unless
 /// `display=` names another (an unknown value is ignored, with a warning from [`init`]).
@@ -614,11 +705,15 @@ pub fn init() {
         && !KINDS.contains(&k)
     {
         warn!(
-            "display: unknown display={} ignored (virtio, simplefb, bcm2835, ramfb or none)",
+            "display: unknown display={} ignored (virtio, meson, simplefb, bcm2835, ramfb or none)",
             k
         );
     }
-    if get().is_none() && wanted("simplefb") {
+    if get().is_none() && wanted("meson") {
+        super::meson_vpu::probe();
+    }
+    // `display=meson` that declined keeps today's picture: never less than the plain driver.
+    if get().is_none() && (wanted("simplefb") || bootargs::value("display") == Some("meson")) {
         super::lfb::probe_simplefb();
     }
     if get().is_none() && wanted("bcm2835") {

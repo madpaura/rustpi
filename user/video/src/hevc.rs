@@ -203,7 +203,7 @@ impl Pictures<'_> {
                     .wait_deadline(s, Some(Instant::now() + Duration::from_millis(200)))
                     .0;
                 // Buffers given back meanwhile are free for the next decode.
-                for b in core::mem::take(&mut s.released) {
+                for (b, _) in core::mem::take(&mut s.released) {
                     if b < self.out.len() {
                         self.out[b] = false;
                     }
@@ -239,6 +239,7 @@ impl Pictures<'_> {
                 layout,
                 data: Vec::new(),
                 buffer: Some(b),
+                ticket: 0,
                 generation,
             });
         }
@@ -264,6 +265,7 @@ impl Pictures<'_> {
             layout,
             data,
             buffer: None,
+            ticket: 0,
             generation,
         })
     }
@@ -290,6 +292,7 @@ pub fn run(
     shared.state.lock().info = Some(Info {
         duration_us,
         video: true,
+        frame_us,
         description: alloc::format!(
             "{}x{} H.265 {}, {} fps",
             cfg.width,
@@ -360,7 +363,7 @@ pub fn run(
                 if s.quit {
                     return;
                 }
-                for b in core::mem::take(&mut s.released) {
+                for (b, _) in core::mem::take(&mut s.released) {
                     if b < p.out.len() {
                         p.out[b] = false;
                     }
@@ -438,7 +441,7 @@ pub fn run(
                 }
                 while s.seek.is_none() && !s.quit {
                     s = shared.cv.wait(s);
-                    for b in core::mem::take(&mut s.released) {
+                    for (b, _) in core::mem::take(&mut s.released) {
                         if b < p.out.len() {
                             p.out[b] = false;
                         }

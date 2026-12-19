@@ -214,11 +214,17 @@ fn run_tests(root: &Option<Handle>, dev: &Devices, filter: &str, mut mgr: Option
         cmd = cmd.arg(filter);
     }
     // The suite may open processes by pid (`process_open` tests), change the network
-    // configuration (`net` tests) and use the secret store (`secrets`, `agent` tests) but not
-    // power off.
+    // configuration (`net` tests), use the secret store (`secrets`, `agent` tests) and the media
+    // hardware (`vdec` tests) but not power off.
     if let Some(r) = root.as_ref().and_then(|r| {
-        r.duplicate(rights::BASIC | rights::OPEN_PROCESS | rights::NET_ADMIN | rights::SECRETS)
-            .ok()
+        r.duplicate(
+            rights::BASIC
+                | rights::OPEN_PROCESS
+                | rights::NET_ADMIN
+                | rights::SECRETS
+                | rights::MEDIA,
+        )
+        .ok()
     }) {
         cmd = cmd.handle(r);
     }

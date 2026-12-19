@@ -8,7 +8,7 @@ pub struct IrqGuard(u64, Mark);
 
 impl IrqGuard {
     #[inline]
-    #[cfg_attr(feature = "selftest", track_caller)]
+    #[track_caller]
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let saved = cpu::irq_save();
@@ -24,16 +24,20 @@ impl Drop for IrqGuard {
 }
 
 /// Where and when a guard masked IRQs, for the self-test watchdog ([`super::irqwatch`]);
-/// nothing in other builds.
+/// nothing in other builds. Either build also tells the stall detector (`crate::stall`, boot
+/// option `wdt=`) where this CPU masked them, when it is on: hence `#[track_caller]` on every
+/// path that makes a mark (a constant argument once inlined).
 #[derive(Clone, Copy)]
 pub struct Mark(#[cfg(feature = "selftest")] super::irqwatch::Mark);
 
 impl Mark {
     /// The mark of a section whose guard just saved `saved` (and masked IRQs).
     #[inline]
-    #[cfg_attr(feature = "selftest", track_caller)]
+    #[track_caller]
     pub fn now(saved: u64) -> Self {
-        let _ = saved;
+        if crate::stall::hooks() && !cpu::daif_irqs_masked(saved) {
+            crate::stall::masked(core::panic::Location::caller());
+        }
         Mark(
             #[cfg(feature = "selftest")]
             super::irqwatch::Mark::now(!cpu::daif_irqs_masked(saved)),
@@ -45,6 +49,9 @@ impl Mark {
 /// measure how long they were masked.
 #[inline]
 pub fn restore_marked(saved: u64, mark: Mark) {
+    if crate::stall::hooks() && !cpu::daif_irqs_masked(saved) {
+        crate::stall::unmasked();
+    }
     #[cfg(feature = "selftest")]
     if !cpu::daif_irqs_masked(saved) {
         super::irqwatch::ended(mark.0);

@@ -369,9 +369,13 @@ pub mod sys {
     /// Each picture is a buffer from `VC_BUFFER` (needs `READ`); the display keeps it alive
     /// while shown. The list replaces the previous one at the next frame. The hardware's line
     /// memory may not hold them all: the topmost that fit are shown, their count returned.
+    /// The memory a display takes and its formats are in `DisplayInfo::video_caps`: a
+    /// `VC_BUFFER` VMO (`display::VIDEO_MEM_VC`, the Raspberry Pi) or a physically contiguous
+    /// VMO (`display::VIDEO_MEM_CONTIGUOUS`, the Amlogic boards: one plane, the topmost
+    /// picture shown). A replaced picture may still be read until the frame after the call.
     /// Errors: `UNSUPPORTED` (no video plane: `display::FLAG_VIDEO_PLANE` unset), `INVALID`
-    /// (format, sizes, offsets outside the buffer, `dst` outside the screen, `n` too large),
-    /// `WRONG_TYPE` (not a `VC_BUFFER` VMO).
+    /// (a format the display does not take, sizes, offsets outside the buffer, `dst` outside
+    /// the screen, `n` too large), `WRONG_TYPE` (not the kind of VMO the display takes).
     pub const DISPLAY_VIDEO: u64 = 109;
 
     // ---- input (`obj::INPUT_QUEUE`) --------------------------------------------------------
@@ -709,8 +713,46 @@ pub mod sys {
     /// the device answers), `PAUSE` (suspend it), `FLUSH` (drop what is queued). Needs `WRITE`.
     pub const BT_AUDIO_CONTROL: u64 = 192;
 
+    // ---- hardware video decoder (`obj::VIDEO_DECODER`; the model is [`super::vdec`]) ---------
+    /// `vdec_open(resource_h, codec, flags) -> handle`. Opens a decoding session for `codec`
+    /// (`vdec::CODEC_H264`; `flags` 0). Needs a resource with `rights::MEDIA`. The handle has
+    /// `BASIC | READ | WRITE`. Errors: `ACCESS`, `WRONG_TYPE`, `UNSUPPORTED` (no hardware
+    /// decoder on this machine, or another codec), `BUSY` (a session is open: one at a time),
+    /// `NO_MEMORY` (the media pool has no room for the session's buffers), `IO` (the firmware
+    /// file is missing or the decoder did not start), `INVALID`.
+    pub const VDEC_OPEN: u64 = 193;
+    /// `vdec_feed(h, buf, len, timestamp) -> 0`. Needs `WRITE`. Queues one packet (whole NAL
+    /// units, Annex B: an access unit, the parameter sets with the first one and after a flush)
+    /// with `timestamp` (any value but `u64::MAX`), carried to the pictures decoded from it.
+    /// `len <= vdec::PACKET_MAX`. Errors: `SHOULD_WAIT` (the input queue is full: wait for
+    /// `WRITABLE`), `BAD_STATE` (after `CONTROL_DRAIN`, or the session stopped on an error),
+    /// `NO_MEMORY`, `INVALID`.
+    pub const VDEC_FEED: u64 = 194;
+    /// `vdec_next(h, out: *mut VdecEvent, len) -> size`. Needs `READ`. Takes the oldest event
+    /// (`vdec::EVENT_*`). Errors: `SHOULD_WAIT` (none: wait for `READABLE`),
+    /// `BUFFER_TOO_SMALL`.
+    pub const VDEC_NEXT: u64 = 195;
+    /// `vdec_release(h, index, ticket) -> 0`. Needs `WRITE`. Gives the picture of an
+    /// `EVENT_PICTURE` (its buffer `index` and `ticket`) back to the decoder, which may then write
+    /// that buffer again. Errors: `BAD_STATE` (not held under that ticket: released already, or
+    /// a flush or the session's end took it back; harmless), `INVALID`.
+    pub const VDEC_RELEASE: u64 = 196;
+    /// `vdec_buffer(h, set, index, out: *mut VdecBuffer) -> vmo_h`. Needs `READ`. Buffer
+    /// `index` of buffer set `set` (announced by `EVENT_FORMAT`) as a VMO with `BASIC | READ |
+    /// MAP` (never writable), and its layout into `out`. The VMO is physically contiguous
+    /// memory below 4 GiB, what the board's display takes (`DISPLAY_VIDEO`); mapped, a picture
+    /// reads right from the CPU once its `EVENT_PICTURE` was taken (the kernel invalidates the
+    /// caches then). Errors: `NOT_FOUND` (no such set or index: an older set is gone once a new
+    /// one is announced), `LIMIT`.
+    pub const VDEC_BUFFER: u64 = 197;
+    /// `vdec_control(h, op) -> 0`. Needs `WRITE`. `vdec::CONTROL_DRAIN`: the end of the stream
+    /// (what is queued is decoded, the pictures the decoder holds back come out, then
+    /// `EVENT_END`). `vdec::CONTROL_FLUSH`: a seek (see [`super::vdec`]). Errors: `INVALID`,
+    /// `BAD_STATE` (the session stopped on an error: a flush restarts it).
+    pub const VDEC_CONTROL: u64 = 198;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 193;
+    pub const COUNT: u64 = 199;
 }
 
 /// UART (`sys::UART_*`).
@@ -1011,6 +1053,135 @@ pub mod vc {
     pub const BUFFER_MAX: usize = 16 << 20;
 }
 
+/// The hardware video decoder (`sys::VDEC_*`, `obj::VIDEO_DECODER`): the Amlogic S905X3
+/// boards' H.264 decoder (the Banana Pi BPI-M5 and BPI-M2 Pro). Machines without one answer
+/// `VDEC_OPEN` with `UNSUPPORTED`.
+///
+/// # Model
+/// One session at a time on the machine. It runs in the kernel (a thread of its own talks to
+/// the decoder); the handle is a queue each way, and the client waits on it with its other
+/// handles:
+/// * **Input**: `VDEC_FEED` copies one packet and its timestamp into the session's queue (at
+///   most [`INPUT_PACKETS`] packets and [`INPUT_BYTES`] bytes); `WRITABLE` is asserted while
+///   there is room. Back-pressure starts at the pictures: the decoder stops while the client
+///   holds every picture buffer, its stream ring then fills, then the queue.
+/// * **Output**: `VDEC_NEXT` takes the next event, `READABLE` while one waits:
+///   [`EVENT_FORMAT`] announces a buffer set (`set`, `count` buffers, the stream's size) before
+///   its first picture; [`EVENT_PICTURE`] says buffer `index` of `set` holds a picture
+///   (timestamp, visible size and crop, [`PICTURE_ERROR`]) and gives it a `ticket`;
+///   [`EVENT_END`] follows the last picture after [`CONTROL_DRAIN`]; [`EVENT_ERROR`] says the
+///   session stopped (`error` an `err` code, `reason` a [`REASON_*`](REASON_MEMORY)). Pictures
+///   come in presentation order.
+/// * **Buffers**: a set is fixed for a stream size: the client gets each buffer once
+///   (`VDEC_BUFFER`: a read-only VMO and its NV12 layout) and registers it with the compositor
+///   once. A stream whose size changes needs [`CONTROL_FLUSH`] (`EVENT_ERROR` with
+///   [`REASON_RESOLUTION`]); the next picture then comes with a new set.
+/// * **Pictures** are the client's until `VDEC_RELEASE` with their ticket; then the decoder may
+///   write the buffer again. The client keeps a picture that is on screen until the display has
+///   the next one (a replaced picture may be read until the next vertical sync).
+/// * **Flush** ([`CONTROL_FLUSH`], for a seek): the queue, the decoded pictures and every
+///   ticket are dropped, the decoder is stopped and started again with the same buffer set,
+///   which stays valid (nothing to register again). From then on the decoder may write any
+///   buffer of the set, the one on screen included: hide the picture first. Feed again from a
+///   key frame with its parameter sets.
+///
+/// # Lifetime
+/// A buffer's memory goes back to the media pool only when the last reference is gone: the
+/// session's, every handle and mapping of its VMO, and the display's while it shows it. A new
+/// session never receives memory a VMO still holds. Closing the last handle to the session,
+/// or the process ending, stops it and powers the decoder down; `VDEC_OPEN` waits up to a
+/// second for a session that is closing.
+pub mod vdec {
+    /// `VDEC_OPEN` codecs.
+    pub const CODEC_H264: u64 = 1;
+    /// The input queue: packets and bytes.
+    pub const INPUT_PACKETS: usize = 16;
+    pub const INPUT_BYTES: usize = 8 << 20;
+    /// The largest packet `VDEC_FEED` takes.
+    pub const PACKET_MAX: usize = 4 << 20;
+    /// `VdecEvent::kind`.
+    pub const EVENT_FORMAT: u32 = 1;
+    pub const EVENT_PICTURE: u32 = 2;
+    pub const EVENT_END: u32 = 3;
+    pub const EVENT_ERROR: u32 = 4;
+    /// `VdecEvent::flags`: the decoder flagged errors in this picture.
+    pub const PICTURE_ERROR: u32 = 1;
+    /// `VdecBuffer::format`: NV12 (`display::VIDEO_NV12`).
+    pub const FORMAT_NV12: u32 = super::display::VIDEO_NV12;
+    /// `VDEC_CONTROL` operations.
+    pub const CONTROL_DRAIN: u64 = 1;
+    pub const CONTROL_FLUSH: u64 = 2;
+    /// `EVENT_ERROR` reasons. The media pool has no room for the stream's pictures.
+    pub const REASON_MEMORY: u32 = 1;
+    /// The decoder refused the picture size (`VdecEvent::width`/`height` when known).
+    pub const REASON_SIZE: u32 = 2;
+    /// The decoder's firmware gave up on the stream.
+    pub const REASON_STREAM: u32 = 3;
+    /// The decoder stopped answering.
+    pub const REASON_TIMEOUT: u32 = 4;
+    /// The picture size changed in the stream: flush and feed again.
+    pub const REASON_RESOLUTION: u32 = 5;
+    /// Anything else.
+    pub const REASON_OTHER: u32 = 6;
+}
+
+/// `VDEC_NEXT`'s event (72 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VdecEvent {
+    /// `vdec::EVENT_*`.
+    pub kind: u32,
+    /// The buffer set (`EVENT_FORMAT`, `EVENT_PICTURE`).
+    pub set: u32,
+    /// `EVENT_PICTURE`: the buffer holding it.
+    pub index: u32,
+    /// `EVENT_PICTURE`: `vdec::PICTURE_ERROR`.
+    pub flags: u32,
+    /// `EVENT_PICTURE`: what `VDEC_RELEASE` names it by.
+    pub ticket: u32,
+    /// `EVENT_FORMAT`: buffers in the set.
+    pub count: u32,
+    /// `EVENT_PICTURE`: the timestamp of the packet it came from (`u64::MAX`: none matched).
+    pub timestamp: u64,
+    /// The visible size (`EVENT_FORMAT`, `EVENT_PICTURE`, `EVENT_ERROR` with `REASON_SIZE`).
+    pub width: u32,
+    pub height: u32,
+    /// The part of the buffer to show (always at 0, 0 today, the visible size).
+    pub crop: DisplayRect,
+    /// `EVENT_ERROR`: an `err` code and a `vdec::REASON_*`.
+    pub error: i32,
+    pub reason: u32,
+    /// `EVENT_PICTURE`: microseconds from its packet reaching the decoder to the picture
+    /// coming out (decode plus reordering).
+    pub latency_us: u32,
+    pub _reserved: u32,
+}
+
+/// `VDEC_BUFFER`'s layout of a picture buffer (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VdecBuffer {
+    /// `vdec::FORMAT_NV12`.
+    pub format: u32,
+    /// Bytes of the VMO.
+    pub size: u32,
+    /// Luma and interleaved chroma: byte offsets in the VMO and bytes per row.
+    pub offsets: [u32; 2],
+    pub pitches: [u32; 2],
+    /// The visible size and the coded one (whole macroblocks).
+    pub width: u32,
+    pub height: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    /// Rows of each plane in the buffer.
+    pub luma_rows: u32,
+    pub chroma_rows: u32,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<VdecEvent>() == 72 && core::mem::size_of::<VdecBuffer>() == 48
+);
+
 /// Error codes. Syscalls return `-(code)`.
 pub mod err {
     pub const NOSYS: i64 = 1;
@@ -1142,6 +1313,8 @@ pub mod obj {
     pub const MEDIA_WATCH: u32 = 20;
     /// The Bluetooth audio output (`sys::BT_AUDIO_OPEN`).
     pub const BT_AUDIO: u32 = 21;
+    /// A hardware video decoding session on the Amlogic boards (`VDEC_OPEN`).
+    pub const VIDEO_DECODER: u32 = 22;
 }
 
 /// Handle rights.
@@ -1163,8 +1336,8 @@ pub mod rights {
     /// (`SECRET_READ`, `SECRET_WRITE`, `SECRET_REMOVE`), nothing else. Not implied by
     /// `MANAGE`.
     pub const SECRETS: u32 = 1 << 10;
-    /// Resource: may open the VideoCore's media services (`VC_OPEN`: video decode, audio,
-    /// camera).
+    /// Resource: may open the media hardware: the VideoCore's services (`VC_OPEN`: video
+    /// decode, audio, camera; `VC_BUFFER`) and a hardware video decoder (`VDEC_OPEN`).
     pub const MEDIA: u32 = 1 << 11;
     /// `HANDLE_DUPLICATE`: keep the same rights.
     pub const SAME: u32 = u32::MAX;
@@ -1175,10 +1348,12 @@ pub mod rights {
 pub mod signals {
     /// Channel: a message is queued. Console, input queue: input is available. Socket:
     /// data, end of stream or an error can be read; listener: a connection can be accepted.
-    /// GPIO pin: an edge it watches happened since the last `GPIO_EVENTS`.
+    /// GPIO pin: an edge it watches happened since the last `GPIO_EVENTS`. Video decoder: an
+    /// event waits for `VDEC_NEXT`.
     pub const READABLE: u32 = 1 << 0;
     /// Channel: the peer's queue has room. Socket: connected and the send buffer has room
-    /// (also asserted when a connect failed: the next call reports the error).
+    /// (also asserted when a connect failed: the next call reports the error). Video decoder:
+    /// its input queue has room for a packet.
     pub const WRITABLE: u32 = 1 << 1;
     /// Channel: the other endpoint is closed. Socket: the peer will send nothing more
     /// (FIN received, reset, timed out, closed).
@@ -1273,8 +1448,18 @@ pub mod fs {
 ///    loop is: wait for input/timer → draw → present → wait `PRESENT_DONE` → repeat. Include
 ///    `PRESENT_DONE` in the wait set only while a present is in flight (it is level-triggered
 ///    and stays asserted when idle).
-/// 5. Pacing: there is no vblank. Draw at most once per `1e6 / refresh_mhz` ms (a timer), and
-///    never more often than presents complete; draw nothing when nothing changed (0 % CPU).
+/// 5. Pacing: without `display::FLAG_VSYNC` there is no vblank. Draw at most once per
+///    `1e6 / refresh_mhz` ms (a timer), and never more often than presents complete; draw
+///    nothing when nothing changed (0 % CPU).
+/// 6. With `display::FLAG_VSYNC` (a real display flipping buffers: the Banana Pi's VPU) a
+///    present is copied at once but shown at the next vertical sync, and completes there:
+///    `PRESENT_DONE` rises in the vertical-sync interrupt, and `refresh_mhz` is the display's
+///    real rate (as measured, not the nominal one). A frame drawn right after a completion waits
+///    a whole period before it is shown; to show fresh input, start drawing just before the
+///    next sync instead ("late latching": the last completion seen gives the phase, the period
+///    comes from `refresh_mhz`; leave the time a frame costs, from drawing to `DISPLAY_PRESENT`
+///    returning, plus a margin). A present that returns after the sync is shown one period
+///    later. The compositor's arithmetic is `vibe_wm::pacing`.
 ///
 /// The hardware cursor is composed by the host and never touches the framebuffer: moving it
 /// needs no redraw. With `DISPLAY_TRACK_CURSOR` the kernel moves it from the input interrupt
@@ -1312,6 +1497,9 @@ pub mod display {
     pub const FLAG_DIRECT_SCANOUT: u32 = 1 << 4;
     /// `DisplayInfo::flags`: the display has a video plane (`DISPLAY_VIDEO`).
     pub const FLAG_VIDEO_PLANE: u32 = 1 << 5;
+    /// `DisplayInfo::flags`: presents complete at a vertical sync of a real display (see the
+    /// frame protocol, point 6); `DisplayInfo::refresh_mhz` is its real rate.
+    pub const FLAG_VSYNC: u32 = 1 << 6;
     /// `DISPLAY_VIDEO`: the most planes in one list.
     pub const VIDEO_PLANES_MAX: usize = 40;
     /// `VideoPlane::format`: 8-bit Y, then U and V at half resolution both ways (I420).
@@ -1327,7 +1515,21 @@ pub mod display {
     /// `VideoPlane::format`: SAND, 10-bit (three samples per 32-bit word, 96 pixels per column
     /// row); otherwise as [`VIDEO_SAND8`]. The source rectangle's x a multiple of 12.
     pub const VIDEO_SAND10: u32 = 4;
-    /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601 (I420 only).
+    /// `VideoPlane::format`: 8-bit Y, then one plane of interleaved Cb, Cr pairs at half
+    /// resolution both ways (NV12; `offsets`/`pitches` entries 0 and 1, entry 2 zero).
+    pub const VIDEO_NV12: u32 = 5;
+    /// `DisplayInfo::video_caps`: format `f` is taken when bit `f` is set
+    /// (`1 << VIDEO_I420`, `1 << VIDEO_ARGB`, `1 << VIDEO_SAND8`, `1 << VIDEO_NV12`...).
+    pub const fn video_format_bit(f: u32) -> u32 {
+        if f < 16 { 1 << f } else { 0 }
+    }
+    /// `DisplayInfo::video_caps`: pictures are `VC_BUFFER` VMOs (the Pi's firmware memory).
+    pub const VIDEO_MEM_VC: u32 = 1 << 16;
+    /// `DisplayInfo::video_caps`: pictures are physically contiguous VMOs (below 4 GiB on the
+    /// Amlogic boards; the display does no cache maintenance: a picture written by the CPU
+    /// must be cleaned to memory by its writer).
+    pub const VIDEO_MEM_CONTIGUOUS: u32 = 1 << 17;
+    /// `VideoPlane::flags`: BT.709 colours (HD video), else BT.601 (I420 and NV12 only).
     pub const VIDEO_BT709: u32 = 1;
     /// `VideoPlane::flags`: over the framebuffer (a window animating on the display), else
     /// under it. Planes over it come after the ones under it in the list.
@@ -1351,19 +1553,21 @@ pub mod display {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VideoPlane {
-    /// The `VC_BUFFER` VMO holding the picture.
+    /// The VMO holding the picture: a `VC_BUFFER` or a physically contiguous one, as
+    /// `DisplayInfo::video_caps` says.
     pub vmo: u32,
     /// `display::VIDEO_*` format.
     pub format: u32,
     /// `display::VIDEO_BT709`: the colour matrix (else BT.601); limited range either way.
     pub flags: u32,
-    /// The picture's size in pixels (both even for I420).
+    /// The picture's size in pixels (both even).
     pub width: u32,
     pub height: u32,
-    /// Byte offsets of the Y, U and V planes in the buffer, and their row pitches.
+    /// Byte offsets of the planes in the buffer, and their row pitches: Y, U, V (I420) or Y,
+    /// CbCr, unused and zero (NV12).
     pub offsets: [u32; 3],
     pub pitches: [u32; 3],
-    /// The part of the picture shown (even position and size for I420).
+    /// The part of the picture shown (even position and size).
     pub src: DisplayRect,
     /// Where on the screen it goes, scaled.
     pub dst: DisplayRect,
@@ -1408,7 +1612,8 @@ pub struct DisplayInfo {
     pub format: u32,
     /// Size of the framebuffer VMO in bytes (`stride * height` rounded up to pages).
     pub fb_size: u64,
-    /// Pacing hint: the host's refresh rate in millihertz (no vblank is delivered).
+    /// Pacing hint: the refresh rate in millihertz. Without `display::FLAG_VSYNC` the host's
+    /// (no vblank is delivered); with it the display's real rate.
     pub refresh_mhz: u32,
     /// `display::FLAG_*`.
     pub flags: u32,
@@ -1421,7 +1626,9 @@ pub struct DisplayInfo {
     /// Cursor hotspot position as last set or tracked.
     pub cursor_x: i32,
     pub cursor_y: i32,
-    pub _reserved: u32,
+    /// With `display::FLAG_VIDEO_PLANE`: the formats (`display::video_format_bit`) and the
+    /// picture memory (`display::VIDEO_MEM_*`) `DISPLAY_VIDEO` takes; 0 without a video plane.
+    pub video_caps: u32,
     /// Sequence number of the last present submitted / completed.
     pub submitted_seq: u64,
     pub presented_seq: u64,

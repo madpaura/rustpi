@@ -76,6 +76,9 @@ pub struct Display {
 /// One object per display, created on first use.
 static DISPLAYS: SpinLock<[Option<Arc<Display>>; display::MAX_DISPLAYS]> =
     SpinLock::new([const { None }; display::MAX_DISPLAYS]);
+/// A video plane shows a picture (for the on/off log lines; video planes are the primary
+/// display's only).
+static VIDEO_ON: AtomicBool = AtomicBool::new(false);
 
 /// The primary display's object, created on first use (`None` on a headless machine).
 pub fn get() -> Option<Arc<Display>> {
@@ -150,6 +153,7 @@ fn dev_err(e: DisplayError) -> Error {
         DisplayError::NoMemory => Error::NO_MEMORY,
         DisplayError::Device => Error::IO,
         DisplayError::Unsupported => Error::UNSUPPORTED,
+        DisplayError::WrongMemory => Error::WRONG_TYPE,
     }
 }
 
@@ -268,6 +272,10 @@ impl Display {
         if self.dev.has_video_plane() {
             flags |= dabi::FLAG_VIDEO_PLANE;
         }
+        let vsync = self.dev.vsync_refresh_mhz();
+        if vsync.is_some() {
+            flags |= dabi::FLAG_VSYNC;
+        }
         DisplayInfo {
             width: m.width,
             height: m.height,
@@ -277,14 +285,14 @@ impl Display {
                 PixelFormat::Argb8888 => dabi::FORMAT_ARGB8888,
             },
             fb_size: (fb.page_count() * PAGE_SIZE) as u64,
-            refresh_mhz: REFRESH_MHZ,
+            refresh_mhz: vsync.unwrap_or(REFRESH_MHZ),
             flags,
             mode_serial: self.mode_serial.load(Ordering::Acquire),
             preferred_width: preferred.0,
             preferred_height: preferred.1,
             cursor_x: cx,
             cursor_y: cy,
-            _reserved: 0,
+            video_caps: self.video_caps(),
             submitted_seq: *self.pace.lock(),
             presented_seq: self.dev.presented_seq(),
         }
@@ -475,8 +483,27 @@ impl Display {
         self.dev.modes()
     }
 
-    /// `DISPLAY_VIDEO`: `pics` (bottom to top) checked against the mode; returns how many
-    /// are shown.
+    /// `DisplayInfo::video_caps`: the formats and picture memory of the video plane.
+    pub fn video_caps(&self) -> u32 {
+        if !self.dev.has_video_plane() {
+            return 0;
+        }
+        let mem = match self.dev.video_memory() {
+            crate::drivers::display::MemoryKind::Vc => dabi::VIDEO_MEM_VC,
+            crate::drivers::display::MemoryKind::Contiguous => dabi::VIDEO_MEM_CONTIGUOUS,
+        };
+        (self.dev.video_formats() & 0xFFFF) | mem
+    }
+
+    /// The picture memory the video plane takes (`DISPLAY_VIDEO` looks the VMOs up as that).
+    pub fn video_memory(&self) -> Option<crate::drivers::display::MemoryKind> {
+        self.dev
+            .has_video_plane()
+            .then(|| self.dev.video_memory())
+    }
+
+    /// `DISPLAY_VIDEO`: `pics` (bottom to top) checked against the mode, the display's
+    /// formats and memory kind; returns how many are shown.
     pub fn set_video(
         &self,
         pics: alloc::vec::Vec<crate::drivers::display::VideoPicture>,
@@ -491,7 +518,46 @@ impl Display {
         {
             return Err(Error::INVALID);
         }
-        self.dev.set_video(pics).map_err(dev_err)
+        let formats = self.dev.video_formats();
+        if pics
+            .iter()
+            .any(|p| formats & dabi::video_format_bit(p.format) == 0)
+        {
+            return Err(Error::INVALID);
+        }
+        let kind = self.dev.video_memory();
+        if pics.iter().any(|p| p.buffer.kind() != kind) {
+            return Err(Error::WRONG_TYPE);
+        }
+        // The plane going on and off is logged (once each way): what a test run judges by.
+        // Video only: an animating window's ARGB planes come and go with every animation.
+        let top = pics
+            .iter()
+            .rev()
+            .find(|p| !p.argb)
+            .map(|p| (p.width, p.height, p.format, p.dst));
+        let r = self.dev.set_video(pics).map_err(dev_err);
+        if r.is_ok() && VIDEO_ON.swap(top.is_some(), Ordering::AcqRel) != top.is_some() {
+            match top {
+                Some((w, h, f, d)) => info!(
+                    "display: video plane on: {}x{} {} picture at {}x{}+{}+{}",
+                    w,
+                    h,
+                    match f {
+                        dabi::VIDEO_NV12 => "NV12",
+                        dabi::VIDEO_SAND8 => "SAND8",
+                        dabi::VIDEO_SAND10 => "SAND10",
+                        _ => "I420",
+                    },
+                    d.w,
+                    d.h,
+                    d.x,
+                    d.y
+                ),
+                None => info!("display: video plane off"),
+            }
+        }
+        r
     }
 
     pub fn set_mode(&self, width: u32, height: u32) -> KResult<ModeInfo> {

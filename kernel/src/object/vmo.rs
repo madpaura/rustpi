@@ -233,6 +233,22 @@ impl Vmo {
         !matches!(self.kind, Kind::Anon { .. })
     }
 
+    /// `(base, size)` when the VMO is one physically contiguous run it keeps alive or covers
+    /// (a physical VMO, or a page source whose pages follow each other): what a device without
+    /// an IOMMU can read (a display's video plane). Anonymous VMOs: `None`.
+    pub fn contiguous(&self) -> Option<(PhysAddr, usize)> {
+        match &self.kind {
+            Kind::Anon { .. } => None,
+            Kind::Phys { base, .. } => Some((*base, self.size)),
+            Kind::Source { src, .. } => {
+                let base = src.page(0);
+                (1..self.pages())
+                    .all(|i| src.page(i) == base.add(i * PAGE_SIZE))
+                    .then_some((base, self.size))
+            }
+        }
+    }
+
     /// A user mapping of this VMO was created / removed (`proc::vm` regions).
     pub fn mapping_added(&self) {
         self.mappings.fetch_add(1, Ordering::Relaxed);

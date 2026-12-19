@@ -38,10 +38,15 @@
 //! is handed over; a receive buffer is cleaned and invalidated before the DMA gets it and
 //! invalidated again before it is read. Everything is below 4 GiB.
 //!
-//! Boot arguments: `dwmac=off` skips the driver, `dwmac=promisc` receives every frame (a test
-//! of the MAC address filter); `debug` logs each MDIO access of the set-up and dumps
-//! descriptors on receive errors.
+//! Boot arguments: `dwmac=off` skips the driver; otherwise `dwmac=` takes a comma-separated
+//! list ([`diag::Opts`]): `promisc` receives every frame (a test of the MAC address filter),
+//! `fast` advertises 10/100 only, `slow` 10 only, `noeee` turns the PHY's EEE off, `flap`
+//! restarts autonegotiation once, 10 s after the first link-up (a link flap without touching
+//! the cable). `debug` logs each MDIO access of the set-up and dumps descriptors on receive
+//! errors. Always: the transmit path's state (MAC, DMA, MMC, glue, PHY) at link-up, 5 s and
+//! 30 s later and at link-down, and the first transmit errors with their TDES0.
 
+mod diag;
 mod glue;
 mod mac;
 #[cfg(feature = "selftest")]
@@ -77,6 +82,8 @@ const RX_BUF: usize = 1536;
 const TX_CAP: usize = 1536;
 const MTU: usize = 1500;
 const LINK_PERIOD: Duration = Duration::from_secs(1);
+/// `dwmac=flap`: how long after the first link-up autonegotiation is restarted.
+const FLAP_AFTER: Duration = Duration::from_secs(10);
 /// Seconds without a link before saying so once: the RTL8211F can spend more than 6 s failing
 /// gigabit before it falls back to 100 Mbit/s by itself (bench), so give it about 15.
 const NO_LINK_NOTE_S: u64 = 15;
@@ -84,6 +91,11 @@ const NO_LINK_NOTE_S: u64 = 15;
 const SPURIOUS_MAX: u32 = 10_000;
 /// Receive error frames described in the log with `debug`.
 const RX_ERROR_DUMPS: u64 = 20;
+/// Transmit errors described in the log (each with its TDES0).
+const TX_ERROR_LOGS: u64 = 20;
+/// After a link-up, when the transmit path's state is logged again (frames counted by the MAC,
+/// errors, the PHY): frames that leave the MAC but never reach the network show here.
+const LINK_REPORTS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 /// The interrupts enabled while running: Linux's set without the transmit interrupt (armed
 /// only while the transmit ring is full).
 const IE_RUNNING: u32 = dma::IE_DEFAULT & !dma::IE_TIE;
@@ -223,13 +235,22 @@ impl Dwmac {
 
     fn reclaim(&self, st: &mut TxState) {
         let stats = &self.stats;
-        st.ring.reclaim(&mut st.descs, &mut |_, s| match vibe_gmac::desc::tx_result(s) {
-            Ok(()) => {}
-            Err(TxError::NoCarrier | TxError::LossOfCarrier) => {
-                bump(&stats.tx_errors);
-                bump(&stats.tx_carrier);
+        st.ring.reclaim(&mut st.descs, &mut |i, s| {
+            match vibe_gmac::desc::tx_result(s) {
+                Ok(()) => return,
+                Err(TxError::NoCarrier | TxError::LossOfCarrier) => {
+                    bump(&stats.tx_errors);
+                    bump(&stats.tx_carrier);
+                }
+                Err(_) => bump(&stats.tx_errors),
             }
-            Err(_) => bump(&stats.tx_errors),
+            if stats.tx_errors.load(Ordering::Relaxed) <= TX_ERROR_LOGS {
+                warn!(
+                    "dwmac: transmit error in descriptor {}: {}",
+                    i,
+                    diag::tdes0_text(s)
+                );
+            }
         });
     }
 
@@ -840,6 +861,20 @@ fn setup_phy(io: &mut dyn Io, l: &Layout, trace: bool) -> Result<PhyInfo, Fail> 
             gbcr,
             regs::csr_divider(regs::CSR_RANGE_150_250)
         );
+        let o = diag::Opts::from_bootargs();
+        if o.fast || o.slow || o.noeee {
+            diag::apply_opts(&mut bus, o)?;
+            info!(
+                "dwmac: bench options:{}{}{}; autonegotiation restarted",
+                if o.fast { " 10/100 only (no gigabit advertised)" } else { "" },
+                if o.slow { " 10 Mbit/s only" } else { "" },
+                if o.noeee { " EEE off (not advertised, PHY-mode EEE off)" } else { "" }
+            );
+        }
+        match diag::phy_report(&mut bus) {
+            Ok(s) => info!("dwmac: after set-up: {}", s),
+            Err(f) => warn!("dwmac: PHY report: '{}': {}", f.step, f.why),
+        }
     } else {
         phy::apply(&mut bus, &phy::GENERIC_SETUP)?;
         warn!(
@@ -875,7 +910,7 @@ impl Dwmac {
             rx_list: page_bus as u32,
             tx_list: (page_bus + (RX_SLOTS * vibe_gmac::desc::DESC_BYTES) as u64) as u32,
             mac: self.mac,
-            promiscuous: bootargs::value("dwmac") == Some("promisc"),
+            promiscuous: diag::Opts::from_bootargs().promisc,
             int_enable: IE_RUNNING,
         };
         *self.ie.lock() = IE_RUNNING;
@@ -899,9 +934,27 @@ impl Dwmac {
             r(macreg::INT_MASK),
             self.intid
         );
+        info!(
+            "dwmac: receive filter: {}",
+            filter_text(r(macreg::FRAME_FILTER))
+        );
         self.ready.store(true, Ordering::Release);
         irq::enable(self.intid);
         Ok(())
+    }
+}
+
+/// What the Frame Filter register lets through (databook bits; the reset value 0 is perfect
+/// filtering of unicast on MAC address 0, broadcast accepted, multicast dropped).
+fn filter_text(v: u32) -> &'static str {
+    if v & (macreg::FILTER_RA | macreg::FILTER_PR) != 0 {
+        "every frame (promiscuous / receive all)"
+    } else if v & macreg::FILTER_PM != 0 {
+        "unicast to MAC address 0, broadcast, every multicast"
+    } else if v & !(macreg::FILTER_PM) == 0 {
+        "unicast to MAC address 0 and broadcast (no multicast)"
+    } else {
+        "other bits set (see the register value above)"
     }
 }
 
@@ -943,16 +996,69 @@ fn eth_thread(d: &'static Dwmac, l: Layout, mut io: Windows) {
     link_loop(d, &l, &mut io, phy_info, &mut dma_ok);
 }
 
+/// The transmit path's state in two lines: the driver's counters with the MAC/DMA/MMC/glue
+/// registers, and the PHY's registers.
+fn link_report(d: &Dwmac, l: &Layout, io: &mut Windows, p: PhyInfo, when: &str) {
+    info!(
+        "dwmac: {}: {}; driver: {}",
+        when,
+        diag::mac_report(&d.regs, io, l.glue.0),
+        d.counters()
+    );
+    if p.rtl8211f {
+        let mut bus = mac::Bus {
+            io,
+            base: l.mac.0,
+            phy: p.addr,
+            cr: regs::CSR_RANGE_150_250,
+            trace: false,
+        };
+        match diag::phy_report(&mut bus) {
+            Ok(s) => info!("dwmac: {}: {}", when, s),
+            Err(f) => warn!("dwmac: PHY report: '{}': {}", f.step, f.why),
+        }
+    }
+}
+
 fn link_loop(d: &'static Dwmac, l: &Layout, io: &mut Windows, p: PhyInfo, dma_ok: &mut bool) {
     let base = l.mac.0;
     let mut up = false;
     let mut mode: Option<(Speed, bool)> = None;
-    let since = Instant::now();
+    // Since autonegotiation started, or the link was last lost (for the "no link" note).
+    let mut since = Instant::now();
     let mut noted = false;
     let mut fatal_told = false;
     let mut irq_told = false;
     let mut mdio_errors: u32 = 0;
+    // `dwmac=flap` (bench only): FLAP_AFTER after the first link-up, autonegotiation is
+    // restarted once, so the link goes down and comes back without touching the cable (what
+    // the network stack does on a link flap can be watched).
+    let mut flap_at = diag::Opts::from_bootargs().flap.then_some(None::<Instant>);
+    // Since the last link-up, and which of LINK_REPORTS comes next.
+    let mut reports: Option<(Instant, usize)> = None;
     loop {
+        if let Some(Some(at)) = flap_at
+            && at.elapsed() >= FLAP_AFTER
+        {
+            flap_at = None;
+            let mut bus = mac::Bus {
+                io: &mut *io,
+                base,
+                phy: p.addr,
+                cr: regs::CSR_RANGE_150_250,
+                trace: false,
+            };
+            let r = bus
+                .read(phy::BMCR)
+                .and_then(|v| bus.write(phy::BMCR, v | phy::BMCR_ANRESTART).map(|()| v));
+            match r {
+                Ok(v) => info!(
+                    "dwmac: dwmac=flap: autonegotiation restarted (BMCR {:#06x}): the link goes down and comes back",
+                    v
+                ),
+                Err(f) => warn!("dwmac: dwmac=flap: '{}': {}", f.step, f.why),
+            }
+        }
         // A manual-reset event: reset before the flags it announces are looked at.
         d.wake.reset();
         if d.fatal.load(Ordering::Acquire) && !fatal_told {
@@ -1043,11 +1149,27 @@ fn link_loop(d: &'static Dwmac, l: &Layout, io: &mut Windows, p: PhyInfo, dma_ok
                     }
                     up = now_up;
                     mode = s.mode;
+                    if up && flap_at == Some(None) {
+                        flap_at = Some(Some(Instant::now()));
+                    }
+                    link_report(d, l, io, p, if up { "at link-up" } else { "at link-down" });
+                    if !up {
+                        since = Instant::now();
+                        noted = false;
+                    }
+                    reports = up.then(|| (Instant::now(), 0));
+                }
+                if let Some((t, k)) = reports
+                    && t.elapsed() >= LINK_REPORTS[k]
+                {
+                    let what = if k == 0 { "5 s after link-up" } else { "30 s after link-up" };
+                    link_report(d, l, io, p, what);
+                    reports = (k + 1 < LINK_REPORTS.len()).then_some((t, k + 1));
                 }
                 if !up && !noted && since.elapsed() >= Duration::from_secs(NO_LINK_NOTE_S) {
                     noted = true;
                     info!(
-                        "dwmac: no link {} s after autonegotiation was restarted (BMSR {:#06x}, BMCR {:#06x}): is a cable plugged in and the other end up?",
+                        "dwmac: no link {} s after autonegotiation started or the link was lost (BMSR {:#06x}, BMCR {:#06x}): is a cable plugged in and the other end up?",
                         NO_LINK_NOTE_S, s.bmsr, s.bmcr
                     );
                 }

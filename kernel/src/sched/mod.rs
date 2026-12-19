@@ -331,6 +331,28 @@ pub fn current() -> Arc<Thread> {
     }
 }
 
+/// Diagnostics only (the stall report, `crate::stall`): the id and name of the thread `cpu`
+/// runs, read without any lock or reference count, `None` before its scheduler runs. The
+/// thread may switch out and even be freed while this reads: its bytes are then whatever the
+/// heap holds there (the name is filtered to printable ASCII by the caller), never a fault,
+/// since every heap page stays in the direct map.
+pub fn peek_current(cpu: usize) -> Option<(ThreadId, [u8; 24], usize)> {
+    let p = percpu::get(cpu).sched.current.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `p` was a live `Thread` (one strong reference held by `current`) when loaded; if
+    // it was freed since, the reads below land in direct-mapped kernel heap memory, which is
+    // always mapped and readable: the values may be stale or garbage, which a diagnostic line
+    // tolerates. Volatile raw reads, no reference to the possibly dead value is formed.
+    unsafe {
+        let id = core::ptr::addr_of!((*p).id).read_volatile();
+        let name = core::ptr::addr_of!((*p).name).read_volatile();
+        let len = core::ptr::addr_of!((*p).name_len).read_volatile() as usize;
+        Some((id, name, len.min(24)))
+    }
+}
+
 pub fn current_id() -> ThreadId {
     // SAFETY: as in `current`.
     unsafe { (*current_ptr()).id() }

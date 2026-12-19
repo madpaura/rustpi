@@ -615,6 +615,8 @@ dependencies = [
  "vibe-mmc",
  "vibe-net",
  "vibe-usb",
+ "vibe-vdec",
+ "vibe-vpu",
 ]
 
 [[package]]
@@ -712,6 +714,17 @@ name = "vibe-usb"
 version = "0.12.0"
 
 [[package]]
+name = "vibe-vdec"
+version = "0.12.0"
+dependencies = [
+ "vibe-crypto",
+]
+
+[[package]]
+name = "vibe-vpu"
+version = "0.12.0"
+
+[[package]]
 name = "vibe-wm"
 version = "0.12.0"
 dependencies = [
@@ -732,6 +745,7 @@ dependencies = [
  "vibe-hevc-rpi",
  "vibe-mmal",
  "vibe-mp4",
+ "vibe-proto",
  "vibe-rt",
  "vibe-ui",
 ]

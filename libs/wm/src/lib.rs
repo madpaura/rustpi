@@ -27,7 +27,9 @@
 //! - clients: [`Engine::client_connected`] → [`ClientId`], then per message either
 //!   [`Engine::client_message`] (raw bytes + handles) or decode yourself and call
 //!   [`Engine::client_request`]; [`Engine::client_disconnected`] when the channel closes;
-//! - time: [`Engine::tick`] when [`Engine::next_deadline`] passes;
+//! - time: [`Engine::tick`] when [`Engine::next_deadline`] passes (a host that holds a due
+//!   frame back waits for [`Engine::tick_deadline`] and its own instant instead; [`pacing`] is
+//!   the arithmetic for displays that complete presents at a vertical sync);
 //! - settings: [`Engine::set_status`], [`Engine::set_wall_clock`], [`Engine::set_dark`],
 //!   [`Engine::set_layout`], [`Engine::set_reduce_motion`], [`Engine::set_apps`],
 //!   [`Engine::resize_screen`], [`Engine::set_timezone`], [`Engine::set_clock_24h`],
@@ -152,6 +154,7 @@ mod genie;
 mod input;
 pub mod keymap;
 mod look;
+pub mod pacing;
 mod popup;
 pub mod prefs;
 mod render;

@@ -1908,6 +1908,32 @@ pub fn panic_write(args: fmt::Arguments) {
     let _ = PanicOut(uart).write_fmt(args);
 }
 
+/// Writes `args` straight to the UART, polled, around the ring, its lock and the drain thread:
+/// for the stall report (`crate::stall`) when the SoC watchdog is about to reset the board, where
+/// the CPU that stopped may hold whatever the normal path needs (a lock, the CPU the drain thread
+/// is queued on). Not recorded in the history; may interleave with a burst the drain thread
+/// writes at the same moment (a few bytes mixed into one line, never lost or blocked). No-op
+/// before a UART is installed.
+pub fn urgent_write(args: fmt::Arguments) {
+    struct Out(Uart);
+    impl Write for Out {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.write_bytes(s.as_bytes());
+            Ok(())
+        }
+    }
+    let base = RAW_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: RAW_BASE always holds the currently installed (mapped) UART window, of the kind in
+    // RAW_KIND (stored before it).
+    let regs = unsafe { MmioRegion::from_raw(base, 0x1000) };
+    if let Some(u) = Uart::from_raw_kind(RAW_KIND.load(Ordering::Acquire), regs) {
+        let _ = Out(u).write_fmt(args);
+    }
+}
+
 #[macro_export]
 macro_rules! log {
     ($lvl:expr, $($arg:tt)*) => {

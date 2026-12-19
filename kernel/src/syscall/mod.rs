@@ -17,6 +17,7 @@ mod gpio;
 mod hevc;
 mod bt_audio;
 pub mod net;
+mod vdec;
 
 use crate::arch::TrapFrame;
 use crate::object::Error;
@@ -159,6 +160,12 @@ pub fn name(nr: u64) -> &'static str {
         sys::BT_AUDIO_INFO => "bt_audio_info",
         sys::BT_AUDIO_WRITE => "bt_audio_write",
         sys::BT_AUDIO_CONTROL => "bt_audio_control",
+        sys::VDEC_OPEN => "vdec_open",
+        sys::VDEC_FEED => "vdec_feed",
+        sys::VDEC_NEXT => "vdec_next",
+        sys::VDEC_RELEASE => "vdec_release",
+        sys::VDEC_BUFFER => "vdec_buffer",
+        sys::VDEC_CONTROL => "vdec_control",
         _ => "?",
     }
 }

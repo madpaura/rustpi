@@ -320,9 +320,9 @@ impl<M: Clone + 'static> Looper<M> {
                 PEvent::RemoteAudio { .. } => {
                     self.cx.inner.borrow_mut().remote_audio_asked = false;
                 }
-                PEvent::VideoSupport { ok } => {
+                PEvent::VideoSupport { ok, formats } => {
                     if let Some(f) = self.cx.inner.borrow_mut().on_video.as_mut() {
-                        self.msgs.push(f(ok));
+                        self.msgs.push(f(if ok { formats } else { 0 }));
                     }
                 }
                 PEvent::Error { code, window } => println!(

@@ -1,5 +1,7 @@
-//! video: plays H.264 MP4 files on the Raspberry Pi's hardware decoder (the launcher's "Video";
-//! it needs the `media` capability).
+//! video: plays H.264 MP4 files on the machine's hardware decoder (the launcher's "Video"; it
+//! needs the `media` capability): the Raspberry Pi firmware's (MMAL, [`player`]) or the Amlogic
+//! boards' (`vibe_rt::vdec`, [`hw`]: NV12 pictures, no sound there, the pictures timed by the
+//! monotonic clock), whichever the machine has.
 //!
 //! `video [FILE]` opens a window and plays FILE (else asks for one); `video --bench FILE`
 //! decodes the whole file as fast as the decoder goes and logs the rate.
@@ -21,7 +23,10 @@
 //!
 //! Sound ([`sound`]: the movie's AAC track, or a WAV file) follows the desktop's sound settings
 //! (Settings -> Sound), live: the output and volume keys change them for the whole desktop.
-//! The window's clock is the sound's.
+//! The window's clock is the sound's; without sound output nothing is decoded for it and the
+//! clock is the monotonic one.
+//!
+//! `videomeasure` on the kernel command line runs [`measure`]'s script on the film (the bench).
 
 #![no_std]
 #![no_main]
@@ -31,9 +36,12 @@ extern crate alloc;
 mod decoder;
 mod gpumem;
 mod hevc;
+mod hw;
+mod measure;
 mod overlay;
 mod player;
 mod sound;
+mod stress;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -71,10 +79,14 @@ enum Msg {
     Opened(Option<String>),
     Dialog(DialogMsg),
     Canvas(CanvasEvent),
-    /// The compositor's answer: the display has a video plane.
-    VideoSupport(bool),
+    /// The compositor's answer: the formats the display's video plane takes (0: none).
+    VideoFormats(u32),
+    /// `videomeasure`: a timed step of the script (the pause's end, the quit).
+    Measure(u32),
     /// The desktop settings (sound output and volume).
     Settings(Settings),
+    /// `videostress`: the next random step.
+    Stress,
 }
 
 impl From<DialogMsg> for Msg {
@@ -85,10 +97,14 @@ impl From<DialogMsg> for Msg {
 
 /// Zero copy: how long a replaced picture's buffer stays out of the decoder's hands (the
 /// compositor may be drawing a frame when the new picture arrives: up to ~80 ms during a
-/// resize drag, measured; then the display takes it at its next refresh), and how many are
-/// kept at most (`player::POOL` counts them).
+/// resize drag, measured; then the display takes it at its next refresh). How many are kept
+/// at most is the decoder's to say (`State::held_max`: its buffers must still do).
 const HOLD_MS: u64 = 120;
-const HELD_MAX: usize = 4;
+
+/// `Msg::Measure` steps.
+const MEASURE_RESUME: u32 = 1;
+const MEASURE_QUIT: u32 = 2;
+
 /// Two clicks on the picture within this time and distance are a double click.
 const DOUBLE_CLICK_MS: u64 = 400;
 const DOUBLE_CLICK_PX: i32 = 8;
@@ -126,6 +142,12 @@ struct Player {
     cx: Context<Msg>,
     /// Pictures go to the display's video plane (`None`: the compositor did not answer yet).
     zero_copy: Option<bool>,
+    /// The formats the display's video plane takes (`None`: no answer yet).
+    formats: Option<u32>,
+    /// `videomeasure`: the script and its statistics.
+    measure: Option<measure::Measure>,
+    /// `videostress`: random pauses and seeks.
+    stress: Option<stress::Stress>,
     shared: Option<Arc<Shared>>,
     /// The decode threads, pictures and sound (joined when they are replaced and when the
     /// window closes: they give the hardware back on their way out).
@@ -169,7 +191,7 @@ impl Player {
     }
 
     fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> Player {
-        cx.video_query(Msg::VideoSupport);
+        cx.video_formats(Msg::VideoFormats);
         cx.watch_settings(|s| Msg::Settings(s.clone()));
         let mut canvas = WidgetId::default();
         ui.build(|b| {
@@ -198,6 +220,9 @@ impl Player {
             resource: process::take_startup_handle_of_type(obj::RESOURCE),
             cx: cx.clone(),
             zero_copy: None,
+            formats: None,
+            measure: measure::from_cmdline().map(measure::Measure::new),
+            stress: stress::from_cmdline(),
             shared: None,
             threads: Vec::new(),
             current: None,
@@ -223,6 +248,9 @@ impl Player {
         match process::args().nth(1) {
             Some(path) => p.start(ui, String::from(path)),
             None => p.ask(ui),
+        }
+        if let Some(st) = &mut p.stress {
+            ui.after(st.delay_ms(), Msg::Stress);
         }
         p
     }
@@ -278,7 +306,7 @@ impl Player {
     fn set_paused(&self, paused: bool) {
         if let Some(s) = &self.shared {
             s.state.lock().paused = paused;
-            s.cv.notify_all();
+            s.notify();
         }
     }
 
@@ -312,6 +340,8 @@ impl Player {
         {
             let mut s = shared.state.lock();
             s.zero_copy = self.zero_copy;
+            s.video_formats = self.formats;
+            s.measure = self.measure.is_some();
             s.sound = self.sound_state();
         }
         let s2 = shared.clone();
@@ -343,6 +373,9 @@ impl Player {
             }
         }
         println!("video: playing {}", path);
+        if let Some(m) = &mut self.measure {
+            m.start(&path);
+        }
         self.shared = Some(shared);
         self.generation = 0;
         self.base_us = 0;
@@ -385,6 +418,11 @@ impl Player {
     fn seek_to(&mut self, ui: &mut Ui<Msg>, us: i64) {
         let Some(s) = &self.shared else { return };
         let us = us.clamp(0, self.duration_us.max(0));
+        // The Amlogic decoder's flush may write the buffer on screen: hide it until the first
+        // picture at the new place.
+        if s.state.lock().hide_on_seek && self.video_area.take().is_some() {
+            self.cx.video_hide();
+        }
         self.generation = s.seek(us);
         self.base_us = us;
         self.started = Instant::now();
@@ -409,6 +447,7 @@ impl Player {
         let pos = self.position();
         let next_pts;
         let ended;
+        let decoded;
         {
             let mut s = shared.state.lock();
             if let Some(e) = s.error.take() {
@@ -425,6 +464,11 @@ impl Player {
                 if !i.description.is_empty() {
                     self.title = alloc::format!("{} \u{2014} {}", self.title, i.description);
                 }
+                if let Some(m) = &mut self.measure
+                    && i.frame_us > 0
+                {
+                    m.set_frame_us(i.frame_us);
+                }
             }
             let new_buffers = core::mem::take(&mut s.new_buffers);
             let g = self.generation;
@@ -440,12 +484,22 @@ impl Player {
             // The newest picture due (the ones before it are late: dropped); after a start or
             // a seek, the first one at once.
             let mut due: Option<Frame> = None;
+            // Without sound the clock starts again at the first picture after a start or a
+            // seek: that one is shown, whatever came after it (nothing is late yet).
+            let restart = self.first && s.clock_from_first && s.audio_clock.is_none();
             while let Some(f) = s.frames.front() {
+                if restart {
+                    due = s.frames.pop_front();
+                    break;
+                }
                 if f.pts <= pos || (self.first && due.is_none()) {
                     let f = s.frames.pop_front();
                     if let Some(late) = due.replace(f.unwrap()) {
                         s.release(&late);
                         self.stat_late += 1;
+                        if let Some(m) = &mut self.measure {
+                            m.dropped(late.pts, pos);
+                        }
                     }
                 } else {
                     break;
@@ -453,6 +507,16 @@ impl Player {
             }
             let fresh = due.is_some();
             if let Some(f) = due {
+                // (The Amlogic decoder takes a moment to start: from the clock started at the
+                // seek or the press of play, its first pictures would be late.)
+                let lateness = if self.first { 0 } else { pos - f.pts };
+                if restart {
+                    self.base_us = f.pts;
+                    self.started = Instant::now();
+                }
+                if let Some(m) = &mut self.measure {
+                    m.shown(f.pts, lateness);
+                }
                 self.first = false;
                 let old = self.current.replace(f);
                 if self.current.as_ref().is_some_and(|f| f.buffer.is_some()) {
@@ -462,7 +526,7 @@ impl Player {
                 }
             }
             while let Some((_, at)) = self.previous.front() {
-                if self.previous.len() <= HELD_MAX && at.elapsed() < Duration::from_millis(HOLD_MS) {
+                if self.previous.len() <= s.held_max && at.elapsed() < Duration::from_millis(HOLD_MS) {
                     break;
                 }
                 if let Some((p, _)) = self.previous.pop_front() {
@@ -471,8 +535,9 @@ impl Player {
             }
             next_pts = s.frames.front().map(|f| f.pts);
             ended = s.ended && s.frames.is_empty();
+            decoded = s.decoded;
             drop(s);
-            shared.cv.notify_all();
+            shared.notify();
             for b in new_buffers {
                 self.cx.video_buffer(b.index, b.vmo, b.layout);
             }
@@ -512,7 +577,27 @@ impl Player {
             self.base_us = self.duration_us;
             self.playing = false;
             self.poke(ui);
+            if let Some(m) = &mut self.measure
+                && m.step != measure::Step::Done
+            {
+                match m.end(decoded) {
+                    measure::Action::Next(f) => self.start(ui, f),
+                    _ => ui.after(1000, Msg::Measure(MEASURE_QUIT)),
+                }
+            }
             return;
+        }
+        let (now_pos, duration) = (self.position(), self.duration_us);
+        if let Some(m) = &mut self.measure {
+            match m.due(now_pos, duration) {
+                Some(measure::Action::Pause) => {
+                    self.toggle(ui);
+                    ui.after(1000, Msg::Measure(MEASURE_RESUME));
+                    return;
+                }
+                Some(measure::Action::Seek(us)) => self.seek_to(ui, us),
+                _ => {}
+            }
         }
         let sound_only = shared.state.lock().info.as_ref().is_some_and(|i| !i.video);
         let wait_ms = match next_pts {
@@ -543,6 +628,38 @@ impl Player {
                 ui.after(DOUBLE_CLICK_MS, Msg::Click(self.click_gen));
             }
         }
+    }
+
+    /// `videostress`: one random step, then the next one scheduled.
+    fn stress_step(&mut self, ui: &mut Ui<Msg>) {
+        let now = Instant::now();
+        let ready = self.duration_us > 0 && self.shared.is_some();
+        let (playing, duration) = (self.playing, self.duration_us);
+        let Some(st) = &mut self.stress else { return };
+        st.log_due(now, false);
+        let delay = st.delay_ms();
+        if !ready {
+            // Nothing to do before the film's length is known.
+            ui.after(delay, Msg::Stress);
+            return;
+        }
+        match st.step(duration, playing, now) {
+            stress::Act::Done => {
+                st.log_due(now, true);
+                println!("video: stress: done, quitting");
+                self.cx.quit(0);
+                return;
+            }
+            stress::Act::Toggle => self.toggle(ui),
+            stress::Act::Wait => {}
+            stress::Act::Seek(us) => {
+                if !self.playing {
+                    self.toggle(ui);
+                }
+                self.seek_to(ui, us);
+            }
+        }
+        ui.after(delay, Msg::Stress);
     }
 
     fn layout(&self, ui: &mut Ui<Msg>) -> Layout {
@@ -871,24 +988,42 @@ impl App for Player {
                 self.video_area = None;
                 self.draw(ui);
             }
-            Msg::VideoSupport(ok) => {
+            Msg::VideoFormats(formats) => {
+                // The Pi's decoder writes I420; the Amlogic one NV12 (its thread decides).
+                let ok = formats & vibe_proto::video_format_bit(vibe_proto::VIDEO_I420) != 0;
                 println!(
                     "video: {}",
-                    if ok {
+                    if formats == 0 {
+                        "no video plane: pictures are converted and copied"
+                    } else if ok {
                         "the display has a video plane: zero copy"
                     } else {
-                        "no video plane: pictures are converted and copied"
+                        "the display has a video plane for NV12"
                     }
                 );
                 self.zero_copy = Some(ok);
+                self.formats = Some(formats);
                 if let Some(s) = &self.shared {
                     let mut st = s.state.lock();
                     if st.zero_copy.is_none() {
                         st.zero_copy = Some(ok);
                     }
+                    if st.video_formats.is_none() {
+                        st.video_formats = Some(formats);
+                    }
                     drop(st);
-                    s.cv.notify_all();
+                    s.notify();
                 }
+            }
+            Msg::Stress => self.stress_step(ui),
+            Msg::Measure(MEASURE_RESUME) => {
+                if self.measure.as_mut().is_some_and(|m| m.resume()) && !self.playing {
+                    self.toggle(ui);
+                }
+            }
+            Msg::Measure(_) => {
+                println!("video: measure: done, quitting");
+                self.cx.quit(0);
             }
             Msg::Canvas(CanvasEvent::PointerMove { pos, .. }) => self.pointer_moved(ui, pos),
             Msg::Canvas(CanvasEvent::PointerDown {
@@ -923,7 +1058,7 @@ impl App for Player {
                 }
                 if let Some(s) = &self.shared {
                     s.state.lock().sound = self.sound_state();
-                    s.cv.notify_all();
+                    s.notify();
                 }
             }
         }
@@ -981,7 +1116,11 @@ fn bench(path: &str) -> i32 {
         return 2;
     };
     let shared = Shared::new();
-    shared.state.lock().zero_copy = Some(false);
+    {
+        let mut s = shared.state.lock();
+        s.zero_copy = Some(false);
+        s.video_formats = Some(0);
+    }
     let s2 = shared.clone();
     let path = String::from(path);
     let _t = thread::spawn(move || player::run(s2, res, path));
@@ -996,7 +1135,7 @@ fn bench(path: &str) -> i32 {
         n += s.frames.drain(..).count() as u64;
         let done = s.ended && s.frames.is_empty();
         drop(s);
-        shared.cv.notify_all();
+        shared.notify();
         if done || start.elapsed() > Duration::from_secs(120) {
             break;
         }

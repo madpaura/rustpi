@@ -19,6 +19,24 @@
 //! armed early by the measured host timer lateness (macOS coalesces QEMU timers), so frames
 //! land on the 60 Hz grid instead of drifting to ~40 fps.
 //!
+//! On a display whose presents complete at a vertical sync (`FLAG_VSYNC`: the Banana Pi's VPU,
+//! which has no hardware cursor, so the pointer is in the frame) a frame started right after a
+//! completion would be shown a whole period later. There a due frame is held back to
+//! `next vsync - budget` ("late latching", [`vibe_wm::pacing`]: the phase from the last
+//! completion seen, the period from `refresh_mhz` and the completions, the budget from the
+//! measured cost of recent frames and the damage known beforehand, including the last
+//! present's, which the next present copies into the other buffer again; widened at once by a
+//! missed sync); the loop blocks in `wait_many` meanwhile, with the timer at that instant (on
+//! the same advanced clock as every other deadline) and the engine's tick deadlines only
+//! (`Engine::tick_deadline`: its frame deadline is "now" while a frame is due; while a present
+//! is in flight only `PRESENT_DONE` wakes it for a frame). Heavy frames (an animation, damage
+//! over 1/[`HEAVY_FRACTION`] of the screen, or a budget of a period or more) and the first
+//! frame after a pause (no completion in the last 0.5 s) start at once, as elsewhere; the
+//! engine's frame grid is 8 ms there, so it never holds a frame past its start.
+//! `nolatch` turns the holding off; `perf` logs pointer latency (flip completion minus the
+//! newest pointer event the frame shows), the frame rate while the pointer moves and missed
+//! vertical syncs; `perfpointer` moves the pointer itself to measure them ([`probe`]).
+//!
 //! # Boot options and rights
 //! See [`options::Options`]; init passes the kernel command line as arguments. Startup
 //! handles (from init): the display, the input queue and — for power off / reboot from the
@@ -35,6 +53,7 @@ mod input;
 mod mirror;
 mod options;
 mod prefs;
+mod probe;
 mod videodraw;
 mod wallload;
 #[cfg(feature = "screencast")]
@@ -54,6 +73,7 @@ use vibe_rt::service::{self, Listener};
 use vibe_rt::sysinfo::{self, Timer};
 use vibe_rt::time::Instant;
 use vibe_rt::{Error, Handle, println};
+use vibe_wm::pacing::{Completion, Pacer, Start};
 use vibe_wm::{Config, Engine, HostAction, Status};
 
 use clients::{Buffer, Client, Memory};
@@ -63,6 +83,9 @@ vibe_rt::entry!(main);
 
 /// Status (CPU, memory) sampling period while the panel is visible.
 const STATUS_PERIOD_MS: u64 = 2000;
+/// On a vertical-sync display, a frame whose damage is known to exceed this fraction of the
+/// screen before it renders is heavy: started at once (see [`vibe_wm::pacing`]).
+const HEAVY_FRACTION: u64 = 16;
 /// Fixed wait items before the client channels: input, listener, timer, display.
 const FIXED_ITEMS: usize = 4;
 /// Clients the glue serves: one wait slot each, within the kernel's `wait_many` limit (less
@@ -141,6 +164,30 @@ struct Perf {
     /// commit count then.
     key_pending: Option<(u64, u64)>,
     key_lat: Vec<u64>,
+    /// Pointer latency, motion frame rate, missed vertical syncs.
+    ptr: probe::PtrStats,
+}
+
+/// A present in flight.
+#[derive(Clone, Copy)]
+struct InFlight {
+    /// Render start, render end and the present returning (ns).
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    /// Includes a commit made after a key press.
+    key: bool,
+    /// Kernel time of the newest pointer motion this frame shows (when it shows new motion).
+    motion: Option<u64>,
+    /// Known to be heavy before it rendered (started at once).
+    heavy: bool,
+    /// The vertical sync it was started for and the budget then (`perfpointer`'s miss lines).
+    aim: Option<u64>,
+    budget: u64,
+    /// Pixels it composited.
+    pixels: u64,
+    /// `perfpointer`: the Logo tap this frame is the first to show (its time).
+    tap: Option<u64>,
 }
 
 /// `perf`: a theme switch requested by a client, timed until every window has been
@@ -183,11 +230,26 @@ struct Compositor {
     grants: Vec<options::Grant>,
     /// Commands to start once the desktop is on screen (`/data/etc/autostart`).
     autostart: Vec<alloc::string::String>,
+    /// `perfapp`: the command and argument to start once the first frame is on screen.
+    perf_app: Option<(alloc::string::String, alloc::string::String)>,
     clients: Vec<Client>,
     decoder: input::Decoder,
-    /// Present in flight: (start ns, includes a commit made after a key press).
-    in_flight: Option<(u64, bool)>,
+    in_flight: Option<InFlight>,
     late_ema: u64,
+    /// A display whose presents complete at a vertical sync (`FLAG_VSYNC`): frames start just
+    /// before the sync they aim at (late latching, [`vibe_wm::pacing`]).
+    pacer: Option<Pacer>,
+    /// A due frame held back until this instant (ns, the advanced clock of [`Compositor::now`]).
+    hold: Option<u64>,
+    /// Pixels of the last present (vertical-sync displays: the next present copies them again).
+    last_pixels: u64,
+    /// The newest pointer motion a presented frame showed (kernel ns).
+    shown_motion: u64,
+    /// When the last frame that showed pointer motion completed (motion frame rate).
+    motion_done: Option<u64>,
+    /// `perfpointer`: the synthetic pointer, from the first frame on.
+    probe: Option<probe::Probe>,
+    probe_evs: Vec<InputEvent>,
     sampler: Sampler,
     next_status: u64,
     next_clock_sync: u64,
@@ -224,6 +286,9 @@ struct Compositor {
     /// Pictures drawn that way and the time it took, since `fallback_since` (for the log).
     fallback_stats: (u32, u64),
     fallback_since: u64,
+    /// The picture formats the display's video plane takes from clients
+    /// (`vibe_proto::video_format_bit`).
+    video_formats: u32,
     /// Windows animating on the display (`gpuanim`), and what the display was last given.
     anim: Option<animplanes::AnimPlanes>,
     anim_last: Vec<vibe_wm::AnimPlane>,
@@ -293,6 +358,7 @@ fn main() -> i32 {
     let t_setup = Instant::now().as_nanos();
     let (apps, grants) = options::load_apps();
     let autostart = options::autostart(&apps);
+    let perf_app = opts.perf_app.and_then(|v| options::perf_app(v, &apps));
     // The board's identity (raspberry, banana or none) and with it the default wallpaper.
     let identity = options::identity(process::args().skip(1));
     if let Some(i) = identity {
@@ -393,6 +459,14 @@ fn main() -> i32 {
             apps
         },
         identity,
+        // Presents completing at vertical syncs pace the frames there (one in flight at a time),
+        // and a frame held for a growing budget starts less than a period after the last: the
+        // engine's grid must not hold it back past its start.
+        frame_interval_ms: if info.flags & vibe_rt::abi::display::FLAG_VSYNC != 0 {
+            8
+        } else {
+            Config::default().frame_interval_ms
+        },
         ..Config::default()
     };
     let napps = cfg.apps.len();
@@ -429,8 +503,21 @@ fn main() -> i32 {
         (t_setup - start_ns) / 1000,
         (t_engine - t_setup) / 1000,
     );
-    eng.set_video_plane(info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE != 0);
+    eng.set_video_formats(video_formats(&info));
     eng.set_screens_connected(1 + extra.len() as u8);
+    let pacer = (info.flags & vibe_rt::abi::display::FLAG_VSYNC != 0).then(|| {
+        println!(
+            "compositor: presents complete at vertical sync, {}.{:03} Hz: frames start {}",
+            info.refresh_mhz / 1000,
+            info.refresh_mhz % 1000,
+            if opts.no_latch {
+                "at once (nolatch)"
+            } else {
+                "just before the sync"
+            }
+        );
+        Pacer::new(info.refresh_mhz)
+    });
     let mut c = Compositor {
         opts,
         fonts,
@@ -446,10 +533,18 @@ fn main() -> i32 {
         services,
         grants,
         autostart,
+        perf_app,
         clients: Vec::new(),
         decoder: input::Decoder::default(),
         in_flight: None,
         late_ema: 0,
+        pacer,
+        hold: None,
+        last_pixels: 0,
+        shown_motion: 0,
+        motion_done: None,
+        probe: None,
+        probe_evs: Vec::new(),
         sampler: Sampler::default(),
         next_status: 0,
         next_clock_sync: 0,
@@ -475,6 +570,7 @@ fn main() -> i32 {
         fallback_rows: Vec::new(),
         fallback_stats: (0, 0),
         fallback_since: 0,
+        video_formats: video_formats(&info),
         anim: None,
         anim_last: Vec::new(),
         start_ns,
@@ -495,8 +591,9 @@ fn main() -> i32 {
     c.wall.media = c.root.as_ref().and_then(|r| {
         r.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok()
     });
-    // Window animations on the display's planes: its memory comes through `MEDIA` too.
-    if info.flags & vibe_rt::abi::display::FLAG_VIDEO_PLANE != 0
+    // Window animations on the display's planes (one that takes ARGB pictures over the
+    // framebuffer: the Pi's, not the Amlogic boards'): its memory comes through `MEDIA` too.
+    if anim_planes(&info)
         && !c.opts.no_gpu_anim
         && let Some(m) = c.root.as_ref().and_then(|r| {
             r.duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::MEDIA).ok()
@@ -582,16 +679,18 @@ impl Compositor {
         loop {
             let (now_ns, now) = self.now();
             self.periodic(now);
+            self.probe_step(now_ns, now);
             self.eng.tick(now);
             // The video planes move with the frame that shows their windows' new places: while
-            // a frame waits (the last one not on screen yet, or the frame interval), a moved
-            // window's picture would run ahead of it (a drag). New pictures go up at once, in
+            // a frame waits (the last one not on screen yet, the frame interval, or the pacer
+            // holding it for the vertical sync), a moved window's picture would run ahead of it
+            // (a drag). New pictures go up at once, in
             // the places on screen (before a frame that may take a while to draw): a client
             // gives a picture's buffer back to its decoder once a newer one has been shown for
             // a while, and the display must not be showing it then (a resize drag kept the
             // planes a picture or two behind, showing buffers being decoded into).
             self.sync_video(false);
-            if self.frame(now) {
+            if self.frame(now_ns, now) {
                 self.sync_video(true);
             }
             self.flush_outputs(now);
@@ -750,17 +849,38 @@ impl Compositor {
         self.store.tick(now);
     }
 
-    /// Renders and presents a frame if one is due and the previous one has completed.
-    /// Renders and presents a frame if one is due. Returns false while a frame waits to be
-    /// drawn (the last one is not on screen yet, or the frame interval has not passed), true
-    /// once one was presented or nothing needed drawing.
-    fn frame(&mut self, now: u64) -> bool {
+    /// Renders and presents a frame if one is due and the previous one has completed, unless
+    /// the pacer holds it back for the vertical sync (then [`Compositor::hold`] is when).
+    /// Returns false while a frame waits to be drawn (the last one is not on screen yet, the
+    /// frame interval has not passed, or the pacer holds it), true once one was presented or
+    /// nothing needed drawing.
+    fn frame(&mut self, now_ns: u64, now: u64) -> bool {
+        self.hold = None;
         if self.in_flight.is_some() {
             return false;
         }
         if !self.eng.frame_due(now) {
             return !self.eng.wants_frame();
         }
+        // Pixels known before rendering: the damage so far and, on a flipping display, the last
+        // present's (copied again into the other buffer by this present).
+        let pending = self.eng.pending_damage_area() + self.last_pixels;
+        // Known to be heavy (an animation, a large damage): started at once, as without pacing,
+        // and left out of the budget.
+        let area = self.fb.width() as u64 * self.fb.height() as u64;
+        let heavy =
+            self.pacer.is_some() && (self.eng.animating() || pending > area / HEAVY_FRACTION);
+        // Compared on the advanced clock, like every deadline the timer is armed early for.
+        if !self.opts.no_latch
+            && !heavy
+            && let Some(p) = &self.pacer
+            && let Start::At(t) = p.start(now_ns + self.late_ema, pending)
+        {
+            self.hold = Some(t);
+            return false;
+        }
+        let motion = (self.decoder.last_motion_ns > self.shown_motion)
+            .then_some(self.decoder.last_motion_ns);
         // Does this frame show a client's answer to the pending key press?
         let key = self
             .perf
@@ -847,7 +967,28 @@ impl Compositor {
             p.presenting = true;
         }
         match self.display.present(&self.rects) {
-            Ok(_) => self.in_flight = Some((t1, key)),
+            Ok(_) => {
+                let t2 = Instant::now().as_nanos();
+                self.in_flight = Some(InFlight {
+                    t0,
+                    t1,
+                    t2,
+                    key,
+                    motion,
+                    heavy,
+                    aim: self.pacer.as_ref().and_then(|p| p.next_vsync(t0)),
+                    budget: self.pacer.as_ref().map_or(0, |p| p.budget_for(pending)),
+                    pixels: damage.area() + self.last_pixels,
+                    tap: self.probe.as_mut().and_then(|p| p.tap.take()),
+                });
+                if let Some(m) = motion {
+                    self.shown_motion = m;
+                }
+                if let Some(p) = &mut self.pacer {
+                    p.presented(t0, t2, damage.area() + self.last_pixels, !heavy);
+                    self.last_pixels = damage.area();
+                }
+            }
             Err(e) => println!("compositor: present failed: {:?}", e),
         }
         if let Some(m) = self.mirror.as_mut()
@@ -924,7 +1065,8 @@ impl Compositor {
         }
     }
 
-    /// Puts what the engine wants on the display's video planes, when that changed.
+    /// Puts what the engine wants on the display's video planes, when that changed. The
+    /// kernel shows the topmost it has room for (one on the Amlogic boards).
     /// `places`: the windows' places on screen too (with a presented frame), else only their
     /// pictures (the places already on the display kept; new videos and animations wait).
     fn sync_video(&mut self, places: bool) {
@@ -964,6 +1106,7 @@ impl Compositor {
                     format: match b.format {
                         vibe_proto::VIDEO_SAND8 => vibe_rt::abi::display::VIDEO_SAND8,
                         vibe_proto::VIDEO_SAND10 => vibe_rt::abi::display::VIDEO_SAND10,
+                        vibe_proto::VIDEO_NV12 => vibe_rt::abi::display::VIDEO_NV12,
                         _ => vibe_rt::abi::display::VIDEO_I420,
                     },
                     flags: if b.bt709 {
@@ -1040,10 +1183,34 @@ impl Compositor {
 
     /// Arms the timer for the earliest deadline; returns it (ns) if any.
     fn arm_timer(&mut self, now_ns: u64) -> Option<u64> {
-        let mut deadline = self
-            .eng
-            .next_deadline()
-            .map(|t| t.saturating_mul(1_000_000));
+        let mut deadline = if self.pacer.is_some() {
+            // A held frame waits for its instant, one in flight for PRESENT_DONE: the engine's
+            // frame deadline ("now" while a frame is due) would only spin the loop.
+            let frame = if self.in_flight.is_some() {
+                None
+            } else if let Some(h) = self.hold {
+                Some(h)
+            } else {
+                self.eng
+                    .frame_deadline()
+                    .map(|t| t.saturating_mul(1_000_000))
+            };
+            let tick = self
+                .eng
+                .tick_deadline()
+                .map(|t| t.saturating_mul(1_000_000));
+            match (frame, tick) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            self.eng
+                .next_deadline()
+                .map(|t| t.saturating_mul(1_000_000))
+        };
+        if let Some(s) = self.probe.as_ref().and_then(|p| p.deadline()) {
+            deadline = Some(deadline.map_or(s, |d| d.min(s)));
+        }
         if self.eng.panel_visible() {
             let s = self.next_status * 1_000_000;
             deadline = Some(deadline.map_or(s, |d| d.min(s)));
@@ -1141,13 +1308,16 @@ impl Compositor {
         }
         let (_, now) = self.now();
         if self.items[3].observed & signals::PRESENT_DONE != 0
-            && let Some((t, key)) = self.in_flight.take()
+            && let Some(f) = self.in_flight.take()
         {
             let done = Instant::now().as_nanos();
-            self.perf.present_ns += done - t;
-            if key && let Some((k, _)) = self.perf.key_pending.take() {
+            self.perf.present_ns += done - f.t1;
+            if f.key
+                && let Some((k, _)) = self.perf.key_pending.take()
+            {
                 self.perf.key_lat.push(done.saturating_sub(k));
             }
+            self.completed(&f, done);
             if let Some(p) = self.theme_probe.take_if(|p| p.presenting) {
                 println!(
                     "compositor: perf theme switch: {} clients repainted, on screen in {} us",
@@ -1157,6 +1327,21 @@ impl Compositor {
             }
             if self.first_frame {
                 self.first_frame = false;
+                if self.opts.perf_pointer {
+                    let (w, h) = (self.fb.width() as i32, self.fb.height() as i32);
+                    self.probe = Some(probe::Probe::new(done, w, h));
+                }
+                if let Some((command, arg)) = self.perf_app.take() {
+                    let hs = self.grant(&command);
+                    let line = if arg.is_empty() {
+                        command.clone()
+                    } else {
+                        alloc::format!("{command} {arg}")
+                    };
+                    if let Some(pid) = launch(&line, &[], hs) {
+                        self.eng.app_launched(now, pid, &command);
+                    }
+                }
                 println!(
                     "compositor: ready, first frame on screen at {} ms uptime ({} ms after start)",
                     done / 1_000_000,
@@ -1225,6 +1410,98 @@ impl Compositor {
             self.net_changed();
         }
         self.reap(now);
+    }
+
+    /// A present completed at `done` (ns): the pacer's phase and misses, pointer statistics.
+    fn completed(&mut self, f: &InFlight, done: u64) {
+        let mut missed = false;
+        if let Some(p) = &mut self.pacer {
+            match p.completed(done) {
+                Completion::Missed => missed = true,
+                Completion::Early => println!(
+                    "compositor: a present completed long before a vertical sync could show \
+                     it: frames start at once from now on"
+                ),
+                Completion::OnTime | Completion::Unknown => {}
+            }
+        }
+        // Consecutive frames that both moved the pointer: the motion frame rate.
+        let interval = match (f.motion, self.motion_done) {
+            (Some(_), Some(prev)) if done - prev < 100_000_000 => Some(done - prev),
+            _ => None,
+        };
+        self.motion_done = f.motion.map(|_| done);
+        let cost = f.t2.saturating_sub(f.t0);
+        let phase = self.probe.as_ref().and_then(|p| p.phase_at(done));
+        if missed
+            && phase.is_some()
+            && let Some(v) = f.aim
+        {
+            println!(
+                "compositor: perfpointer missed vsync: {} frame of {} pixels, cost {} us, \
+                 started {} us before its sync (budget {} us), seen {} us after it",
+                if f.heavy { "heavy" } else { "light" },
+                f.pixels,
+                cost / 1000,
+                v.saturating_sub(f.t0) / 1000,
+                f.budget / 1000,
+                done.saturating_sub(v) / 1000
+            );
+        }
+        let mut stats: [Option<&mut probe::PtrStats>; 2] = [
+            Some(&mut self.perf.ptr),
+            match (phase, self.probe.as_mut()) {
+                (Some(k), Some(p)) => Some(&mut p.stats[k]),
+                _ => None,
+            },
+        ];
+        for s in stats.iter_mut().flatten() {
+            s.frames += 1;
+            s.misses += missed as u32;
+            if let Some(m) = f.motion {
+                s.latency(done.saturating_sub(m));
+            }
+            if let Some(i) = interval {
+                s.motion_interval(i);
+            }
+            if let Some(t) = f.tap {
+                s.tap(done.saturating_sub(t));
+            }
+            s.cost_max = s.cost_max.max(cost);
+        }
+    }
+
+    /// `perfpointer`: hands the synthetic pointer's due events to the decoder, as input.
+    fn probe_step(&mut self, now_ns: u64, now: u64) {
+        let Some(p) = &mut self.probe else { return };
+        self.probe_evs.clear();
+        // The advanced clock, like the timer the probe's deadline arms.
+        let finished = p.step(now_ns + self.late_ema, &mut self.probe_evs);
+        if !self.probe_evs.is_empty() {
+            self.decoder.feed(&mut self.eng, now, &self.probe_evs);
+            if self.decoder.last_key_ns != 0 {
+                self.perf.key_pending = Some((self.decoder.last_key_ns, self.eng.stats().commits));
+                self.decoder.last_key_ns = 0;
+            }
+        }
+        if finished {
+            let mode = match (&self.pacer, self.opts.no_latch) {
+                (None, _) => "no vertical sync",
+                (Some(_), true) => "nolatch",
+                (Some(_), false) => "late latching",
+            };
+            for (k, s) in p.stats.iter().enumerate() {
+                println!(
+                    "compositor: perfpointer {} ({}): {} frames, {}, longest frame {} us",
+                    probe::PHASES[k],
+                    mode,
+                    s.frames,
+                    s.text(),
+                    s.cost_max / 1000
+                );
+            }
+            println!("compositor: perfpointer done");
+        }
     }
 
     /// Reads the network's state (re-arming the watch) and tells the engine.
@@ -1344,18 +1621,22 @@ impl Compositor {
                     let c = &mut self.clients[k];
                     c.videos
                         .retain(|v| !(v.window == window && v.index == index));
-                    c.videos.push(clients::VideoBuffer {
-                        window,
-                        index,
-                        vmo,
-                        width,
-                        height,
-                        offsets,
-                        pitches,
-                        bt709,
-                        format,
-                        map: None,
-                    });
+                    // A format the display does not take is not kept (the engine answers
+                    // `BadValue`).
+                    if self.video_formats & vibe_proto::video_format_bit(format) != 0 {
+                        c.videos.push(clients::VideoBuffer {
+                            window,
+                            index,
+                            vmo,
+                            width,
+                            height,
+                            offsets,
+                            pitches,
+                            bt709,
+                            format,
+                            map: None,
+                        });
+                    }
                     let req = Request::VideoBuffer {
                         window,
                         index,
@@ -1949,8 +2230,17 @@ impl Compositor {
                 p.key_lat.iter().copied().max().unwrap_or(0),
             )
         };
+        let pacing = match &self.pacer {
+            Some(p) => alloc::format!(
+                ", vsync {} us budget {} us",
+                p.period_ns() / 1000,
+                p.budget_ns() / 1000
+            ),
+            None => alloc::string::String::new(),
+        };
+        let ptr = p.ptr.text();
         println!(
-            "compositor: perf {} frames in {} ms ({} fps), render avg {} us max {} us, present {} us, {} KPix/frame, key-to-photon {} x avg {} us max {} us",
+            "compositor: perf {} frames in {} ms ({} fps), render avg {} us max {} us, present {} us, {} KPix/frame, key-to-photon {} x avg {} us max {} us, {}{}",
             f,
             dt / 1_000_000,
             f * 1_000_000_000 / dt,
@@ -1960,7 +2250,9 @@ impl Compositor {
             p.pixels / f / 1000,
             p.key_lat.len(),
             lat_avg / 1000,
-            lat_max / 1000
+            lat_max / 1000,
+            ptr,
+            pacing
         );
         *p = Perf {
             window_start: now,
@@ -2063,4 +2355,37 @@ fn launch(command: &str, extra: &[alloc::string::String], caps: Vec<Handle>) -> 
 fn mirror_fit(src: Size, w: i32, h: i32) -> (i32, i32, i32) {
     let m = (w * 4096 / src.w.max(1)).min(h * 4096 / src.h.max(1)).max(1);
     (m, (w - src.w * m / 4096) / 2, (h - src.h * m / 4096) / 2)
+}
+
+/// The picture formats the display's video plane takes from clients, as the protocol's
+/// `vibe_proto::video_format_bit` (the kernel's `DisplayInfo::video_caps` numbers its formats
+/// differently): the video formats only, not the ARGB the compositor's own window animations
+/// use ([`anim_planes`]). A kernel that reports a plane without formats predates them: its
+/// plane takes I420.
+fn video_formats(info: &vibe_rt::abi::DisplayInfo) -> u32 {
+    use vibe_rt::abi::display as d;
+    if info.flags & d::FLAG_VIDEO_PLANE == 0 {
+        return 0;
+    }
+    let caps = info.video_caps & 0xFFFF;
+    if caps == 0 {
+        return vibe_proto::video_format_bit(vibe_proto::VIDEO_I420);
+    }
+    [
+        (d::VIDEO_I420, vibe_proto::VIDEO_I420),
+        (d::VIDEO_SAND8, vibe_proto::VIDEO_SAND8),
+        (d::VIDEO_SAND10, vibe_proto::VIDEO_SAND10),
+        (d::VIDEO_NV12, vibe_proto::VIDEO_NV12),
+    ]
+    .iter()
+    .filter(|(kernel, _)| caps & d::video_format_bit(*kernel) != 0)
+    .fold(0, |f, (_, proto)| f | vibe_proto::video_format_bit(*proto))
+}
+
+/// The display shows ARGB pictures over the framebuffer (`display::VIDEO_ABOVE`): windows can
+/// animate on its planes.
+fn anim_planes(info: &vibe_rt::abi::DisplayInfo) -> bool {
+    use vibe_rt::abi::display as d;
+    info.flags & d::FLAG_VIDEO_PLANE != 0
+        && info.video_caps & d::video_format_bit(d::VIDEO_ARGB) != 0
 }

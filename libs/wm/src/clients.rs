@@ -140,12 +140,16 @@ impl Engine {
             }
             Request::VideoQuery => {
                 let ok = self.video_plane;
-                self.send(client, Event::VideoSupport { ok });
+                let formats = if ok { self.video_formats } else { 0 };
+                self.send(client, Event::VideoSupport { ok, formats });
             }
-            Request::VideoBuffer { window, .. } => {
-                // The host keeps the buffer (and its handle); here only the window is checked.
+            Request::VideoBuffer { window, format, .. } => {
+                // The host keeps the buffer (and its handle); here the window and the format
+                // are checked.
                 if self.idx_of(client, window).is_none() {
                     self.protocol_error(client, ErrorCode::BadWindow, window);
+                } else if self.video_formats & vibe_proto::video_format_bit(format) == 0 {
+                    self.protocol_error(client, ErrorCode::BadValue, window);
                 }
             }
             Request::VideoShow { window, slot, index, area, crop } => {

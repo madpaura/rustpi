@@ -181,21 +181,45 @@ fn display_video(h: u32, planes: u64, n: u64) -> SysResult {
     // On the heap: a full list is a few KiB.
     let mut raw = alloc::vec![vibe_abi::VideoPlane::default(); n];
     copy_from_user(slice_bytes_mut(&mut raw[..]), planes as usize)?;
+    // Each display's plane reads one kind of memory: the VMOs are looked up as that kind.
+    let kind = d.video_memory().ok_or(Error::UNSUPPORTED)?;
     let mut pics = alloc::vec::Vec::with_capacity(n);
     for v in &raw[..n] {
         let vmo = proc::current().get::<crate::object::vmo::Vmo>(v.vmo, rights::READ)?;
-        let buffer = crate::drivers::vcsm::lookup(crate::object::KernelObject::koid(&*vmo))
-            .ok_or(Error::WRONG_TYPE)?;
+        let buffer = picture_memory(vmo, kind).ok_or(Error::WRONG_TYPE)?;
         pics.push(video_picture(v, buffer).ok_or(Error::INVALID)?);
     }
     d.set_video(pics).map(|shown| shown as u64)
 }
 
-/// Checks a `VideoPlane` against its buffer: I420 (even sizes) or ARGB, every plane's rows
-/// inside.
+/// The memory behind `vmo` as a display of `kind` reads it: a `VC_BUFFER`, or physically
+/// contiguous pages (kept alive by the VMO).
+fn picture_memory(
+    vmo: alloc::sync::Arc<crate::object::vmo::Vmo>,
+    kind: crate::drivers::display::MemoryKind,
+) -> Option<crate::drivers::display::PictureMemory> {
+    use crate::drivers::display::{ContiguousMemory, MemoryKind, PictureMemory};
+    match kind {
+        MemoryKind::Vc => {
+            crate::drivers::vcsm::lookup(crate::object::KernelObject::koid(&*vmo))
+                .map(PictureMemory::Vc)
+        }
+        MemoryKind::Contiguous => {
+            let (base, size) = vmo.contiguous()?;
+            Some(PictureMemory::Contiguous(ContiguousMemory {
+                base,
+                size,
+                owner: vmo,
+            }))
+        }
+    }
+}
+
+/// Checks a `VideoPlane` against its buffer: I420 or NV12 (even sizes) or ARGB, every plane's
+/// rows inside.
 fn video_picture(
     v: &vibe_abi::VideoPlane,
-    buffer: alloc::sync::Arc<crate::drivers::vcsm::VcBuffer>,
+    buffer: crate::drivers::display::PictureMemory,
 ) -> Option<crate::drivers::display::VideoPicture> {
     let known = dabi::VIDEO_BT709 | dabi::VIDEO_ABOVE | dabi::VIDEO_FADE_MASK;
     if v.flags & !known != 0 {
@@ -207,8 +231,8 @@ fn video_picture(
     if v.format == dabi::VIDEO_SAND8 || v.format == dabi::VIDEO_SAND10 {
         return sand_picture(v, buffer);
     }
-    // Video stays under the framebuffer, unfaded.
-    if v.format != dabi::VIDEO_I420 || v.flags & !dabi::VIDEO_BT709 != 0 {
+    // Video (I420 or NV12, checked below) stays under the framebuffer, unfaded.
+    if v.flags & !dabi::VIDEO_BT709 != 0 {
         return None;
     }
     let (w, h) = (v.width, v.height);
@@ -216,9 +240,19 @@ fn video_picture(
     if w == 0 || h == 0 || w > 4096 || h > 4096 || !even(w) || !even(h) {
         return None;
     }
+    // Each plane's bytes per row and rows.
+    let planes: &[(u32, u32)] = match v.format {
+        dabi::VIDEO_I420 => &[(w, h), (w / 2, h / 2), (w / 2, h / 2)],
+        dabi::VIDEO_NV12 => {
+            if v.offsets[2] != 0 || v.pitches[2] != 0 {
+                return None;
+            }
+            &[(w, h), (w, h / 2)]
+        }
+        _ => return None,
+    };
     let size = buffer.size() as u64;
-    for i in 0..3 {
-        let (pw, ph) = if i == 0 { (w, h) } else { (w / 2, h / 2) };
+    for (i, &(pw, ph)) in planes.iter().enumerate() {
         let (off, pitch) = (v.offsets[i] as u64, v.pitches[i] as u64);
         if pitch < pw as u64 || pitch > 0xffff || off + pitch * (ph as u64 - 1) + pw as u64 > size {
             return None;
@@ -238,6 +272,7 @@ fn video_picture(
     }
     Some(crate::drivers::display::VideoPicture {
         buffer,
+        format: v.format,
         bt709: v.flags & dabi::VIDEO_BT709 != 0,
         argb: false,
         sand: 0,
@@ -256,7 +291,7 @@ fn video_picture(
 /// buffer, the chroma rows after the luma ones within a column.
 fn sand_picture(
     v: &vibe_abi::VideoPlane,
-    buffer: alloc::sync::Arc<crate::drivers::vcsm::VcBuffer>,
+    buffer: crate::drivers::display::PictureMemory,
 ) -> Option<crate::drivers::display::VideoPicture> {
     if v.flags & !dabi::VIDEO_BT709 != 0 {
         return None;
@@ -301,6 +336,7 @@ fn sand_picture(
     }
     Some(crate::drivers::display::VideoPicture {
         buffer,
+        format: v.format,
         bt709: v.flags & dabi::VIDEO_BT709 != 0,
         argb: false,
         sand: if ten { 10 } else { 8 },
@@ -319,7 +355,7 @@ fn sand_picture(
 /// 4-byte aligned; any part of it shown anywhere on screen.
 fn argb_picture(
     v: &vibe_abi::VideoPlane,
-    buffer: alloc::sync::Arc<crate::drivers::vcsm::VcBuffer>,
+    buffer: crate::drivers::display::PictureMemory,
 ) -> Option<crate::drivers::display::VideoPicture> {
     let (w, h) = (v.width, v.height);
     if w == 0 || h == 0 || w > 4096 || h > 4096 || v.flags & dabi::VIDEO_BT709 != 0 {
@@ -346,6 +382,7 @@ fn argb_picture(
     let fade = (v.flags & dabi::VIDEO_FADE_MASK) >> dabi::VIDEO_FADE_SHIFT;
     Some(crate::drivers::display::VideoPicture {
         buffer,
+        format: dabi::VIDEO_ARGB,
         bt709: false,
         argb: true,
         sand: 0,

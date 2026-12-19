@@ -20,6 +20,11 @@ pub static LATE_INIT: &[InitStage] = &[
         name: "smp",
         run: crate::smp::init,
     },
+    // `wdt=`: heartbeats on every CPU (so after `smp`) and the SoC watchdog. Silent without it.
+    InitStage {
+        name: "stall",
+        run: crate::stall::init,
+    },
     InitStage {
         name: "pci",
         run: crate::drivers::pci::init,
@@ -132,6 +137,12 @@ pub static LATE_INIT: &[InitStage] = &[
     InitStage {
         name: "proc",
         run: crate::proc::init,
+    },
+    // The M5's H.264 decoder: the media pool and the interrupts (the decoder stays powered
+    // down); after `proc`, which mounts the system image its firmware comes from. Silent elsewhere.
+    InitStage {
+        name: "meson-vdec",
+        run: crate::drivers::meson_vdec::init,
     },
 ];
 
