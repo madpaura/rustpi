@@ -25,7 +25,7 @@ mouse, wired Ethernet and persistent storage: see [On the Banana Pi](#on-the-ban
 - [On the Banana Pi](#on-the-banana-pi): the BPI-M5 and BPI-M2 Pro, what works so far
 - [Getting started](#getting-started): install from the release image, or build from source
 - [Development](#development): QEMU, the JTAG loop, tests
-- [Bluetooth audio and remote desktop](#bluetooth-audio-and-remote-desktop): headphones, speakers, RDP
+- [Bluetooth audio, remote desktop, 4K](#bluetooth-audio-remote-desktop-4k): headphones, speakers, RDP, 4K and a second screen
 - [GPIO, PWM, I2C, SPI, UART, LEDs](docs/gpio.md): the header from the shell and from your own programs
 - [Booting from the network or a USB stick](docs/rpi3-boot.md)
 - [The port in numbers](#the-port-in-numbers)
@@ -181,7 +181,7 @@ compositor and is not smooth). The block is shared: every program may use it, a 
 | Area | Support |
 |---|---|
 | CPU | 4 × Cortex-A72, clock on demand (600 MHz idle, 1.5 GHz busy), GIC-400, watchdog reset |
-| Display | HVS5: page flips, hardware cursor, video planes (several at once, within the display's per-line budget), modes from EDID switched live, the screen on either HDMI port; experimental (tested on QEMU, not yet on a board): 2560×1440 and 3840×2160 modes (4K60 on HDMI 0, 4K30 on HDMI 1) and a second monitor on HDMI 1, the desktop extended across both screens or mirrored (Settings → Display → Screens) |
+| Display | HVS5: page flips, hardware cursor, video planes (several at once, within the display's per-line budget), modes from EDID switched live, the screen on either HDMI port; 2560×1440 and 3840×2160 modes (4K60 on HDMI 0, 4K30 on HDMI 1; seen on a 4K monitor, video playback in a 4K mode not yet right, below); experimental (tested on QEMU, not yet on a board): a second monitor on HDMI 1, the desktop extended across both screens or mirrored (Settings → Display → Screens) |
 | Video and sound | H.265 Main/Main 10 on the HEVC block (above); H.264 decode, H.264/JPEG encode and JPEG decode by the VideoCore; sound to the HDMI port with the screen, to Bluetooth headphones and speakers, or to a remote desktop client |
 | USB | the BCM2711's PCIe root complex and the VL805's xHCI: keyboards, mice, hubs, card readers, USB sticks and disks (FAT32/exFAT under `/media`, below), serial adapters; USB 3 devices at SuperSpeed on the blue ports (SuperSpeed hubs: experimental) |
 | Wired network | GENET v5 with the BCM54213PE PHY; network boot |
@@ -203,7 +203,7 @@ the shell has `eject` and `format`, and `df` lists the disks. A disk that also h
 card image on a stick) cannot be ejected while RustPi runs. Seen on the Pi 4 with USB 2 and USB 3
 sticks and a card reader behind a hub; the Pi 3 uses the same code over its USB 2 controller.
 
-## Bluetooth audio and remote desktop
+## Bluetooth audio, remote desktop, 4K
 
 New in 0.11.0, checked on the Pi 4:
 
@@ -217,6 +217,19 @@ New in 0.11.0, checked on the Pi 4:
   password, the clipboard both ways and, with Settings → Sound → *Remote desktop*, the Pi's
   sound on the client's speakers. Videos are not sent (the client sees their sound but not
   their picture). Setup, client settings and limits: [docs/remote-desktop.md](docs/remote-desktop.md).
+
+New in 0.12.0:
+
+- **Smooth window drags over remote desktop**: a dragged window is sent as a copy the client
+  makes of the pixels it already has, plus only the tiles that changed, its shadow left out
+  until it is dropped (checked on the Pi 4 with Remmina over WiFi).
+- **4K and a second screen on the Pi 4**: 2560×1440 and 3840×2160 display modes (seen on a 4K
+  monitor), and a second monitor on HDMI 1 with the desktop extended or mirrored, Settings →
+  Display → Screens (experimental: tested on QEMU, not yet on a board).
+- `tcptx=KiB` on the kernel command line sets the TCP send buffer (default 64).
+
+Known issue: video playback with the display in a 4K mode is not right yet (the same monitor at
+a lower resolution plays fine).
 
 ## On the Banana Pi
 
@@ -408,6 +421,7 @@ All on the [releases page](https://github.com/madpaura/rustpi/releases), each wi
 
 | Version | Highlights |
 |---|---|
+| 0.12.0 | **Smooth window drags over remote desktop** (screen-to-screen copies, only changed tiles, no shadow while dragging); the Pi 4's **4K display modes**; experimental: a second monitor on HDMI 1, extended or mirrored; `tcptx=` boot option; known issue: video playback in a 4K mode |
 | 0.11.0 | **Bluetooth headphones and speakers** (classic Bluetooth, A2DP, an SBC encoder in Rust; dual-mode earbuds paired on their classic side); a **remote desktop (RDP) server** for Windows 11 and Remmina: the desktop mirrored, keyboard and mouse, clipboard, sound on the client; a "Remote desktop" sound output |
 | 0.10.0 | **Raspberry Pi 4 Model B** (its own card image): PCIe USB with USB 3 SuperSpeed, gigabit Ethernet, WiFi and Bluetooth (CYW43455), HVS5 display with video planes, HDMI sound, the header; **H.265 decoding** on the Pi 4's HEVC block (Main, Main 10, up to 4K60, several videos at once, bit-exact with ffmpeg); **USB disks**: FAT32 and exFAT read and written, mounted under `/media` on plug, Eject and Format in Files; experimental: SuperSpeed hubs, the Pi 4's UART2–5, I2C3–6 and SPI3–6 |
 | 0.9.1 | USB-stick boot confirmed on the Model B; video controls over the picture, the picture in step with resize drags, no flicker, several videos per window; desktop accent colour; experimental window animations on the display's planes; Banana Pi BPI-M5 / BPI-M2 Pro (work in progress); UDP reassembly; apps started with the desktop (`/data/etc/autostart`) |
