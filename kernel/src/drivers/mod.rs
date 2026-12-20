@@ -46,6 +46,7 @@ pub mod bcm2835_i2c;
 pub mod bcm2835_pwm;
 pub mod bcm2711_pl011;
 pub mod bcm2835_spi;
+pub mod spi_lcd;
 pub mod bcm2835_uart1;
 pub mod bcm2835_hvs;
 pub mod bcm2835_mbox;

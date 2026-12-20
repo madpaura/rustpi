@@ -160,7 +160,7 @@ fn spi_transfer(h: u32, cs: u64, tx: u64, rx: u64, len: u64) -> SysResult {
         usercopy::check_range(rx as usize, len)?;
     }
     let mode = b.mode.load(Ordering::Acquire);
-    let setup = spi::Setup { hz: b.hz(), mode: (mode & 3) as u8, cs_high: mode as u64 & babi::SPI_CS_HIGH != 0, cs: cs as u8 };
+    let setup = spi::Setup { hz: b.hz(), mode: (mode & 3) as u8, cs_high: mode as u64 & babi::SPI_CS_HIGH != 0, cs: cs as u8, core_hz: None };
     let got = dev.transfer(setup, out).map_err(|()| Error::TIMED_OUT)?;
     if rx != 0 {
         usercopy::copy_to_user(rx as usize, &got)?;

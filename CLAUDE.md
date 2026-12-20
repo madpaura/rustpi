@@ -76,6 +76,11 @@ libs/vdec/     vibe-vdec     Amlogic G12A/SM1 hardware video decoder, H.264 on V
                              feature `sim`: a simulated decoder with an independent reader of the generated syntax;
                              a flush that keeps the picture buffers (`stop_keeping`/`open_with`).
                              The kernel's `drivers/meson_vdec/` is the Banana Pi's decoder with it
+libs/lcd/      vibe-lcd      small SPI displays on the Pi's header (pure library, no I/O): the `spilcd=` option, the
+                             3.5" ILI9486 board's start-up sequence, address modes by rotation, 16-bit command
+                             words, windows, RGB565 conversion; the XPT2046 touch controller's bursts, filtering,
+                             pressure and calibration; damage merged into a few rectangles. The kernel's
+                             `drivers/spi_lcd.rs` drives the panel and its touch screen with it
 libs/bt/       vibe-bt       Bluetooth protocol (pure library): H4 framing, HCI commands/events, Broadcom .hcd
                              patches, L2CAP, ATT/GATT, SMP legacy pairing, HID over GATT; classic Bluetooth
                              (`classic`: inquiry, paging, Secure Simple Pairing, link policy and sniff; `chan`:
@@ -194,7 +199,7 @@ firmware/amlogic/            the Amlogic video decoder's H.264 microcode (see ru
                              kernel's decoder driver loads it when a session opens
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `fat`, `usb`, `mmc`, `gmac`, `vpu`, `vdec`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `fat`, `usb`, `mmc`, `gmac`, `vpu`, `vdec`, `lcd`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `png`, `archive`, `text`, `mp4`, `hevc`, `hevc-rpi`, `bt`, `sbc`, `rdp`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -307,7 +312,16 @@ only on context switch between user threads.
   `simple-framebuffer` node, else QEMU `ramfb` (through `fw_cfg`), else headless;
   `display=virtio|meson|simplefb|ramfb|none` forces one (`meson` still falls back to `simplefb`). The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
-  firmware one has a fixed mode. **Several screens** (up to `display::MAX_DISPLAYS`, 4): the first is the
+  firmware one has a fixed mode. Before all of them on a Raspberry Pi, `spilcd=35a[,...]` makes the 3.5"
+  480x320 SPI panel on the header the display (`drivers/spi_lcd.rs` on `vibe-lcd`; experimental, not yet seen working:
+  the one board tried stayed white under Linux's driver too; `diag` cycles wiring variants with test bars;
+  user guide `docs/spi-lcd.md`): a framebuffer in RAM; a present converts the damage to RGB565 in a
+  staging copy and the `spilcd` thread sends it over SPI0 (CE0, data/command GPIO 24, reset 25; 16 KiB
+  transfers, `Spi::write` drops what comes in), completing the present when sent; the panel's reset and
+  start-up run in that thread, not at boot. Its XPT2046 (CE1, 2 MHz) is an absolute pointer with the left
+  button: the pen line's falling edge (GPIO 17, `bcm2835_gpio::set_kernel_event`) wakes `spilcd_touch`, which
+  reads every 12 ms only while pressed (a line low with no reading for 50 tries is waited out until it goes
+  high). The driver owns SPI0's pins and those three. **Several screens** (up to `display::MAX_DISPLAYS`, 4): the first is the
   display, the others `display::register_extra`; each is its own `Display` object, reached from any display
   handle by `DISPLAY_OUTPUT` (113: handle, index -> a handle with the same rights; `NOT_FOUND` past the last;
   `vibe_rt::display::Display::output`). virtio-gpu gives one per enabled scanout (`gpuoutputs=N` forces the
@@ -1002,7 +1016,7 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
-                             # vibe-tls, vibe-flate, vibe-png, vibe-archive, vibe-text, vibe-vdec; `-p sh` the shell's parser and patterns,
+                             # vibe-tls, vibe-flate, vibe-png, vibe-archive, vibe-text, vibe-vdec, vibe-lcd; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed

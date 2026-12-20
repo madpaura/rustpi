@@ -24,9 +24,11 @@
 //! not fit), a firmware `simple-framebuffer` from the device tree, a framebuffer from the
 //! Raspberry Pi firmware's mailbox ([`super::bcm2835_fb`]), QEMU `ramfb` (through fw_cfg), else
 //! headless. `display=virtio|meson|simplefb|bcm2835|ramfb|none` on the kernel command line forces
-//! one (or none; `meson` still falls back to `simplefb`). The two framebuffer drivers
-//! ([`super::lfb`]) have no hardware cursor ([`DisplayDevice::has_hw_cursor`]) and the firmware
-//! one cannot change mode ([`DisplayDevice::fixed_mode`]).
+//! one (or none; `meson` still falls back to `simplefb`). Before all of them on a Raspberry Pi,
+//! `spilcd=` takes a small panel on the header as the display ([`super::spi_lcd`]). The two
+//! framebuffer drivers ([`super::lfb`]) have no hardware cursor
+//! ([`DisplayDevice::has_hw_cursor`]) and the firmware one cannot change mode
+//! ([`DisplayDevice::fixed_mode`]).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -708,6 +710,10 @@ pub fn init() {
             "display: unknown display={} ignored (virtio, meson, simplefb, bcm2835, ramfb or none)",
             k
         );
+    }
+    // A panel on the Pi's header that `spilcd=` names is the display: HDMI is then not probed.
+    if get().is_none() {
+        super::spi_lcd::probe();
     }
     if get().is_none() && wanted("meson") {
         super::meson_vpu::probe();

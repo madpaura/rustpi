@@ -66,7 +66,7 @@ Ethernet during the tests.
 | I2S/PCM audio | DAC HATs (HiFiBerry and others), I2S microphones | medium |
 | 1-Wire | DS18B20 temperature sensors | small |
 | DMA engine | SPI/I2C without CPU per byte, faster SD card, fast memory copies | **started**: the driver, SD card reads (writes behind `sddmawrite` until checked on a card); SPI and 50 MHz SD high speed to do |
-| SPI TFT displays (ILI9341 and similar) | Small screens on the header | small–medium |
+| SPI TFT displays (ILI9341 and similar) | Small screens on the header | **started**: the 3.5" ILI9486 + XPT2046 touch board as the display (`spilcd=35a`, docs/spi-lcd.md), not yet seen on a board; SPI by DMA, other panels, HDMI alongside to do |
 | I2C repeated start | Devices that refuse a stop between a write and a read | small |
 
 ## USB devices (the host controller works; these are new device classes)

@@ -612,12 +612,17 @@ dependencies = [
  "vibe-fdt",
  "vibe-fs",
  "vibe-gmac",
+ "vibe-lcd",
  "vibe-mmc",
  "vibe-net",
  "vibe-usb",
  "vibe-vdec",
  "vibe-vpu",
 ]
+
+[[package]]
+name = "vibe-lcd"
+version = "0.13.0"
 
 [[package]]
 name = "vibe-mmal"
