@@ -30,6 +30,7 @@ deftheme=dark wallpaper=rustpi bootanim data=mmc0p2 bt=on
 | `theme=light`, `kbd=fr`, `tz=330`, `scale=150`, `res=1280x720` | force a setting for this boot only (normally set in Settings). |
 | `net=off` | no network. |
 | `tcptx=256` | every TCP connection's send buffer in KiB (16..4096, default 64). |
+| `spilcd=35a` | the 3.5" 480x320 touch screen on the header as the screen, instead of HDMI (experimental; settings: [spi-lcd.md](spi-lcd.md)). |
 
 `config.txt` is the firmware's: `gpu_mem=128` leaves the video decoder room for 1080p; keep
 `arm_64bit=1`, `kernel_address=0x200000`, `initramfs system.img followkernel` and

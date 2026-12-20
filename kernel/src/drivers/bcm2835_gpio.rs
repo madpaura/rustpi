@@ -4,13 +4,13 @@
 //! `object::gpio` (`GPIO_OPEN`): one owner per pin, levels, outputs, pulls, and edges counted by
 //! the controller's bank-0 interrupt (pins 0..=27), which signals the owner's handle.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::dtb;
 use crate::irq;
 use crate::mm::mmio::MmioRegion;
 use crate::object::SignalState;
-use crate::sync::{Once, SpinLock};
+use crate::sync::{Event, Once, SpinLock};
 use crate::{info, mm, warn};
 
 /// GPFSEL0..5: three bits per pin, ten pins per register.
@@ -246,6 +246,18 @@ pub fn set_watcher(pin: u32, s: Option<&SignalState>) {
     }
 }
 
+/// Kernel drivers' events, set by the interrupt on an edge of their pin (an `&'static Event`
+/// as an address; 0: none).
+static KERNEL_EVENTS: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+
+/// Has the interrupt set `ev` on every edge [`set_edges`] enables on `pin` (bank 0), for a
+/// kernel driver that owns the pin; `None` stops it.
+pub fn set_kernel_event(pin: u32, ev: Option<&'static Event>) {
+    if let Some(slot) = KERNEL_EVENTS.get(pin as usize) {
+        slot.store(ev.map_or(0, |e| e as *const Event as usize), Ordering::Release);
+    }
+}
+
 /// The edges since the last call and the time of the last one; resets the count.
 pub fn take_edges(pin: u32) -> (u32, u64) {
     let e = &EDGES[pin.min(PINS - 1) as usize];
@@ -313,6 +325,11 @@ fn on_irq(_intid: u32, _ctx: usize) {
             e.count.fetch_add(1, Ordering::AcqRel);
         }
         e.last_ns.store(now, Ordering::Release);
+        let k = KERNEL_EVENTS[pin as usize].load(Ordering::Acquire);
+        if k != 0 {
+            // SAFETY: `k` is an `&'static Event` (`set_kernel_event`).
+            unsafe { &*(k as *const Event) }.set();
+        }
         let w = watchers[pin as usize];
         if w != 0 {
             // SAFETY: `w` is the owner's `SignalState`, which `set_watcher(pin, None)` removes

@@ -47,14 +47,33 @@ pub struct Setup {
     pub cs_high: bool,
     /// Chip select 0 or 1.
     pub cs: u8,
+    /// The core clock to divide (`None`: as the firmware measures it now, one mailbox call per
+    /// transfer). A driver that sends many transfers passes the core clock's maximum
+    /// (`bcm2835_clk::core_clock_max_hz`), so its bus never runs faster than `hz`.
+    pub core_hz: Option<u32>,
 }
 
 struct Xfer {
     tx: Vec<u8>,
     rx: Vec<u8>,
+    /// Bytes clocked in so far (kept in `rx` only with `keep_rx`).
+    rx_len: usize,
+    keep_rx: bool,
     tx_pos: usize,
     base: u32,
     active: bool,
+}
+
+impl Xfer {
+    const IDLE: Xfer = Xfer {
+        tx: Vec::new(),
+        rx: Vec::new(),
+        rx_len: 0,
+        keep_rx: false,
+        tx_pos: 0,
+        base: 0,
+        active: false,
+    };
 }
 
 pub struct Spi {
@@ -124,7 +143,7 @@ pub fn get(n: u8) -> Option<&'static Spi> {
         let regs = mm::ioremap(pa as usize, 0x20).ok()?;
         Some(Spi {
             regs,
-            xfer: SpinLock::new(Xfer { tx: Vec::new(), rx: Vec::new(), tx_pos: 0, base: 0, active: false }),
+            xfer: SpinLock::new(Xfer::IDLE),
             done: Event::new(),
             serial: Mutex::new(()),
             soft_cs: p.cs,
@@ -151,14 +170,28 @@ impl Spi {
 
     /// Clocks `tx` out while reading as many bytes in.
     pub fn transfer(&self, setup: Setup, tx: Vec<u8>) -> Result<Vec<u8>, ()> {
+        self.run(setup, tx, true).map(|(_, rx)| rx)
+    }
+
+    /// Clocks `tx` out, dropping what comes in (a display's pixels); gives `tx` back as it was,
+    /// so its memory serves the next transfer.
+    pub fn write(&self, setup: Setup, tx: Vec<u8>) -> Result<Vec<u8>, ()> {
+        self.run(setup, tx, false).map(|(tx, _)| tx)
+    }
+
+    fn run(&self, setup: Setup, tx: Vec<u8>, keep_rx: bool) -> Result<(Vec<u8>, Vec<u8>), ()> {
         let _g = self.serial.lock();
         let len = tx.len();
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok((tx, Vec::new()));
         }
-        let core = bcm2835_clk::core_clock_measured_hz().unwrap_or(CORE_HZ);
+        let core = setup
+            .core_hz
+            .or_else(bcm2835_clk::core_clock_measured_hz)
+            .unwrap_or(CORE_HZ);
+        let div = divider(core, setup.hz);
         let r = &self.regs;
-        r.write32(CLK, divider(core, setup.hz));
+        r.write32(CLK, div);
         let mut base = (setup.cs as u32 & 1) | if setup.mode & 1 != 0 { CS_CPHA } else { 0 } | if setup.mode & 2 != 0 { CS_CPOL } else { 0 };
         if setup.cs_high {
             base |= CS_CSPOL | CS_CSPOL0 << (setup.cs & 1);
@@ -172,7 +205,8 @@ impl Spi {
         self.done.reset();
         {
             let mut x = self.xfer.lock();
-            *x = Xfer { tx, rx: Vec::with_capacity(len), tx_pos: 0, base, active: true };
+            let rx = if keep_rx { Vec::with_capacity(len) } else { Vec::new() };
+            *x = Xfer { tx, rx, rx_len: 0, keep_rx, tx_pos: 0, base, active: true };
             r.write32(CS, base | CS_CLEAR);
             r.write32(CS, base | CS_TA);
             while x.tx_pos < len && r.read32(CS) & CS_TXD != 0 {
@@ -181,7 +215,7 @@ impl Spi {
             }
             r.write32(CS, base | CS_TA | CS_INTD | CS_INTR);
         }
-        let hz = Spi::actual_hz(setup.hz).max(1) as u64;
+        let hz = (core / div).max(1) as u64;
         let timeout = Duration::from_micros(len as u64 * 8 * 1_000_000 / hz * 2) + Duration::from_millis(50);
         let finished = self.done.wait_timeout(timeout);
         let mut x = self.xfer.lock();
@@ -191,15 +225,22 @@ impl Spi {
         if !finished || x.active {
             x.active = false;
             r.write32(CS, base | CS_CLEAR);
+            *x = Xfer::IDLE;
             return Err(());
         }
-        Ok(core::mem::take(&mut x.rx))
+        let done = core::mem::replace(&mut *x, Xfer::IDLE);
+        Ok((done.tx, done.rx))
     }
 
     /// GPIO chip selects (`None` for SPI0's own).
     pub fn soft_cs(&self) -> Option<[u32; 2]> {
         self.soft_cs
     }
+}
+
+/// The clock the divider gives for `hz` from a core clock of `core` Hz (at most `hz`).
+pub fn clock_at(core: u32, hz: u32) -> u32 {
+    core / divider(core, hz)
 }
 
 /// The CLK divider for `hz`: even, at least 2, rounded up so the clock never exceeds `hz`.
@@ -217,15 +258,18 @@ fn on_irq(_intid: u32, ctx: usize) {
         return;
     }
     let len = x.tx.len();
-    while x.rx.len() < len && r.read32(CS) & CS_RXD != 0 {
+    while x.rx_len < len && r.read32(CS) & CS_RXD != 0 {
         let b = r.read32(FIFO) as u8;
-        x.rx.push(b);
+        if x.keep_rx {
+            x.rx.push(b);
+        }
+        x.rx_len += 1;
     }
     while x.tx_pos < len && r.read32(CS) & CS_TXD != 0 {
         r.write32(FIFO, x.tx[x.tx_pos] as u32);
         x.tx_pos += 1;
     }
-    if x.rx.len() >= len && r.read32(CS) & CS_DONE != 0 {
+    if x.rx_len >= len && r.read32(CS) & CS_DONE != 0 {
         x.active = false;
         r.write32(CS, x.base);
         s.done.set();

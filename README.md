@@ -27,6 +27,7 @@ mouse, wired Ethernet and persistent storage: see [On the Banana Pi](#on-the-ban
 - [Development](#development): QEMU, the JTAG loop, tests
 - [Bluetooth audio, remote desktop, 4K](#bluetooth-audio-remote-desktop-4k): headphones, speakers, RDP, 4K and a second screen
 - [GPIO, PWM, I2C, SPI, UART, LEDs](docs/gpio.md): the header from the shell and from your own programs
+- [A 3.5" touch screen on the header](docs/spi-lcd.md) (experimental)
 - [Booting from the network or a USB stick](docs/rpi3-boot.md)
 - [The port in numbers](#the-port-in-numbers)
 - [Releases](#releases)
@@ -101,7 +102,7 @@ Every driver below was written for this port, in Rust:
 | WiFi | the on-board BCM43430 over SDIO: scan, WPA2 join, the saved network rejoined at boot, interrupt driven |
 | Bluetooth | the BCM43430A1 over the PL011 UART: Bluetooth LE keyboards and mice (HID over GATT), pairing, reconnect; headphones and speakers (A2DP: the Pi 4's code, not yet tried on a Pi 3) |
 | Storage | SD card (SDHOST), read by DMA at 25 MHz: the persistent `/data` volume on the card's second partition, sized to the card at first boot; or boot from a USB stick, `/data` on it |
-| Header | GPIO 2–27 with edge interrupts, PWM 0/1, I2C bus 1, SPI0, the mini UART: commands and Rust libraries for each ([docs/gpio.md](docs/gpio.md)) |
+| Header | GPIO 2–27 with edge interrupts, PWM 0/1, I2C bus 1, SPI0, the mini UART: commands and Rust libraries for each ([docs/gpio.md](docs/gpio.md)); a 3.5" 480×320 SPI touch screen as the display (`spilcd=35a`, experimental: [docs/spi-lcd.md](docs/spi-lcd.md)) |
 | LEDs and power | ACT and PWR LEDs (off, on, disk activity, heartbeat), a power button on any header pin |
 | Clock and entropy | NTP, a DS3231/DS1307 clock chip on I2C if fitted, hardware random number generator |
 | Tools | `hwinfo`, `wifi`, `bt`, `dmesg`, `htop`, `bench`, plus everything vibeOS has: shell, TLS 1.3 `curl`/`wget`, editor, files, system monitor, SSH server, ... |
