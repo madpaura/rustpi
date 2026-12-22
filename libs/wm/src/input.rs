@@ -333,6 +333,14 @@ impl Engine {
             }
             return;
         }
+        if self.grab == Grab::None && self.launcher_active() && matches!(self.hit(self.pointer), Hit::Launcher(_)) {
+            if self.launcher.scroll(if dy != 0 { dy } else { dx }) {
+                self.dirty_launcher();
+                // Another tile is under the pointer now.
+                self.refresh_pointer();
+            }
+            return;
+        }
         let target = match self.grab {
             Grab::Client { win } => Some(win),
             Grab::None => match self.hit(self.pointer) {
