@@ -751,8 +751,26 @@ pub mod sys {
     /// `BAD_STATE` (the session stopped on an error: a flush restarts it).
     pub const VDEC_CONTROL: u64 = 198;
 
+    // ---- Bluetooth microphone (`obj::BT_MIC`: a headset's, over the hands-free profile) ------
+    /// `bt_mic_open(resource_h) -> handle`. Turns on the microphone of the connected headset,
+    /// now or when one connects; it stays on until the handle is closed. Meanwhile the headset
+    /// plays no music (Bluetooth has it do one or the other): the audio output is suspended.
+    /// One handle at a time (`BUSY`). Needs a resource with `rights::MEDIA`. The handle has
+    /// `BASIC | READ`; its signals: `READABLE` (`bt_mic::READABLE_BYTES` queued), `SIGNALED`
+    /// (the state changed since the last `BT_MIC_INFO`). Errors: `ACCESS`, `BUSY`, `NET_DOWN`
+    /// (no Bluetooth).
+    pub const BT_MIC_OPEN: u64 = 199;
+    /// `bt_mic_info(h, out: *mut BtMicInfo) -> 0`: the state, the codec and the counters.
+    /// Clears `SIGNALED`. Needs `READ`.
+    pub const BT_MIC_INFO: u64 = 200;
+    /// `bt_mic_read(h, generation, buf, len) -> bytes`: what the headset sent in stream
+    /// `generation` (`BtMicInfo::generation`), in the codec's form (`bt_mic::CODEC_*`). Needs
+    /// `READ`. Errors: `SHOULD_WAIT` (nothing now), `BAD_STATE` (the stream ended, or another
+    /// one is on: re-read the info).
+    pub const BT_MIC_READ: u64 = 201;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 199;
+    pub const COUNT: u64 = 202;
 }
 
 /// UART (`sys::UART_*`).
@@ -1315,6 +1333,8 @@ pub mod obj {
     pub const BT_AUDIO: u32 = 21;
     /// A hardware video decoding session on the Amlogic boards (`VDEC_OPEN`).
     pub const VIDEO_DECODER: u32 = 22;
+    /// A Bluetooth headset's microphone (`sys::BT_MIC_OPEN`).
+    pub const BT_MIC: u32 = 23;
 }
 
 /// Handle rights.
@@ -2152,6 +2172,73 @@ pub struct BtAudioInfo {
     pub _reserved: [u32; 2],
 }
 
+/// A headset's microphone (`sys::BT_MIC_*`).
+pub mod bt_mic {
+    /// `BtMicInfo::state`: no headset with a microphone connected.
+    pub const STATE_NONE: u32 = 0;
+    /// One is connected, its microphone is off.
+    pub const STATE_READY: u32 = 1;
+    /// It is being turned on.
+    pub const STATE_OPENING: u32 = 2;
+    /// On: speech arrives.
+    pub const STATE_OPEN: u32 = 3;
+    /// It could not be turned on, or the headset keeps turning it off (open it again to retry).
+    pub const STATE_FAILED: u32 = 4;
+
+    /// `BtMicInfo::codec`: 16-bit samples, little-endian, 8 kHz mono.
+    pub const CODEC_CVSD: u32 = 1;
+    /// mSBC frames (7.5 ms of 16 kHz mono each) with HFP's synchronization headers, starting
+    /// anywhere (`vibe_sbc::msbc` finds and decodes them).
+    pub const CODEC_MSBC: u32 = 2;
+
+    /// The kernel's queue (one second of 8 kHz samples, two of mSBC): the oldest bytes go when
+    /// the program reads too slowly.
+    pub const QUEUE_BYTES: usize = 16 * 1024;
+    /// Queued bytes that make the handle `READABLE` (30 ms of mSBC).
+    pub const READABLE_BYTES: usize = 240;
+}
+
+/// `sys::BT_MIC_INFO` answer (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BtMicInfo {
+    /// `bt_mic::STATE_*`.
+    pub state: u32,
+    /// Changes each time the microphone is turned on.
+    pub generation: u32,
+    /// The headset.
+    pub device: BtAddr,
+    /// `bt_mic::CODEC_*` and its sampling rate (0: never on yet).
+    pub codec: u32,
+    pub rate: u32,
+    /// Bytes waiting, and bytes lost because the program was late.
+    pub queued: u32,
+    pub dropped: u32,
+    /// Packets received, and those the controller marked damaged or missing.
+    pub packets: u32,
+    pub bad: u32,
+    pub _reserved: [u32; 2],
+}
+
+impl BtMicInfo {
+    pub const NONE: BtMicInfo = BtMicInfo {
+        state: 0,
+        generation: 0,
+        device: BtAddr {
+            addr: [0; 6],
+            addr_type: 0,
+            _pad: 0,
+        },
+        codec: 0,
+        rate: 0,
+        queued: 0,
+        dropped: 0,
+        packets: 0,
+        bad: 0,
+        _reserved: [0; 2],
+    };
+}
+
 /// A device address and its type (0 public, 1 random), 8 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2206,6 +2293,7 @@ const _: () = assert!(
         && core::mem::size_of::<BtDevice>() == 48
         && core::mem::size_of::<BtStatus>() == 40
         && core::mem::size_of::<BtAudioInfo>() == 64
+        && core::mem::size_of::<BtMicInfo>() == 48
 );
 
 /// The board's LEDs (`sys::LED`).

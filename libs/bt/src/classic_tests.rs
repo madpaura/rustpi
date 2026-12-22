@@ -47,12 +47,14 @@ fn commands_have_the_specification_layout() {
     assert_eq!((&r[..6], &r[6..]), (&PEER.0[..], &k[..]));
     assert_eq!(classic::set_encryption(0x0abc, true), [0xbc, 0x0a, 1]);
     assert_eq!(classic::disconnect(0x0040, 0x13), [0x40, 0x00, 0x13]);
-    let s = classic::setup_sync(0x0041, &SyncParams::CVSD);
+    let s = classic::setup_sync(0x0041, &SyncParams::CVSD[0]);
     assert_eq!(s[..2], [0x41, 0x00]);
     assert_eq!(u32::from_le_bytes(s[2..6].try_into().unwrap()), 8000);
     assert_eq!(u16::from_le_bytes([s[12], s[13]]), classic::VOICE_CVSD_16BIT);
-    let a = classic::accept_sync(PEER, &SyncParams::MSBC);
+    let a = classic::accept_sync(PEER, &SyncParams::MSBC[0]);
     assert_eq!(u16::from_le_bytes([a[16], a[17]]), classic::VOICE_TRANSPARENT);
+    // HFP 1.7's T2 as Linux asks for it: 2-EV3 only, 13 ms, retransmit for quality.
+    assert_eq!(&a[14..], &[13, 0, 0x63, 0, 2, 0x80, 0x03]);
     assert_eq!(classic::bcm_sco_over_hci()[0], 1);
     // Opcodes: OGF in the top 6 bits.
     assert_eq!(classic::CREATE_CONNECTION, 0x0405);

@@ -11,6 +11,7 @@
 //! (HID over GATT) and reconnecting the paired ones, whose input joins the kernel input stream.
 
 pub mod audio;
+pub mod mic;
 mod bond;
 mod hci;
 mod host;

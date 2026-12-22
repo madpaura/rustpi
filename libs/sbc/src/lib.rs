@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod bits;
+pub mod msbc;
 mod tables;
 
 pub use bits::allocate;

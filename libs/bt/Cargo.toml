@@ -7,3 +7,4 @@ edition.workspace = true
 
 [dev-dependencies]
 vibe-crypto = { workspace = true }
+vibe-sbc = { workspace = true }

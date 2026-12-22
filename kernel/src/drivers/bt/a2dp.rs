@@ -224,8 +224,11 @@ impl Host {
         let sig_remote = l.chans.get(sig)?.remote;
         let media_ch = *l.chans.get(media)?;
         let (play, queued) = audio::with(false, |a| (a.play, a.queue.len()));
+        // The headset's microphone is in use: music waits until it is closed.
+        let voice = l.hfp.as_ref().is_some_and(|h| h.holds());
+        let play = play && !voice;
         // Sniff off from the moment sound is wanted until the stream is suspended again.
-        let active = s.src.state == State::Streaming || (play && queued > 0);
+        let active = voice || s.src.state == State::Streaming || (play && queued > 0);
         let s = {
             self.set_streaming(handle, l, active);
             l.a2dp.as_mut()?

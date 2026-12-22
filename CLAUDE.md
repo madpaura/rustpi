@@ -155,7 +155,8 @@ libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII hand
                              `VIBEOS_GIT`; `VIBEOS`: the upstream vibeOS release, credited in About), service control with init
                              (`initctl`: client, sshd's reporter, and the manager init runs), sound output
                              (`audio`: the Pi's firmware `AUDS` VCHIQ service, paced by its completions, or
-                             `btaudio`: SBC to the kernel's A2DP output, or `remoteaudio`: PCM to rdpd), the
+                             `btaudio`: SBC to the kernel's A2DP output, or `remoteaudio`: PCM to rdpd), a
+                             Bluetooth headset's microphone (`btmic`), the
                              VideoCore's codecs through MMAL (`vcodec`: H.264/JPEG encoders, `decode_jpeg`; needs
                              `MEDIA`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
@@ -165,6 +166,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
                              gpio (the Pi's header pins: info, get, set, toggle, blink, wait, watch, test),
                              pwm, i2c, spi (the header's PWM channels and buses: set, scan, get, xfer, test),
+                             mic (a Bluetooth headset's microphone: test, record to a WAV file),
                              uart, rtc (a serial port: the header's, or with `-p N` a USB serial adapter; an I2C
                              clock chip, set at boot), vcenc (the VideoCore's H.264 and JPEG encoders and JPEG
                              decoder through `vibe_rt::vcodec`, the Video app's decoder plumbing with other
@@ -441,6 +443,12 @@ userspace).
   advertises LE at a public address without "BR/EDR not supported" and without the HID service is paired
   on its classic side, as is one whose LE pairing finds no HID service (dual-mode earbuds: LE is their
   Fast Pair face, audio is classic).
+  `BtMic` (`BT_MIC_OPEN`..`BT_MIC_READ`, 199..=201, `kernel/src/drivers/bt/{hfp,mic}.rs` on `vibe_bt::{rfcomm,
+  hfp}`; needs `MEDIA`; one handle at a time): a headset's microphone over the hands-free profile, this side the
+  audio gateway. On while the handle is open; the headset plays no music meanwhile (A2DP is suspended). The
+  bytes are the codec's, over an eSCO link routed to HCI: mSBC (16 kHz, `vibe_sbc::msbc` finds the frames and
+  puts silence where one was lost) or CVSD (8 kHz samples). `vibe_rt::btmic` gives 16-bit mono samples;
+  `/bin/mic` (launcher "Microphone": record 5 s, play it back on the headset). Checked on the Pi 4 with one headset.
   `VideoDecoder` (`VDEC_OPEN`..`VDEC_CONTROL`, syscalls 193..=198, `kernel/src/object/vdec.rs`, model in
   `vibe_abi::vdec`, userspace `vibe_rt::vdec`): an H.264 session on the Amlogic boards' decoder, needs a
   resource with `MEDIA`, one at a time (`BUSY`; `UNSUPPORTED` without a decoder). A kernel thread per session

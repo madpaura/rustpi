@@ -77,9 +77,10 @@ pub const POLICY_SNIFF: u16 = 0x0004;
 pub const VOICE_CVSD_16BIT: u16 = 0x0060;
 pub const VOICE_TRANSPARENT: u16 = 0x0063;
 
-/// eSCO packet types: EV3, EV4, EV5 allowed, the EDR types (their bits mean "do not use")
-/// not, as BlueZ does for its safest settings.
+/// Voice packet types: allowed (HV3, EV3), or for the EDR types "do not use".
+pub const SCO_HV3: u16 = 0x0004;
 pub const ESCO_EV3: u16 = 0x0008;
+pub const ESCO_NO_2EV3: u16 = 0x0040;
 pub const ESCO_NO_EDR: u16 = 0x03c0;
 
 /// Create Connection: page `addr` (its page scan repetition mode and clock offset from an
@@ -172,22 +173,28 @@ pub struct SyncParams {
 }
 
 impl SyncParams {
-    /// Narrowband: CVSD on the air, 16-bit PCM over HCI; eSCO S3 (HFP 1.7's safest set).
-    pub const CVSD: SyncParams = SyncParams {
-        bandwidth: 8000,
-        max_latency: 10,
-        voice: VOICE_CVSD_16BIT,
-        retransmission: 1,
-        packet_types: ESCO_EV3 | ESCO_NO_EDR | 0x0007,
-    };
-    /// Wideband: mSBC frames as transparent data; eSCO T2 (EV3, 13 ms, quality).
-    pub const MSBC: SyncParams = SyncParams {
-        bandwidth: 8000,
-        max_latency: 13,
-        voice: VOICE_TRANSPARENT,
-        retransmission: 2,
-        packet_types: ESCO_EV3 | ESCO_NO_EDR,
-    };
+    /// Narrowband (CVSD on the air, 16-bit PCM over HCI), best first: eSCO S3 (2-EV3), S1
+    /// (EV3), then plain SCO (HV3) for old headsets.
+    pub const CVSD: [SyncParams; 3] = [
+        SyncParams::new(10, VOICE_CVSD_16BIT, 1, ESCO_NO_EDR & !ESCO_NO_2EV3),
+        SyncParams::new(7, VOICE_CVSD_16BIT, 1, ESCO_NO_EDR | ESCO_EV3),
+        SyncParams::new(0xffff, VOICE_CVSD_16BIT, 1, ESCO_NO_EDR | SCO_HV3),
+    ];
+    /// Wideband (mSBC frames as transparent data), best first: eSCO T2 (2-EV3), T1 (EV3).
+    pub const MSBC: [SyncParams; 2] = [
+        SyncParams::new(13, VOICE_TRANSPARENT, 2, ESCO_NO_EDR & !ESCO_NO_2EV3),
+        SyncParams::new(8, VOICE_TRANSPARENT, 2, ESCO_NO_EDR | ESCO_EV3),
+    ];
+
+    const fn new(max_latency: u16, voice: u16, retransmission: u8, packet_types: u16) -> Self {
+        Self {
+            bandwidth: 8000,
+            max_latency,
+            voice,
+            retransmission,
+            packet_types,
+        }
+    }
 
     fn put(&self, p: &mut [u8]) {
         p[0..4].copy_from_slice(&self.bandwidth.to_le_bytes());
@@ -218,8 +225,9 @@ pub fn accept_sync(addr: BdAddr, s: &SyncParams) -> [u8; 21] {
 /// Broadcom's Write SCO PCM Int Param: synchronous audio over HCI (the host's) instead of the
 /// chip's PCM pins, which nothing on a Raspberry Pi listens to.
 pub fn bcm_sco_over_hci() -> [u8; 5] {
-    // Routing 1 (transport); rate, frame type, sync and clock mode unused then.
-    [1, 0, 0, 0, 0]
+    // Routing 1 (transport), then rate, frame type, sync and clock mode, as Raspberry Pi
+    // users set them (they describe the pins, unused then).
+    [1, 2, 0, 1, 1]
 }
 
 /// Class of device we announce: computer (major 1), desktop (minor 1); services: audio

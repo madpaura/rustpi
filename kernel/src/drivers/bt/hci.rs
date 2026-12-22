@@ -210,7 +210,7 @@ impl Hci {
         let mut local = [0u8; 248];
         let n = name.len().min(247);
         local[..n].copy_from_slice(&name.as_bytes()[..n]);
-        let steps: [(&str, u16, &[u8]); 7] = [
+        let steps: [(&str, u16, &[u8]); 9] = [
             ("Simple Pairing Mode", classic::WRITE_SIMPLE_PAIRING_MODE, &[1]),
             ("Class of Device", cmd::WRITE_CLASS_OF_DEVICE, &classic::CLASS_OF_DEVICE),
             ("Local Name", cmd::WRITE_LOCAL_NAME, &local),
@@ -221,6 +221,17 @@ impl Hci {
                 &(classic::POLICY_ROLE_SWITCH | classic::POLICY_SNIFF).to_le_bytes(),
             ),
             ("Page Timeout", classic::WRITE_PAGE_TIMEOUT, &0x2000u16.to_le_bytes()),
+            // A headset's voice comes to us, not to the chip's sound pins.
+            (
+                "Voice over HCI",
+                classic::BCM_WRITE_SCO_PCM_INT_PARAM,
+                &classic::bcm_sco_over_hci(),
+            ),
+            (
+                "Voice Setting",
+                classic::WRITE_VOICE_SETTING,
+                &classic::VOICE_CVSD_16BIT.to_le_bytes(),
+            ),
             ("Scan Enable", cmd::WRITE_SCAN_ENABLE, &[classic::SCAN_PAGE]),
         ];
         for (what, op, p) in steps {

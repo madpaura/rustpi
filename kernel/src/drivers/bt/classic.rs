@@ -13,7 +13,7 @@ use core::time::Duration;
 
 use vibe_abi::{BtAddr, bt as abi};
 use vibe_bt::chan::{self, Channels, Ev};
-use vibe_bt::classic::{self as hci, SyncComplete};
+use vibe_bt::classic as hci;
 use vibe_bt::event::{self, Event as HciEvent};
 use vibe_bt::smp::Keys;
 use vibe_bt::{BdAddr, cmd, sdp};
@@ -34,6 +34,7 @@ const SDP_MAX: u16 = MTU - 16;
 const SEARCHES: [u16; 2] = [sdp::UUID_AUDIO_SINK, sdp::UUID_HANDSFREE];
 /// Our SDP record handles.
 const RECORD_A2DP: u32 = 0x0001_0001;
+const RECORD_HFP: u32 = 0x0001_0002;
 
 /// A classic link's own state (in its [`Conn`]).
 pub(super) struct Link {
@@ -52,6 +53,8 @@ pub(super) struct Link {
     class: u32,
     /// The A2DP stream, once the device has an audio sink.
     pub a2dp: Option<super::a2dp::Stream>,
+    /// The hands-free connection (its microphone), once it has or offers one.
+    pub hfp: Option<super::hfp::Hfp>,
     /// The link is in sniff mode (it sends only at its sniff anchors).
     sniff: bool,
     /// Sniff is not allowed on it now (audio streams), and we asked to leave it.
@@ -69,6 +72,7 @@ impl Link {
             key: None,
             class,
             a2dp: None,
+            hfp: None,
             sniff: false,
             streaming: false,
         }
@@ -99,7 +103,10 @@ fn is_classic(a: &BtAddr) -> bool {
 /// Our SDP records.
 fn server() -> sdp::Server {
     sdp::Server {
-        records: alloc::vec![sdp::a2dp_source_record(RECORD_A2DP)],
+        records: alloc::vec![
+            sdp::a2dp_source_record(RECORD_A2DP),
+            sdp::hfp_ag_record(RECORD_HFP, super::hfp::CHANNEL, vibe_bt::hfp::SDP_FEATURES),
+        ],
     }
 }
 
@@ -378,7 +385,7 @@ impl Host {
             }
             hci::SYNC_CONNECTION_COMPLETE => {
                 if let Some(s) = hci::sync_complete(p) {
-                    self.sync_connected(&s);
+                    self.voice_connected(&s);
                 }
             }
             0x2d /* Synchronous Connection Changed */ => {}
@@ -399,7 +406,7 @@ impl Host {
     fn connection_request(&mut self, a: BdAddr, class: u32, link: u8) {
         let ca = classic_addr(a);
         if link != hci::LINK_ACL {
-            // A voice link without the hands-free profile: not taken (yet).
+            // Voice links are ours to open, when a program wants the microphone.
             let mut r = [0u8; 7];
             r[..6].copy_from_slice(&a.0);
             r[6] = 0x0d; // limited resources
@@ -606,10 +613,13 @@ impl Host {
             let (mut out, mut ev) = (Vec::new(), Vec::new());
             let encrypted = c.encrypted;
             if let Some(l) = c.classic.as_mut() {
-                // SDP is open to anyone connected; the audio stream needs the encrypted link.
+                // SDP is open to anyone connected; audio needs the encrypted link.
                 l.chans.signal(
                     payload,
-                    |psm| psm == chan::PSM_SDP || (encrypted && psm == chan::PSM_AVDTP),
+                    |psm| {
+                        psm == chan::PSM_SDP
+                            || (encrypted && matches!(psm, chan::PSM_AVDTP | chan::PSM_RFCOMM))
+                    },
                     &mut out,
                     &mut ev,
                 );
@@ -637,6 +647,7 @@ impl Host {
             }
             // Signaling (media from a sink: none expected).
             chan::PSM_AVDTP => self.a2dp_signal(c, cid, payload),
+            chan::PSM_RFCOMM => self.hfp_frame(c, cid, payload),
             _ => {}
         }
     }
@@ -653,12 +664,16 @@ impl Host {
                 match psm {
                     chan::PSM_SDP if initiator => self.next_search(c),
                     chan::PSM_AVDTP => self.a2dp_opened(c, local, initiator),
+                    chan::PSM_RFCOMM => self.hfp_opened(c, local, initiator),
                     _ => {}
                 }
             }
             Ev::Closed { local, psm, refused } => {
                 if psm == chan::PSM_AVDTP {
                     self.a2dp_closed(c, local);
+                }
+                if psm == chan::PSM_RFCOMM {
+                    self.hfp_closed(c, local);
                 }
                 if let Some(r) = refused {
                     info!(
@@ -785,6 +800,11 @@ impl Host {
             .iter()
             .find(|s| s.class == sdp::uuid16(sdp::UUID_AUDIO_SINK))
             .copied();
+        let hands_free = l
+            .services
+            .iter()
+            .find(|s| s.class == sdp::uuid16(sdp::UUID_HANDSFREE))
+            .and_then(|s| s.rfcomm);
         let audio = !l.services.is_empty();
         if audio
             && let Some(b) = self.bonds.iter_mut().find(|b| Some(b.addr) == c.bond)
@@ -800,14 +820,8 @@ impl Host {
         if let Some(s) = sink {
             self.a2dp_found(c, s.version.unwrap_or(0x0102));
         }
-    }
-
-    fn sync_connected(&mut self, s: &SyncComplete) {
-        if s.status == 0 {
-            // Not asked for yet: let it go.
-            let _ = self
-                .hci
-                .command(hci::DISCONNECT, &hci::disconnect(s.handle, 0x13));
+        if let Some(ch) = hands_free {
+            self.hfp_found(c, ch);
         }
     }
 
