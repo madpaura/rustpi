@@ -166,6 +166,9 @@ pub fn name(nr: u64) -> &'static str {
         sys::VDEC_RELEASE => "vdec_release",
         sys::VDEC_BUFFER => "vdec_buffer",
         sys::VDEC_CONTROL => "vdec_control",
+        sys::BT_MIC_OPEN => "bt_mic_open",
+        sys::BT_MIC_INFO => "bt_mic_info",
+        sys::BT_MIC_READ => "bt_mic_read",
         _ => "?",
     }
 }

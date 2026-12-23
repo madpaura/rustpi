@@ -176,7 +176,11 @@ fn minimize_restore_and_focus_order() {
     r.wait(400);
     assert!(r.info(b, 1).minimized);
     assert!(r.info(a, 1).focused);
-    assert!(r.take(b).contains(&Event::FocusOut { window: 1 }));
+    let ev = r.take(b);
+    assert!(ev.contains(&Event::FocusOut { window: 1 }));
+    // Raising A moved B in the window list: it is still B that is told.
+    let told = |e: &Event| matches!(e, Event::Configure { states, .. } if states.has(WindowStates::MINIMIZED));
+    assert!(ev.iter().any(told), "{ev:?}");
     // Clicking where B was now hits A (B takes no input while minimized).
     // Restore B from its taskbar button.
     let tb = r.eng.taskbar_button(b, 1).expect("taskbar button");
@@ -411,6 +415,85 @@ fn launcher_filter_and_launch() {
     r.tap(KEY_ESC);
     r.wait(300);
     assert!(!r.eng.launcher_open());
+}
+
+/// More apps than the grid's three rows of five: every one can be reached, by the wheel, by
+/// the arrows and by its name.
+#[test]
+fn launcher_scrolls() {
+    let apps = |n: usize| (1..=n).map(|i| AppEntry::new(&format!("App {i}"), Icon::Grid, &format!("/bin/app{i}"))).collect::<Vec<_>>();
+    let started = |r: &mut Raw| {
+        r.wait(300);
+        assert!(!r.eng.launcher_open());
+        match r.actions.drain(..).next() {
+            Some(HostAction::Launch { command }) => command,
+            a => panic!("{a:?}"),
+        }
+    };
+    let mut r = Raw::with(Config { apps: apps(19), ..Config::default() });
+    let y0 = r.eng.work_area().bottom() + 8 - 10 - 496 + 112 + 52;
+    let tile = |k: i32| (8 + 26 + 52 + k % 5 * 104, y0 + k / 5 * 104);
+    let open = |r: &mut Raw| {
+        r.tap(KEY_LEFTMETA);
+        r.wait(300);
+    };
+    let wheel = |r: &mut Raw, dy: i32| {
+        r.eng.pointer_scroll(r.now, 0, dy);
+        r.drain();
+    };
+    // Unscrolled, the last tile is the fifteenth app; a notch further down it is the nineteenth's row.
+    open(&mut r);
+    r.click(tile(14).0, tile(14).1);
+    assert_eq!(started(&mut r), "/bin/app15");
+    open(&mut r);
+    r.move_to(tile(13).0, tile(13).1);
+    wheel(&mut r, 20);
+    wheel(&mut r, 28);
+    r.click(tile(13).0, tile(13).1);
+    assert_eq!(started(&mut r), "/bin/app19");
+    // Never past either end; it opens at the top again.
+    open(&mut r);
+    r.move_to(tile(0).0, tile(0).1);
+    wheel(&mut r, 48 * 100);
+    r.click(tile(0).0, tile(0).1);
+    assert_eq!(started(&mut r), "/bin/app6");
+    open(&mut r);
+    wheel(&mut r, 48);
+    wheel(&mut r, -48 * 100);
+    r.click(tile(0).0, tile(0).1);
+    assert_eq!(started(&mut r), "/bin/app1");
+    // The empty place after the last app starts nothing.
+    open(&mut r);
+    wheel(&mut r, 48);
+    r.click(tile(14).0, tile(14).1);
+    assert!(r.actions.is_empty() && r.eng.launcher_open());
+    r.tap(KEY_ESC);
+    r.wait(300);
+    // The arrows take the grid along, and back.
+    r.move_to(1000, 100);
+    open(&mut r);
+    for _ in 0..5 {
+        r.tap(108); // down
+    }
+    r.click(tile(10).0, tile(10).1);
+    assert_eq!(started(&mut r), "/bin/app16");
+    r.move_to(1000, 100);
+    open(&mut r);
+    for _ in 0..5 {
+        r.tap(108);
+    }
+    for _ in 0..3 {
+        r.tap(103); // up
+    }
+    r.tap(KEY_ENTER);
+    assert_eq!(started(&mut r), "/bin/app4");
+    // With fifteen apps nothing moves.
+    r.eng.set_apps(apps(15));
+    open(&mut r);
+    r.move_to(tile(0).0, tile(0).1);
+    wheel(&mut r, 48);
+    r.click(tile(0).0, tile(0).1);
+    assert_eq!(started(&mut r), "/bin/app1");
 }
 
 #[test]

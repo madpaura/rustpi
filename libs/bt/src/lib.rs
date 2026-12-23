@@ -8,10 +8,11 @@
 //! On a connection: L2CAP framing ([`l2cap`]), the attribute protocol ([`att`]), HID over GATT
 //! discovery ([`gatt`]) and legacy pairing ([`smp`]). Classic (BR/EDR) links: paging, Secure
 //! Simple Pairing, encryption and voice links ([`classic`]), L2CAP channels ([`chan`]) and
-//! service discovery ([`sdp`]); the A2DP stream protocol ([`avdtp`]).
+//! service discovery ([`sdp`]); the A2DP stream protocol ([`avdtp`]); serial channels
+//! ([`rfcomm`]) and the hands-free profile on them ([`hfp`]: a headset's microphone).
 //!
 //! Everything here is total: hostile or truncated input gives `Err`/`None`/ignored, never a panic.
-//! [`gatt`], [`chan`], [`sdp`] and [`avdtp`] allocate; the rest is safe in interrupt context.
+//! [`gatt`], [`chan`], [`sdp`], [`avdtp`], [`rfcomm`] and [`hfp`] allocate; the rest is safe in interrupt context.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -26,7 +27,9 @@ pub mod event;
 pub mod gatt;
 pub mod h4;
 pub mod hcd;
+pub mod hfp;
 pub mod l2cap;
+pub mod rfcomm;
 pub mod sdp;
 pub mod smp;
 

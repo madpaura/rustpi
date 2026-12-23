@@ -213,7 +213,7 @@ pub fn write_dtb(dir: &Path) -> Result<PathBuf, String> {
 
 /// GPU memory: 128 MiB (the default 64 holds one 1080p and one 720p hardware decoder; a decoder
 /// the firmware has no memory for blocks its media service until a reboot). The ARM side keeps
-/// the rest of the 1 GiB.
+/// the rest of the 1 GiB. `avoid_warnings`: as on the Pi 4 (`rpi4::CONFIG_TXT_CARD`).
 pub const CONFIG_TXT: &str = "\
 arm_64bit=1
 kernel=kernel8.img
@@ -223,6 +223,7 @@ enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=128
 disable_splash=1
+avoid_warnings=1
 ";
 
 /// `config.txt` for a card shared with Raspberry Pi OS (`rpi3-sd --alongside`): vibeOS's files

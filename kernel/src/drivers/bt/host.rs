@@ -24,6 +24,8 @@ use super::bond::{self, Bond};
 mod classic;
 #[path = "a2dp.rs"]
 mod a2dp;
+#[path = "hfp.rs"]
+mod hfp;
 use super::hci::{Hci, Packet};
 use super::{Request, SHARED};
 use crate::drivers::input::{self, DeviceKind, InputDeviceInfo, InputEvent};
@@ -224,7 +226,8 @@ impl Host {
                 self.packet(p);
             }
             self.timers();
-            self.audio_next = self.a2dp_all();
+            // The microphone first: whether music may play depends on it.
+            self.audio_next = [self.hfp_all(), self.a2dp_all()].into_iter().flatten().min();
             self.update_scan();
             self.update_inquiry();
             self.reconnect_next();
@@ -420,6 +423,7 @@ impl Host {
                 }
             }
             h4::ACL => self.acl(&p.data),
+            h4::SCO => self.voice_data(&p.data),
             _ => {}
         }
     }
@@ -609,6 +613,9 @@ impl Host {
 
     fn disconnected(&mut self, handle: u16, reason: u8) {
         self.hci.connection_closed(handle);
+        if self.voice_disconnected(handle, reason) {
+            return;
+        }
         let Some(i) = self.conns.iter().position(|c| c.handle == handle) else {
             return;
         };
@@ -620,6 +627,9 @@ impl Host {
             l.chans.link_lost(&mut Vec::new());
             if l.a2dp.is_some() {
                 super::audio::set_state(vibe_abi::bt_audio::STATE_NONE);
+            }
+            if l.hfp.is_some() {
+                super::mic::release(c.peer, vibe_abi::bt_mic::STATE_NONE);
             }
         }
         info!(

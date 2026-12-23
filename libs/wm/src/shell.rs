@@ -896,6 +896,10 @@ pub(crate) struct Launcher {
     pub query: String,
     pub matches: Vec<usize>,
     pub sel: usize,
+    /// The first row of tiles shown; the grid scrolls by whole rows.
+    pub top: usize,
+    /// Wheel movement not yet worth a row.
+    pub wheel: i32,
     pub hover: Option<LauncherHit>,
     pub cache: Surface<'static>,
     pub dirty: bool,
@@ -925,6 +929,8 @@ impl Launcher {
             query: String::new(),
             matches: Vec::new(),
             sel: 0,
+            top: 0,
+            wheel: 0,
             hover: None,
             cache: Surface::new(0, 0),
             dirty: true,
@@ -960,14 +966,64 @@ impl Launcher {
                 self.matches.push(i);
             }
         }
-        self.matches.truncate((L_COLS * L_ROWS) as usize);
         self.sel = self.sel.min(self.matches.len().saturating_sub(1));
+        self.wheel = 0;
+        self.show_selected();
         self.dirty = true;
     }
 
+    /// Rows of tiles, shown or not.
+    fn rows(&self) -> usize {
+        self.matches.len().div_ceil(L_COLS as usize)
+    }
+
+    /// The matches whose tiles are shown.
+    fn shown(&self) -> core::ops::Range<usize> {
+        let first = self.top * L_COLS as usize;
+        first..(first + (L_COLS * L_ROWS) as usize).min(self.matches.len())
+    }
+
+    /// Scrolls as little as shows the selected tile.
+    fn show_selected(&mut self) {
+        let (row, rows) = (self.sel / L_COLS as usize, L_ROWS as usize);
+        self.top = self.top.clamp((row + 1).saturating_sub(rows), row).min(self.rows().saturating_sub(rows));
+    }
+
+    /// Scrolls by `d` pixels of wheel or touchpad movement; a wheel notch (48) is a row. The
+    /// selection stays in its column, on a row that is shown. True if the grid moved.
+    pub fn scroll(&mut self, d: i32) -> bool {
+        let acc = self.wheel.saturating_add(d);
+        let rows = acc / 48;
+        self.wheel = acc - rows * 48;
+        let last = self.rows().saturating_sub(L_ROWS as usize);
+        let top = self.top.saturating_add_signed(rows as isize).min(last);
+        if top == self.top {
+            return false;
+        }
+        self.top = top;
+        let cols = L_COLS as usize;
+        let row = (self.sel / cols).clamp(top, top + L_ROWS as usize - 1);
+        self.sel = (row * cols + self.sel % cols).min(self.matches.len().saturating_sub(1));
+        self.dirty = true;
+        true
+    }
+
+    /// The scroll bar's thumb, when there are more rows than fit.
+    fn thumb(&self) -> Option<Rect> {
+        let (rows, fit) = (self.rows() as i32, L_ROWS);
+        if rows <= fit {
+            return None;
+        }
+        let (w, m) = (self.px(4), self.px(4));
+        let track = fit * self.px(L_TILE.h) - 2 * m;
+        let (h, y) = (track * fit / rows, track * self.top as i32 / rows);
+        Some(Rect::new(self.px(L_W) - self.px(12), self.px(L_GRID_Y) + m + y, w, h))
+    }
+
+    /// The tile of match `k`, which is shown.
     fn tile(&self, k: usize) -> Rect {
         let col = k as i32 % L_COLS;
-        let row = k as i32 / L_COLS;
+        let row = k as i32 / L_COLS - self.top as i32;
         let (tw, th) = (self.px(L_TILE.w), self.px(L_TILE.h));
         let x0 = (self.px(L_W) - L_COLS * tw) / 2;
         Rect::new(x0 + col * tw, self.px(L_GRID_Y) + row * th, tw, th)
@@ -988,7 +1044,7 @@ impl Launcher {
             return Some(LauncherHit::Power);
         }
         let i = self.px(4);
-        for k in 0..self.matches.len() {
+        for k in self.shown() {
             if self.tile(k).inset(i, i).contains(l) {
                 return Some(LauncherHit::App(k));
             }
@@ -996,7 +1052,7 @@ impl Launcher {
         Some(LauncherHit::Inside)
     }
 
-    /// Moves the selection by `dx` columns / `dy` rows (clamped).
+    /// Moves the selection by `dx` columns / `dy` rows (clamped); the grid follows it.
     pub fn nav(&mut self, dx: i32, dy: i32) {
         let n = self.matches.len() as i32;
         if n == 0 {
@@ -1005,6 +1061,7 @@ impl Launcher {
         let s = (self.sel as i32 + dx + dy * L_COLS).clamp(0, n - 1);
         if s as usize != self.sel {
             self.sel = s as usize;
+            self.show_selected();
             self.dirty = true;
         }
     }
@@ -1029,7 +1086,9 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
         l.cache = Surface::new(size.w, size.h);
     }
     let colors = look.ui.colors;
-    let tiles: Vec<Rect> = (0..l.matches.len()).map(|k| l.tile(k)).collect();
+    let shown = l.shown();
+    let tiles: Vec<Rect> = shown.clone().map(|k| l.tile(k)).collect();
+    let thumb = l.thumb();
     let power = l.power_btn();
     let (hover, sel, matches) = (l.hover, l.sel, l.matches.clone());
     let mut c = l.cache.canvas();
@@ -1068,7 +1127,8 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
         let _ = write!(msg, "No app matches \u{201C}{}\u{201D}", l.query);
         text_centered(&mut c, g, &style(look, 14.0, colors.text_dim), r, msg.as_str());
     }
-    for (k, (&app, t)) in matches.iter().zip(&tiles).enumerate() {
+    for (k, t) in shown.zip(&tiles) {
+        let app = matches[k];
         let Some(a) = apps.get(app) else { continue };
         let i4 = px(4);
         let cell = t.inset(i4, i4);
@@ -1090,6 +1150,9 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
         }
         let name = Rect::new(cell.x + i4, badge.bottom() + px(6), cell.w - 2 * i4, px(20));
         text_centered(&mut c, g, &style(look, 13.0, colors.text), name, &a.name);
+    }
+    if let Some(t) = thumb {
+        c.fill_rounded_rect(t, t.w as f32 * 0.5, colors.text_dim.fade(140));
     }
     // Footer.
     let foot = px(L_FOOT);

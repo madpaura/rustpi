@@ -422,7 +422,10 @@ impl Engine {
         if self.focus == Some(id) {
             self.focus_next(Some(id));
         }
-        self.configure(i, false);
+        // Raising the next window moved this one in the list.
+        if let Some(i) = self.idx(id) {
+            self.configure(i, false);
+        }
         self.dirty_panel();
         self.refresh_pointer();
     }
