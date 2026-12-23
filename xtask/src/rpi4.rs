@@ -141,6 +141,9 @@ pub fn write_jtag_card(out: &Path, system: &Path, cmdline: &str) -> Result<(), S
 /// the firmware raises the core clock for it); without it 4K is offered at 30 Hz only.
 /// `max_framebuffers=2`: the firmware drives a monitor on the second HDMI port too (the kernel's
 /// second screen, `bcm2835_hvs::register_second`).
+/// `avoid_warnings`: the firmware draws no warning icons (too hot, supply too weak). It puts them
+/// into the display list the kernel writes too, and the picture flickers; the panel's lightning
+/// bolt and `hwinfo` tell the same. The firmware still slows a hot chip down.
 pub const CONFIG_TXT_CARD: &str = "\
 arm_64bit=1
 kernel=kernel8.img
@@ -149,6 +152,7 @@ enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=256
 disable_splash=1
+avoid_warnings=1
 hdmi_enable_4kp60=1
 max_framebuffers=2
 ";
@@ -214,6 +218,7 @@ enable_uart=1
 dtoverlay=disable-bt
 gpu_mem=256
 disable_splash=1
+avoid_warnings=1
 hdmi_enable_4kp60=1
 max_framebuffers=2
 ";
