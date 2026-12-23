@@ -176,7 +176,11 @@ fn minimize_restore_and_focus_order() {
     r.wait(400);
     assert!(r.info(b, 1).minimized);
     assert!(r.info(a, 1).focused);
-    assert!(r.take(b).contains(&Event::FocusOut { window: 1 }));
+    let ev = r.take(b);
+    assert!(ev.contains(&Event::FocusOut { window: 1 }));
+    // Raising A moved B in the window list: it is still B that is told.
+    let told = |e: &Event| matches!(e, Event::Configure { states, .. } if states.has(WindowStates::MINIMIZED));
+    assert!(ev.iter().any(told), "{ev:?}");
     // Clicking where B was now hits A (B takes no input while minimized).
     // Restore B from its taskbar button.
     let tb = r.eng.taskbar_button(b, 1).expect("taskbar button");
